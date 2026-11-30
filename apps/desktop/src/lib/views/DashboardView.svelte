@@ -3,7 +3,9 @@
   import HeatmapGrid from '../components/HeatmapGrid.svelte';
   import Icon from '../components/Icon.svelte';
   import RetentionChart from '../components/RetentionChart.svelte';
+  import TimezoneQuickSelect from '../components/TimezoneQuickSelect.svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { formatTimezoneCompact } from '../timezones';
   import type { AlgorithmReport, AnalyticsSyncSummary } from '../types';
 
   interface Props {
@@ -15,7 +17,9 @@
     connectedCount: number;
     totalPlatforms: number;
     aiOrWhisperReady: boolean;
+    savingTimezone?: boolean;
     onRefresh: () => Promise<void>;
+    onChangeTimezone?: (nextTz: string) => Promise<void>;
     onPickBestSlot: (weekday: number, hour: number) => void;
     onOpenSettings: () => void;
     onOpenAiSettings: () => void;
@@ -31,7 +35,9 @@
     connectedCount,
     totalPlatforms,
     aiOrWhisperReady,
+    savingTimezone = false,
     onRefresh,
+    onChangeTimezone,
     onPickBestSlot,
     onOpenSettings,
     onOpenAiSettings,
@@ -94,6 +100,13 @@
     </div>
 
     <div class="head-actions">
+      {#if onChangeTimezone}
+        <TimezoneQuickSelect
+          timezone={report?.timezone ?? 'Asia/Jakarta'}
+          saving={savingTimezone}
+          onChange={onChangeTimezone}
+        />
+      {/if}
       <button
         type="button"
         class="btn {hasConnectedPlatform ? 'btn-primary' : ''}"
@@ -230,30 +243,45 @@
         {/if}
       </div>
 
-      <div class="platform-grid">
-        {#each report.platform_summaries as ps}
-          <article class="panel platform-card">
-            <div class="plat-head">
-              <span class="plat-name">{i18n.platformName(ps.platform)}</span>
-              <span class="plat-dot {ps.tracked_posts > 0 ? 'live' : 'idle'}" aria-hidden="true"></span>
-            </div>
-
-            {#if ps.tracked_posts > 0}
-              <div class="plat-views num">{i18n.formatNumber(ps.total_views)}</div>
-              <div class="plat-meta mono">
-                <span>{ps.tracked_posts} {i18n.t.dashboard.postsUnit}</span>
-                <span>{i18n.t.dashboard.engagementShort} {ps.avg_engagement_rate.toFixed(1)}%</span>
-                {#if ps.platform === 'youtube'}
-                  <span>{i18n.t.dashboard.retentionShort} {ps.avg_view_percentage.toFixed(1)}%</span>
-                {/if}
+      {#if isColdStart}
+        <div class="panel platform-strip" aria-label={i18n.t.dashboard.coldStartPlatformsLabel}>
+          <span class="strip-label">{i18n.t.dashboard.coldStartPlatformsLabel}:</span>
+          <div class="strip-chips">
+            {#each report.platform_summaries as ps}
+              <button type="button" class="strip-chip" onclick={onOpenSettings}>
+                <span class="plat-dot idle" aria-hidden="true"></span>
+                <span>{i18n.platformName(ps.platform)}</span>
+                <span class="strip-chip-sub mono">0</span>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {:else}
+        <div class="platform-grid">
+          {#each report.platform_summaries as ps}
+            <article class="panel platform-card">
+              <div class="plat-head">
+                <span class="plat-name">{i18n.platformName(ps.platform)}</span>
+                <span class="plat-dot {ps.tracked_posts > 0 ? 'live' : 'idle'}" aria-hidden="true"></span>
               </div>
-            {:else}
-              <div class="plat-views muted-num num">0</div>
-              <div class="plat-empty">{i18n.t.dashboard.noChannelDataYet}</div>
-            {/if}
-          </article>
-        {/each}
-      </div>
+
+              {#if ps.tracked_posts > 0}
+                <div class="plat-views num">{i18n.formatNumber(ps.total_views)}</div>
+                <div class="plat-meta mono">
+                  <span>{ps.tracked_posts} {i18n.t.dashboard.postsUnit}</span>
+                  <span>{i18n.t.dashboard.engagementShort} {ps.avg_engagement_rate.toFixed(1)}%</span>
+                  {#if ps.platform === 'youtube'}
+                    <span>{i18n.t.dashboard.retentionShort} {ps.avg_view_percentage.toFixed(1)}%</span>
+                  {/if}
+                </div>
+              {:else}
+                <div class="plat-views muted-num num">0</div>
+                <div class="plat-empty">{i18n.t.dashboard.noChannelDataYet}</div>
+              {/if}
+            </article>
+          {/each}
+        </div>
+      {/if}
     </section>
 
     <!-- Primary Analytics Visuals -->
@@ -269,6 +297,8 @@
           igRealtimeUpdatedAt={report.instagram_online_updated_at}
           ytTrendingUpdatedAt={report.youtube_trending_updated_at}
           timezone={report.timezone}
+          {savingTimezone}
+          {onChangeTimezone}
           onSelectSlot={onPickBestSlot}
         />
       </div>
@@ -307,7 +337,7 @@
       <div class="panel">
         <div class="block-head">
           <h2 class="section-title">{i18n.t.dashboard.bestSlotsTitle}</h2>
-          <span class="mono count-chip">{report.timezone}</span>
+          <span class="mono count-chip">{formatTimezoneCompact(report.timezone)}</span>
         </div>
 
         {#if report.best_slots.length > 0}
@@ -657,6 +687,55 @@
 
   .plat-empty {
     font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .platform-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px 14px;
+    padding: 11px 16px;
+  }
+
+  .strip-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .strip-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    flex: 1;
+  }
+
+  .strip-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 32px;
+    padding: 4px 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  }
+
+  .strip-chip:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .strip-chip-sub {
+    font-size: 11px;
     color: var(--text-muted);
   }
 

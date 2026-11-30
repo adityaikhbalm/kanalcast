@@ -35,8 +35,8 @@ pub async fn fetch_trend_radar(
         .filter(|c| !c.is_empty() && *c != "0" && c.chars().all(|ch| ch.is_ascii_digit()));
 
     let yt = YoutubeClient::from_config(cfg)?;
-    let videos = yt
-        .fetch_trending_videos(&region, cat_clean, max_results.clamp(10, 50))
+    let (videos, source) = yt
+        .fetch_trending_videos_with_source(&region, cat_clean, max_results.clamp(10, 50))
         .await?;
 
     let tz: Tz = cfg.timezone.parse().unwrap_or(chrono_tz::Asia::Jakarta);
@@ -46,7 +46,7 @@ pub async fn fetch_trend_radar(
         region_code: region,
         category_id: cat_clean.unwrap_or("0").to_string(),
         fetched_at: Utc::now(),
-        source: "youtube_most_popular_live".into(),
+        source,
         breakdown,
         videos,
         ai_insight: None,

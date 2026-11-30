@@ -175,6 +175,13 @@
         <span>{i18n.t.trends.previewNote}</span>
       </div>
     </div>
+  {:else if report?.source === 'youtube_category_rising_7d'}
+    <div class="banner banner-accent" role="status">
+      <div class="inline-row">
+        <Icon name="info" size={15} />
+        <span>{i18n.t.trends.sourceCategoryRising7d}</span>
+      </div>
+    </div>
   {/if}
 
   <!-- Filter & Refresh Controls -->
@@ -430,26 +437,27 @@
 
   .controls-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr) minmax(0, 1.45fr);
+    grid-template-columns: minmax(160px, 0.85fr) minmax(185px, 1fr) auto;
     gap: 12px;
     align-items: end;
   }
 
   .format-pills {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
   }
 
   .pill-btn {
     min-height: 40px;
-    padding: 6px 12px;
+    padding: 6px 11px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border-strong);
     background: var(--bg-inset);
     color: var(--text-secondary);
     font-size: 12.5px;
     font-weight: 600;
+    white-space: nowrap;
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
   }
 
@@ -709,10 +717,13 @@
 
   @media (max-width: 1160px) {
     .controls-grid {
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .format-group {
       grid-column: 1 / -1;
+    }
+    .format-pills {
+      flex-wrap: wrap;
     }
     .kpi-grid {
       grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -726,7 +737,10 @@
     .controls-grid,
     .kpi-grid,
     .video-grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .format-pills {
+      flex-wrap: wrap;
     }
   }
 </style>

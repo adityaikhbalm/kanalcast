@@ -6,9 +6,11 @@ import type {
   AlgorithmReport,
   AnalyticsSyncSummary,
   AppConfig,
+  AudioPeak,
   ClipPreset,
   ClipResult,
   ContentTemplate,
+  EncoderCapabilities,
   FaceTrackResult,
   OAuthCompleteResult,
   OAuthManualStart,
@@ -16,11 +18,13 @@ import type {
   PlatformCredentialStatus,
   ProjectImport,
   QueueRunSummary,
+  RenderProgressEvent,
   ScheduledJob,
   ScheduleRequest,
   SeoPackage,
   SystemStatus,
   TitleScore,
+  TranscriptResult,
   TrendRadarReport,
   WhisperDownloadProgress,
   WhisperStatus,
@@ -80,6 +84,16 @@ export async function pickSrtFile(): Promise<string | null> {
   return typeof selected === 'string' ? selected : null;
 }
 
+export async function pickAudioFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'Background Music', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
 export async function pickExecutable(): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const selected = await openDialog({
@@ -107,6 +121,15 @@ export async function onWhisperDownloadProgress(
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   return listen<WhisperDownloadProgress>('whisper-download-progress', (ev) => {
+    handler(ev.payload);
+  });
+}
+
+export async function onClipRenderProgress(
+  handler: (progress: RenderProgressEvent) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<RenderProgressEvent>('clip-render-progress', (ev) => {
     handler(ev.payload);
   });
 }
@@ -169,6 +192,15 @@ export const api = {
   readTextFile: (path: string) => invoke<string>('read_text_file_cmd', { path }),
   transcribeVideoSrt: (videoPath: string) =>
     invoke<string>('transcribe_video_srt_cmd', { videoPath }),
+  transcribeVideoDetailed: (videoPath: string, saveSrtPath?: string | null) =>
+    invoke<TranscriptResult>('transcribe_video_detailed_cmd', {
+      videoPath,
+      saveSrtPath: saveSrtPath ?? null,
+    }),
+  detectEncoders: () => invoke<EncoderCapabilities>('detect_encoders_cmd'),
+  detectAudioPeaks: (videoPath: string) =>
+    invoke<AudioPeak[]>('detect_audio_peaks_cmd', { videoPath }),
+  revealInFolder: (path: string) => invoke<void>('reveal_in_folder_cmd', { path }),
   captureThumbnail: (videoPath: string, outputPath: string, timestampSec: number) =>
     invoke<string>('capture_thumbnail_cmd', { videoPath, outputPath, timestampSec }),
   importProject: (path: string) => invoke<ProjectImport>('import_project_cmd', { path }),
@@ -243,7 +275,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.2.4',
+    version: '0.2.5',
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {

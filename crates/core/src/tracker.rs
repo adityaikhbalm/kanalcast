@@ -1,3 +1,4 @@
+use crate::captions::TimeRemapper;
 use crate::error::{KanalCastError, Result};
 use crate::models::{FaceTrackKeyframe, FaceTrackResult};
 use std::path::Path;
@@ -129,16 +130,18 @@ pub fn analyze_rgb_frames(
 
         let mut col_skin = vec![0.0_f64; w];
         let mut col_motion = vec![0.0_f64; w];
+        let mut col_skin_motion = vec![0.0_f64; w];
         let mut col_edge = vec![0.0_f64; w];
         let mut total_diff = 0.0_f64;
         let mut total_skin_hits = 0usize;
+        let mut total_skin_motion_hits = 0usize;
 
         // Inspect rows from 4% to 88% height (avoids letterbox bars & lower thirds).
         let y_start = (h * 4) / 100;
         let y_end = ((h * 88) / 100).max(y_start + 1);
 
         for y in y_start..y_end {
-            // Faces & characters typically occupy the upper-middle 12%..68% vertical band.
+            // Faces & characters typically occupy the upper-middle 8%..68% vertical band.
             let y_norm = y as f64 / h as f64;
             let face_y_weight = if (0.08..=0.68).contains(&y_norm) {
                 1.35
@@ -163,17 +166,16 @@ pub fn analyze_rgb_frames(
                 let edge = (luma_r - luma_l).abs();
                 col_edge[x] += edge * face_y_weight;
 
-                // YCbCr skin-tone cluster with local detail boost (suppresses flat beige walls).
+                // YCbCr skin-tone cluster with local detail boost (suppresses flat beige/wood walls).
                 let cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
                 let cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-                if luma > 42.0
+                let is_skin = luma > 42.0
                     && luma < 240.0
                     && (77.0..=127.0).contains(&cb)
                     && (133.0..=173.0).contains(&cr)
                     && r > g
-                    && (r - g) > 12.0
-                {
-                    // Reward textured skin regions (facial features) more than flat uniform patches.
+                    && (r - g) > 12.0;
+                if is_skin {
                     let texture_boost = 0.35 + (edge / 22.0).min(1.65);
                     col_skin[x] += face_y_weight * texture_boost;
                     total_skin_hits += 1;
@@ -187,6 +189,11 @@ pub fn analyze_rgb_frames(
                     total_diff += diff;
                     if diff > 14.0 {
                         col_motion[x] += diff * face_y_weight;
+                        // Active-speaker cue: talking head / mouth / gesture movement inside a face region.
+                        if is_skin && (0.08..=0.72).contains(&y_norm) {
+                            col_skin_motion[x] += diff * 1.8;
+                            total_skin_motion_hits += 1;
+                        }
                     }
                 }
             }
@@ -202,6 +209,7 @@ pub fn analyze_rgb_frames(
         // Normalize each cue profile independently to [0, 1] so cues combine predictably.
         normalize_profile(&mut col_skin);
         normalize_profile(&mut col_motion);
+        normalize_profile(&mut col_skin_motion);
         normalize_profile(&mut col_edge);
 
         let skin_ratio = total_skin_hits as f64 / sampled_pixels;
@@ -210,12 +218,16 @@ pub fn analyze_rgb_frames(
             face_frames += 1;
         }
         let has_motion = prev.is_some() && !scene_cut && mean_diff > 2.2;
+        let has_active_speaker =
+            has_face_signal && has_motion && (total_skin_motion_hits as f64 / sampled_pixels) > 0.0012;
 
-        let (w_skin, w_motion, w_edge) = match (has_face_signal, has_motion) {
-            (true, true) => (0.52, 0.33, 0.15),
-            (true, false) => (0.68, 0.0, 0.32),
-            (false, true) => (0.0, 0.65, 0.35),
-            (false, false) => (0.0, 0.0, 1.0),
+        let (w_skin, w_motion, w_active, w_edge) = match (has_active_speaker, has_face_signal, has_motion) {
+            // Active talking face overrides static warm backgrounds & idle co-hosts in 2-person podcasts.
+            (true, _, _) => (0.28, 0.17, 0.45, 0.10),
+            (false, true, true) => (0.50, 0.35, 0.0, 0.15),
+            (false, true, false) => (0.68, 0.0, 0.0, 0.32),
+            (false, false, true) => (0.0, 0.65, 0.0, 0.35),
+            (false, false, false) => (0.0, 0.0, 0.0, 1.0),
         };
 
         let mut combined = vec![0.0_f64; w];
@@ -223,9 +235,11 @@ pub fn analyze_rgb_frames(
             // Very mild center prior breaks ties cleanly when scenes are symmetric.
             let dist_center = ((x as f64 / w as f64) - 0.5).abs();
             let center_prior = 1.0 - dist_center * 0.14;
-            combined[x] =
-                (col_skin[x] * w_skin + col_motion[x] * w_motion + col_edge[x] * w_edge)
-                    * center_prior;
+            combined[x] = (col_skin[x] * w_skin
+                + col_motion[x] * w_motion
+                + col_skin_motion[x] * w_active
+                + col_edge[x] * w_edge)
+                * center_prior;
         }
 
         // Sliding 9:16 window search: find the horizontal crop window maximizing total saliency.
@@ -309,6 +323,18 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
             cur = pt.center_x_norm;
         } else {
             let delta = pt.center_x_norm - cur;
+            // Multi-speaker podcast snap: if confident subject jumps across frame (>0.34),
+            // treat as active speaker switch rather than drifting across the middle background.
+            if delta.abs() > 0.34 && pt.confidence >= 0.62 {
+                cur = pt.center_x_norm;
+                smooth.push(FaceTrackKeyframe {
+                    time_sec: pt.time_sec,
+                    center_x_norm: (cur * 1000.0).round() / 1000.0,
+                    confidence: pt.confidence,
+                    scene_cut: true,
+                });
+                continue;
+            }
             if delta.abs() > DEADBAND {
                 let alpha = (0.38 * pt.confidence.clamp(0.3, 1.0)).clamp(0.15, 0.45);
                 let desired_step = delta * alpha;
@@ -409,6 +435,34 @@ pub fn build_dynamic_crop_x_expr(
     }
 
     format!("clip({expr}\\,0\\,{max_x:.0})")
+}
+
+/// Remaps tracked keyframes across jump-cut silence removal so auto-tracking stays frame-synced.
+pub fn remap_keyframes(
+    keyframes: &[FaceTrackKeyframe],
+    remapper: &TimeRemapper,
+) -> Vec<FaceTrackKeyframe> {
+    if keyframes.is_empty() || remapper.is_empty() {
+        return keyframes.to_vec();
+    }
+    let mut out: Vec<FaceTrackKeyframe> = Vec::with_capacity(keyframes.len());
+    for kf in keyframes {
+        let mapped_t = remapper.map_time(kf.time_sec);
+        if let Some(last) = out.last_mut() {
+            if (mapped_t - last.time_sec).abs() < 0.04 {
+                last.center_x_norm = kf.center_x_norm;
+                last.scene_cut = last.scene_cut || kf.scene_cut;
+                continue;
+            }
+        }
+        out.push(FaceTrackKeyframe {
+            time_sec: mapped_t,
+            center_x_norm: kf.center_x_norm,
+            confidence: kf.confidence,
+            scene_cut: kf.scene_cut,
+        });
+    }
+    out
 }
 
 #[cfg(test)]

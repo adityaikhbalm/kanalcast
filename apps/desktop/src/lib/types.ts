@@ -1,6 +1,11 @@
 export type Platform = 'youtube' | 'instagram' | 'tiktok' | 'facebook' | 'threads';
 
-export type VerticalCropMode = 'crop' | 'pad_blur' | 'pad_solid';
+export type VerticalCropMode =
+  | 'crop'
+  | 'pad_blur'
+  | 'pad_solid'
+  | 'split_top_face'
+  | 'split_top_screen';
 
 export type JobStatus =
   | 'draft'
@@ -114,6 +119,37 @@ export interface VideoProbe {
   bitrate_kbps: number;
 }
 
+export interface WordTimestamp {
+  word: string;
+  start_sec: number;
+  end_sec: number;
+}
+
+export interface TranscriptResult {
+  srt: string;
+  words: WordTimestamp[];
+  engine: string;
+}
+
+export interface AudioPeak {
+  time_sec: number;
+  rms_db: number;
+}
+
+export interface RenderProgressEvent {
+  clip_label: string;
+  percent: number;
+  out_time_sec: number;
+  total_sec: number;
+  speed: string;
+  stage: string;
+}
+
+export interface EncoderCapabilities {
+  available: string[];
+  recommended: string;
+}
+
 export interface ClipPreset {
   id: string;
   label: string;
@@ -126,8 +162,30 @@ export interface ClipPreset {
   reason: string;
   auto_track_face?: boolean;
   karaoke_subtitles?: boolean;
-  subtitle_style?: 'karaoke' | 'amber' | 'classic' | string;
+  subtitle_style?: 'cobalt' | 'karaoke' | 'amber' | 'box' | 'classic' | string;
   score?: number | null;
+  subtitle_font?: string;
+  subtitle_position?: 'bottom_safe' | 'middle' | 'upper_mid' | string;
+  subtitle_font_size?: number;
+  subtitle_max_words?: number;
+  hook_banner_text?: string | null;
+  hook_banner_sec?: number;
+  show_progress_bar?: boolean;
+  watermark_path?: string | null;
+  watermark_opacity?: number;
+  watermark_position?: 'top_right' | 'top_left' | 'bottom_left' | string;
+  outro_cta_text?: string | null;
+  remove_silence?: boolean;
+  silence_threshold_db?: number;
+  silence_min_sec?: number;
+  voice_enhance?: boolean;
+  bgm_path?: string | null;
+  bgm_volume?: number;
+  split_face_x_offset?: number;
+  split_face_y_offset?: number;
+  split_face_zoom?: number;
+  output_fps?: number;
+  hw_encoder?: 'auto' | 'cpu' | 'nvenc' | 'qsv' | 'amf' | string;
 }
 
 export interface FaceTrackKeyframe {
@@ -153,6 +211,11 @@ export interface ClipResult {
   size_bytes: number;
   face_tracked?: boolean;
   karaoke_burned?: boolean;
+  encoder_used?: string;
+  silence_removed_sec?: number;
+  voice_enhanced?: boolean;
+  bgm_mixed?: boolean;
+  word_level_synced?: boolean;
 }
 
 export interface ProjectImport {
@@ -407,6 +470,13 @@ export interface ContentTemplate {
   auto_track_face: boolean;
   karaoke_subtitles: boolean;
   subtitle_style: string;
+  subtitle_font?: string;
+  subtitle_position?: string;
+  remove_silence?: boolean;
+  voice_enhance?: boolean;
+  show_progress_bar?: boolean;
+  hook_banner_text?: string | null;
+  outro_cta_text?: string | null;
   created_at: string;
 }
 

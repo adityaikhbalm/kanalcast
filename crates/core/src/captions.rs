@@ -1,7 +1,12 @@
-/// Timed caption utilities for short-form 9:16 clips:
-/// - Shifts full-episode `.SRT` timestamps into clip-relative `[0.0 .. duration]`
-/// - Generates stylized `.ASS` dynamic word-by-word karaoke captions positioned strictly
-///   inside the upper-safe viewing zone (above TikTok / Reels / Shorts bottom controls).
+//! Timed caption & safe-zone overlay utilities for short-form 9:16 clips:
+//! - Shifts full-episode `.SRT` timestamps into clip-relative `[0.0 .. duration]`
+//! - Remaps timestamps smoothly across jump-cut silence removal segments (`TimeRemapper`)
+//! - Generates stylized 1080x1920 `.ASS` word-by-word karaoke captions using exact Whisper
+//!   word-level timestamps (with graceful proportional fallback when cues are manually edited)
+//! - Renders optional 3-second opening Hook Title Banner and closing Outro CTA strictly inside
+//!   YouTube Shorts / Instagram Reels / TikTok safe zones (`MarginR >= 135`, `MarginV >= 420`).
+
+use crate::models::WordTimestamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SubtitleCue {
@@ -10,9 +15,112 @@ pub struct SubtitleCue {
     pub text: String,
 }
 
-/// Parses standard `.SRT` text into timed `SubtitleCue` items.
+/// Maps original clip-relative timestamps `[0..orig_dur]` onto the compressed jump-cut timeline
+/// produced when silent pauses are removed.
+#[derive(Debug, Clone, Default)]
+pub struct TimeRemapper {
+    /// Kept speech segments `(orig_start, orig_end, new_start)` in chronological order.
+    segments: Vec<(f64, f64, f64)>,
+    total_out_sec: f64,
+}
+
+impl TimeRemapper {
+    pub fn identity(duration_sec: f64) -> Self {
+        let dur = duration_sec.max(0.05);
+        Self {
+            segments: vec![(0.0, dur, 0.0)],
+            total_out_sec: dur,
+        }
+    }
+
+    pub fn from_kept_segments(kept: &[(f64, f64)]) -> Self {
+        let mut segments = Vec::with_capacity(kept.len());
+        let mut cursor = 0.0;
+        for &(s, e) in kept {
+            if e > s + 0.02 {
+                segments.push((s, e, cursor));
+                cursor += e - s;
+            }
+        }
+        Self {
+            segments,
+            total_out_sec: cursor,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    pub fn output_duration(&self) -> f64 {
+        self.total_out_sec
+    }
+
+    /// Maps an original clip-relative timestamp onto the remapped output timeline.
+    pub fn map_time(&self, t: f64) -> f64 {
+        if self.segments.is_empty() {
+            return t.max(0.0);
+        }
+        for &(s, e, out_s) in &self.segments {
+            if t <= s {
+                return out_s;
+            }
+            if t <= e {
+                return out_s + (t - s);
+            }
+        }
+        self.total_out_sec
+    }
+
+    /// Maps an interval `[start, end]`, returning `None` if it fell entirely inside removed silence.
+    pub fn map_span(&self, start: f64, end: f64) -> Option<(f64, f64)> {
+        if end <= start {
+            return None;
+        }
+        let s = self.map_time(start);
+        let e = self.map_time(end);
+        if e - s >= 0.05 {
+            Some((s, e))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AssRenderOptions {
+    pub style_name: String,
+    pub font_name: String,
+    pub font_size: u16,
+    pub position: String,
+    pub max_words: u8,
+    pub karaoke: bool,
+    pub burn_subtitles: bool,
+    pub hook_banner_text: Option<String>,
+    pub hook_banner_sec: f32,
+    pub outro_cta_text: Option<String>,
+}
+
+impl Default for AssRenderOptions {
+    fn default() -> Self {
+        Self {
+            style_name: "cobalt".into(),
+            font_name: "Segoe UI".into(),
+            font_size: 60,
+            position: "bottom_safe".into(),
+            max_words: 4,
+            karaoke: true,
+            burn_subtitles: true,
+            hook_banner_text: None,
+            hook_banner_sec: 3.2,
+            outro_cta_text: None,
+        }
+    }
+}
+
+/// Parses standard `.SRT` (or `.VTT`) text into timed `SubtitleCue` items.
 pub fn parse_srt(srt: &str) -> Vec<SubtitleCue> {
-    let normalized = srt.replace("\r\n", "\n");
+    let normalized = srt.replace("\r\n", "\n").replace('\r', "\n");
     let mut cues = Vec::new();
     for block in normalized.split("\n\n") {
         let lines: Vec<&str> = block
@@ -54,6 +162,21 @@ pub fn parse_srt(srt: &str) -> Vec<SubtitleCue> {
     cues
 }
 
+/// Formats timed cues back into clean `.SRT`.
+pub fn format_cues_to_srt(cues: &[SubtitleCue]) -> String {
+    let mut out = String::new();
+    for (idx, cue) in cues.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            idx + 1,
+            format_srt_timestamp(cue.start_sec),
+            format_srt_timestamp(cue.end_sec),
+            cue.text.trim()
+        ));
+    }
+    out
+}
+
 /// Filters and shifts `.SRT` cues to clip-relative time `[0, end_sec - start_sec]`.
 pub fn slice_cues_for_clip(
     cues: &[SubtitleCue],
@@ -82,37 +205,175 @@ pub fn slice_cues_for_clip(
 /// Shifts `.SRT` cues to clip-relative time and outputs clean `.SRT`.
 pub fn shift_srt_for_clip(srt: &str, clip_start_sec: f64, clip_end_sec: f64) -> String {
     let sliced = slice_cues_for_clip(&parse_srt(srt), clip_start_sec, clip_end_sec);
-    let mut out = String::new();
-    for (idx, cue) in sliced.iter().enumerate() {
-        out.push_str(&format!(
-            "{}\n{} --> {}\n{}\n\n",
-            idx + 1,
-            format_srt_timestamp(cue.start_sec),
-            format_srt_timestamp(cue.end_sec),
-            cue.text
-        ));
-    }
-    out
+    format_cues_to_srt(&sliced)
 }
 
-/// Converts `.SRT` subtitles into a stylized 1080x1920 `.ASS` caption file with
-/// short 3-4 word lines and optional active-word highlight (`"karaoke"` | `"amber"` | `"classic"`).
+/// Shifts `.SRT` cues to clip-relative time AND remaps across optional silence-removal jump-cuts.
+pub fn shift_srt_with_remapper(
+    srt: &str,
+    clip_start_sec: f64,
+    clip_end_sec: f64,
+    remapper: Option<&TimeRemapper>,
+) -> String {
+    let sliced = slice_cues_for_clip(&parse_srt(srt), clip_start_sec, clip_end_sec);
+    let remapped: Vec<SubtitleCue> = if let Some(rm) = remapper {
+        sliced
+            .into_iter()
+            .filter_map(|c| {
+                rm.map_span(c.start_sec, c.end_sec)
+                    .map(|(s, e)| SubtitleCue {
+                        start_sec: s,
+                        end_sec: e,
+                        text: c.text,
+                    })
+            })
+            .collect()
+    } else {
+        sliced
+    };
+    format_cues_to_srt(&remapped)
+}
+
+/// Legacy signature kept for backward compatibility.
 pub fn srt_to_karaoke_ass(
     srt: &str,
     clip_start_sec: f64,
     clip_end_sec: f64,
     style_name: &str,
 ) -> String {
-    let sliced = slice_cues_for_clip(&parse_srt(srt), clip_start_sec, clip_end_sec);
-    // ASS uses &HAABBGGRR (BGR order!):
-    // Teal #2DD4BF -> &H00BFD42D, Amber #F5B841 -> &H0041B8F5, White #F3F5F8 -> &H00F8F5F3
-    let (highlight_bgr, is_karaoke) = match style_name.trim().to_ascii_lowercase().as_str() {
-        "amber" => ("&H0041B8F5", true),
-        "classic" => ("&H00F8F5F3", false),
-        _ => ("&H00BFD42D", true),
+    let opts = AssRenderOptions {
+        style_name: style_name.to_string(),
+        ..AssRenderOptions::default()
+    };
+    let (ass, _) = build_clip_ass(Some(srt), None, clip_start_sec, clip_end_sec, None, &opts);
+    ass
+}
+
+fn sanitize_ass_font(raw: &str) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-')
+        .take(40)
+        .collect();
+    if clean.is_empty() {
+        "Segoe UI".to_string()
+    } else {
+        clean
+    }
+}
+
+fn normalize_word_token(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// Attempts to align a cue's words against Whisper word-level timestamps in the same time window.
+/// Returns `Some(vec_of_word_spans)` only when word count & tokens closely match, so manually
+/// edited captions in the Inline Subtitle Editor fall back cleanly to proportional timing.
+fn match_cue_words(
+    cue_words: &[&str],
+    cue_start_abs: f64,
+    cue_end_abs: f64,
+    clip_start_sec: f64,
+    clip_end_sec: f64,
+    all_words: &[WordTimestamp],
+) -> Option<Vec<(f64, f64)>> {
+    if cue_words.is_empty() || all_words.is_empty() {
+        return None;
+    }
+    let pad = 0.25;
+    let candidates: Vec<&WordTimestamp> = all_words
+        .iter()
+        .filter(|w| w.end_sec >= cue_start_abs - pad && w.start_sec <= cue_end_abs + pad)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let mut matched = Vec::with_capacity(cue_words.len());
+    let mut cursor = 0usize;
+    let mut exact_hits = 0usize;
+    let clip_dur = (clip_end_sec - clip_start_sec).max(0.1);
+
+    for word in cue_words {
+        let norm = normalize_word_token(word);
+        let mut found_idx = None;
+        for (offset, cand) in candidates.iter().enumerate().skip(cursor).take(5) {
+            let cn = normalize_word_token(&cand.word);
+            if !norm.is_empty() && (cn == norm || cn.contains(&norm) || norm.contains(&cn)) {
+                found_idx = Some(offset);
+                break;
+            }
+        }
+        let idx = found_idx?;
+        let w = candidates[idx];
+        let s = (w.start_sec - clip_start_sec).clamp(0.0, clip_dur);
+        let e = (w.end_sec - clip_start_sec).clamp(s + 0.05, clip_dur);
+        matched.push((s, e));
+        cursor = idx + 1;
+        exact_hits += 1;
+    }
+
+    if exact_hits == cue_words.len() {
+        Some(matched)
+    } else {
+        None
+    }
+}
+
+/// Builds a complete 1080x1920 `.ASS` overlay script containing:
+/// - Optional kinetic karaoke or classic subtitles (with word-level timestamp sync when available)
+/// - Optional 3-second opening Hook Title Banner (top safe-zone, fade-in/out)
+/// - Optional closing Outro CTA overlay (final 2.4 seconds)
+///
+/// Returns `(ass_script, used_word_level_sync)`.
+pub fn build_clip_ass(
+    srt_opt: Option<&str>,
+    words_opt: Option<&[WordTimestamp]>,
+    clip_start_sec: f64,
+    clip_end_sec: f64,
+    remapper: Option<&TimeRemapper>,
+    opts: &AssRenderOptions,
+) -> (String, bool) {
+    let raw_dur = (clip_end_sec - clip_start_sec).max(0.1);
+    let effective_dur = remapper
+        .filter(|r| !r.is_empty())
+        .map(|r| r.output_duration())
+        .unwrap_or(raw_dur)
+        .max(0.1);
+
+    let font = sanitize_ass_font(&opts.font_name);
+    let font_size = opts.font_size.clamp(36, 92);
+    let max_words = (opts.max_words.clamp(1, 6)) as usize;
+
+    // ASS colors use &HAABBGGRR (BGR order!):
+    // Cobalt #5CA4F6 -> &H00F6A45C
+    // Teal   #2DD4BF -> &H00BFD42D
+    // Amber  #F5B841 -> &H0041B8F5
+    // White  #F3F5F8 -> &H00F8F5F3
+    let style_key = opts.style_name.trim().to_ascii_lowercase();
+    let (highlight_bgr, is_karaoke, border_style, outline_w, back_col) = match style_key.as_str() {
+        "amber" => ("&H0041B8F5", opts.karaoke, 1, 5, "&H900B0F1A"),
+        "karaoke" | "teal" => ("&H00BFD42D", opts.karaoke, 1, 5, "&H900B0F1A"),
+        "box" => ("&H0041B8F5", opts.karaoke, 3, 12, "&H40101318"),
+        "classic" => ("&H00F8F5F3", false, 1, 5, "&H900B0F1A"),
+        // Default "cobalt": Studio Graphite & Calm Cobalt
+        _ => ("&H00F6A45C", opts.karaoke, 1, 5, "&H900B0F1A"),
     };
 
-    let mut out = String::from(
+    // Safe zone alignment:
+    // MarginL=80, MarginR=135 clears the right-side Like/Comment/Share rail on Shorts/Reels/TikTok.
+    // bottom_safe uses MarginV=420 (strictly above 320-510px bottom UI dead-zone).
+    let (alignment, margin_v) = match opts.position.trim().to_ascii_lowercase().as_str() {
+        "middle" | "center" => (5, 0),
+        "upper_mid" | "upper" => (2, 680),
+        _ => (2, 420),
+    };
+
+    let mut out = format!(
         "[Script Info]\n\
          ScriptType: v4.00+\n\
          PlayResX: 1080\n\
@@ -121,77 +382,213 @@ pub fn srt_to_karaoke_ass(
          ScaledBorderAndShadow: yes\n\n\
          [V4+ Styles]\n\
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,Arial,62,&H00F8F5F3,&H00F8F5F3,&H00120E0C,&H900B0F1A,-1,0,0,0,100,100,0,0,1,5,2,2,72,72,390,1\n\n\
+         Style: Default,{font},{font_size},&H00F8F5F3,&H00F8F5F3,&H00120E0C,{back_col},-1,0,0,0,100,100,0,0,{border_style},{outline_w},2,{alignment},80,135,{margin_v},1\n\
+         Style: HookBanner,{font},52,&H00F8F5F3,&H00F8F5F3,&H00181310,&H28181310,-1,0,0,0,100,100,0,0,3,14,0,8,90,135,230,1\n\
+         Style: OutroCta,{font},50,&H0041B8F5,&H00F8F5F3,&H00181310,&H28181310,-1,0,0,0,100,100,0,0,3,14,0,5,90,135,0,1\n\n\
          [Events]\n\
-         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+         Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
 
-    for cue in &sliced {
-        let words: Vec<&str> = cue.text.split_whitespace().collect();
-        if words.is_empty() {
-            continue;
-        }
-        // Group into crisp 4-word chunks so captions stay punchy on mobile screens.
-        let chunk_size = 4usize;
-        let chunks: Vec<&[&str]> = words.chunks(chunk_size).collect();
-        let total_chars: usize = words.iter().map(|w| w.chars().count().max(1)).sum::<usize>().max(1);
-        let cue_span = (cue.end_sec - cue.start_sec).max(0.2);
+    let mut used_word_level = false;
 
-        let mut cursor_sec = cue.start_sec;
-        for chunk in chunks {
-            let chunk_chars: usize = chunk.iter().map(|w| w.chars().count().max(1)).sum();
-            let chunk_dur = (cue_span * (chunk_chars as f64 / total_chars as f64)).max(0.15);
-            let chunk_end = (cursor_sec + chunk_dur).min(cue.end_sec);
+    // 1. Subtitles
+    if opts.burn_subtitles {
+        if let Some(srt) = srt_opt {
+            let parsed_cues = parse_srt(srt);
+            let all_words = words_opt.unwrap_or(&[]);
 
-            if !is_karaoke || chunk.len() == 1 {
-                let text = escape_ass_text(&chunk.join(" "));
-                out.push_str(&format!(
-                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                    format_ass_timestamp(cursor_sec),
-                    format_ass_timestamp(chunk_end),
-                    text
-                ));
-            } else {
-                // Emit one cleanly highlighted event per spoken word in the chunk.
-                let mut w_cursor = cursor_sec;
-                let c_chars_f = chunk_chars.max(1) as f64;
-                for (active_idx, word) in chunk.iter().enumerate() {
-                    let w_dur = (chunk_end - cursor_sec) * (word.chars().count().max(1) as f64 / c_chars_f);
-                    let w_end = if active_idx + 1 == chunk.len() {
-                        chunk_end
+            for raw_cue in &parsed_cues {
+                if raw_cue.end_sec <= clip_start_sec || raw_cue.start_sec >= clip_end_sec {
+                    continue;
+                }
+                let words: Vec<&str> = raw_cue.text.split_whitespace().collect();
+                if words.is_empty() {
+                    continue;
+                }
+
+                let rel_start = (raw_cue.start_sec - clip_start_sec).max(0.0);
+                let rel_end = (raw_cue.end_sec - clip_start_sec).min(raw_dur);
+                if rel_end - rel_start < 0.08 {
+                    continue;
+                }
+
+                // Try exact word-level timestamps first; fall back smoothly if edited or missing.
+                let matched_word_spans = match_cue_words(
+                    &words,
+                    raw_cue.start_sec,
+                    raw_cue.end_sec,
+                    clip_start_sec,
+                    clip_end_sec,
+                    all_words,
+                );
+                if matched_word_spans.is_some() {
+                    used_word_level = true;
+                }
+
+                let total_chars: usize = words
+                    .iter()
+                    .map(|w| w.chars().count().max(1))
+                    .sum::<usize>()
+                    .max(1);
+                let cue_span = (rel_end - rel_start).max(0.2);
+
+                let mut word_offset = 0usize;
+                let mut cursor_sec = rel_start;
+
+                for chunk in words.chunks(max_words) {
+                    let chunk_len = chunk.len();
+                    let (chunk_start_raw, chunk_end_raw) = if let Some(ref spans) = matched_word_spans
+                    {
+                        let first = spans[word_offset].0;
+                        let last = spans[word_offset + chunk_len - 1].1;
+                        (first, last.max(first + 0.12))
                     } else {
-                        (w_cursor + w_dur.max(0.06)).min(chunk_end)
+                        let chunk_chars: usize =
+                            chunk.iter().map(|w| w.chars().count().max(1)).sum();
+                        let chunk_dur =
+                            (cue_span * (chunk_chars as f64 / total_chars as f64)).max(0.15);
+                        let s = cursor_sec;
+                        let e = (s + chunk_dur).min(rel_end);
+                        cursor_sec = e;
+                        (s, e)
                     };
-                    if w_end <= w_cursor {
-                        continue;
-                    }
-                    let mut line = String::new();
-                    for (j, w) in chunk.iter().enumerate() {
-                        if j > 0 {
-                            line.push(' ');
+
+                    if !is_karaoke || chunk_len == 1 {
+                        let mapped = match remapper {
+                            Some(rm) => rm.map_span(chunk_start_raw, chunk_end_raw),
+                            None => Some((chunk_start_raw, chunk_end_raw)),
+                        };
+                        if let Some((ms, me)) = mapped {
+                            let text = escape_ass_text(&chunk.join(" "));
+                            out.push_str(&format!(
+                                "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                                format_ass_timestamp(ms),
+                                format_ass_timestamp(me),
+                                text
+                            ));
                         }
-                        let escaped = escape_ass_text(w);
-                        if j == active_idx {
-                            line.push_str(&format!("{{\\c{highlight_bgr}\\fscx108\\fscy108}}{escaped}{{\\r}}"));
-                        } else {
-                            line.push_str(&escaped);
+                    } else {
+                        let chunk_chars_f = chunk
+                            .iter()
+                            .map(|w| w.chars().count().max(1))
+                            .sum::<usize>()
+                            .max(1) as f64;
+                        let mut w_cursor = chunk_start_raw;
+
+                        for (active_idx, word) in chunk.iter().enumerate() {
+                            let (ws_raw, we_raw) = if let Some(ref spans) = matched_word_spans {
+                                let (s0, e0) = spans[word_offset + active_idx];
+                                // Bridge tiny inter-word silence within the same chunk so caption does not flicker.
+                                let next_s = if active_idx + 1 < chunk_len {
+                                    spans[word_offset + active_idx + 1].0.max(e0)
+                                } else {
+                                    e0
+                                };
+                                (s0, next_s.max(s0 + 0.05))
+                            } else {
+                                let w_dur = (chunk_end_raw - chunk_start_raw)
+                                    * (word.chars().count().max(1) as f64 / chunk_chars_f);
+                                let we = if active_idx + 1 == chunk_len {
+                                    chunk_end_raw
+                                } else {
+                                    (w_cursor + w_dur.max(0.06)).min(chunk_end_raw)
+                                };
+                                let pair = (w_cursor, we);
+                                w_cursor = we;
+                                pair
+                            };
+
+                            let mapped = match remapper {
+                                Some(rm) => rm.map_span(ws_raw, we_raw),
+                                None if we_raw > ws_raw => Some((ws_raw, we_raw)),
+                                None => None,
+                            };
+
+                            if let Some((ms, me)) = mapped {
+                                let mut line = String::new();
+                                for (j, w) in chunk.iter().enumerate() {
+                                    if j > 0 {
+                                        line.push(' ');
+                                    }
+                                    let escaped = escape_ass_text(w);
+                                    if j == active_idx {
+                                        line.push_str(&format!(
+                                            "{{\\c{highlight_bgr}\\fscx109\\fscy109}}{escaped}{{\\r}}"
+                                        ));
+                                    } else {
+                                        line.push_str(&escaped);
+                                    }
+                                }
+                                out.push_str(&format!(
+                                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                                    format_ass_timestamp(ms),
+                                    format_ass_timestamp(me),
+                                    line
+                                ));
+                            }
                         }
                     }
-                    out.push_str(&format!(
-                        "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                        format_ass_timestamp(w_cursor),
-                        format_ass_timestamp(w_end),
-                        line
-                    ));
-                    w_cursor = w_end;
+
+                    word_offset += chunk_len;
                 }
             }
-
-            cursor_sec = chunk_end;
         }
     }
 
-    out
+    // 2. Optional 3-Second Opening Hook Banner (top safe zone, layer 1)
+    if let Some(ref raw_hook) = opts.hook_banner_text {
+        let trimmed = raw_hook.trim();
+        if !trimmed.is_empty() {
+            let hook_end = (opts.hook_banner_sec.clamp(1.0, 8.0) as f64).min(effective_dur);
+            let wrapped = wrap_overlay_text(trimmed, 28);
+            let escaped = escape_ass_text(&wrapped);
+            out.push_str(&format!(
+                "Dialogue: 1,{},{},HookBanner,,0,0,0,,{{\\fad(180,260)}}{}\n",
+                format_ass_timestamp(0.0),
+                format_ass_timestamp(hook_end),
+                escaped
+            ));
+        }
+    }
+
+    // 3. Optional Closing Outro CTA Overlay (final ~2.4 seconds, layer 1)
+    if let Some(ref raw_cta) = opts.outro_cta_text {
+        let trimmed = raw_cta.trim();
+        if !trimmed.is_empty() && effective_dur >= 2.0 {
+            let cta_dur = 2.4_f64.min(effective_dur * 0.45);
+            let cta_start = (effective_dur - cta_dur).max(0.0);
+            let wrapped = wrap_overlay_text(trimmed, 28);
+            let escaped = escape_ass_text(&wrapped);
+            out.push_str(&format!(
+                "Dialogue: 1,{},{},OutroCta,,0,0,0,,{{\\fad(220,250)}}{}\n",
+                format_ass_timestamp(cta_start),
+                format_ass_timestamp(effective_dur),
+                escaped
+            ));
+        }
+    }
+
+    (out, used_word_level)
+}
+
+fn wrap_overlay_text(text: &str, max_chars: usize) -> String {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > max_chars {
+            lines.push(current);
+            current = word.to_string();
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines.into_iter().take(3).collect::<Vec<_>>().join("\n")
 }
 
 fn escape_ass_text(text: &str) -> String {
@@ -204,15 +601,21 @@ fn escape_ass_text(text: &str) -> String {
 fn parse_srt_timestamp(raw: &str) -> Option<f64> {
     let clean = raw.split_whitespace().next()?;
     let (hms, ms_part) = clean.split_once(',').or_else(|| clean.split_once('.'))?;
-    let mut parts = hms.split(':');
-    let h: f64 = parts.next()?.parse().ok()?;
-    let m: f64 = parts.next()?.parse().ok()?;
-    let s: f64 = parts.next()?.parse().ok()?;
+    let parts: Vec<&str> = hms.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [hh, mm, ss] => (
+            hh.parse::<f64>().ok()?,
+            mm.parse::<f64>().ok()?,
+            ss.parse::<f64>().ok()?,
+        ),
+        [mm, ss] => (0.0, mm.parse::<f64>().ok()?, ss.parse::<f64>().ok()?),
+        _ => return None,
+    };
     let ms: f64 = ms_part.parse().ok()?;
     Some(h * 3600.0 + m * 60.0 + s + ms / 1000.0)
 }
 
-fn format_srt_timestamp(sec: f64) -> String {
+pub fn format_srt_timestamp(sec: f64) -> String {
     let total_ms = (sec.max(0.0) * 1000.0).round() as u64;
     let ms = total_ms % 1000;
     let total_s = total_ms / 1000;
@@ -259,6 +662,36 @@ Sesudah klip selesai
         assert!(ass.contains("0:00:02.00"));
         assert!(ass.contains("\\c&H00BFD42D"));
         assert!(ass.contains("Rahasia"));
+        assert!(ass.contains(",80,135,420,1"));
+    }
+
+    #[test]
+    fn word_level_timestamps_and_remapper_stay_in_sync() {
+        let srt = "1\n00:00:00,000 --> 00:00:06,000\nHalo dunia kreatif\n\n";
+        let words = vec![
+            WordTimestamp { word: "Halo".into(), start_sec: 0.2, end_sec: 0.8 },
+            WordTimestamp { word: "dunia".into(), start_sec: 0.9, end_sec: 1.5 },
+            // Silence gap between 2.0 and 4.0 removed by jump-cut!
+            WordTimestamp { word: "kreatif".into(), start_sec: 4.5, end_sec: 5.5 },
+        ];
+        // Kept speech: [0.0..2.0] and [4.0..6.0] -> total output 4.0s
+        let rm = TimeRemapper::from_kept_segments(&[(0.0, 2.0), (4.0, 6.0)]);
+        assert!((rm.output_duration() - 4.0).abs() < 0.01);
+        assert!((rm.map_time(4.5) - 2.5).abs() < 0.01);
+
+        let opts = AssRenderOptions {
+            style_name: "cobalt".into(),
+            hook_banner_text: Some("Jangan Lewatkan Fakta Ini!".into()),
+            outro_cta_text: Some("Tonton video lengkapnya!".into()),
+            ..AssRenderOptions::default()
+        };
+        let (ass, used_words) = build_clip_ass(Some(srt), Some(&words), 0.0, 6.0, Some(&rm), &opts);
+        assert!(used_words);
+        assert!(ass.contains("HookBanner"));
+        assert!(ass.contains("Jangan Lewatkan"));
+        assert!(ass.contains("OutroCta"));
+        assert!(ass.contains("0:00:02.50"));
+        assert!(ass.contains("\\c&H00F6A45C"));
     }
 
     #[test]

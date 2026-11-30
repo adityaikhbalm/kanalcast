@@ -3,7 +3,9 @@
   import { api, buildBrowserPreviewState, isTauriRuntime } from './lib/api';
   import BrandMark from './lib/components/BrandMark.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
+  import TimezoneQuickSelect from './lib/components/TimezoneQuickSelect.svelte';
   import { i18n, type Locale } from './lib/i18n/index.svelte';
+  import { formatTimezoneCompact } from './lib/timezones';
   import { theme } from './lib/theme.svelte';
   import type { AlgorithmReport, ScheduledJob, SystemStatus } from './lib/types';
   import {
@@ -34,6 +36,8 @@
   let loading = $state(true);
   let loadError = $state<string | null>(null);
   let previewMode = $state(false);
+  let savingTimezone = $state(false);
+  let tzPopoverOpen = $state(false);
   let updateState = $state<AppUpdateState>(createInitialUpdateState());
   let startupUpdateChecked = false;
 
@@ -176,6 +180,31 @@
     }
   }
 
+  async function handleTimezoneChange(nextTz: string) {
+    const clean = nextTz.trim();
+    if (!clean || !status?.config || clean === status.config.timezone) {
+      tzPopoverOpen = false;
+      return;
+    }
+    savingTimezone = true;
+    try {
+      if (isTauriRuntime()) {
+        const updated = await api.saveConfig({ ...status.config, timezone: clean });
+        const nextReport = await api.getAlgorithmReport();
+        status = { ...status, config: updated };
+        report = nextReport;
+      } else {
+        status = { ...status, config: { ...status.config, timezone: clean } };
+        if (report) {
+          report = { ...report, timezone: clean };
+        }
+      }
+      tzPopoverOpen = false;
+    } finally {
+      savingTimezone = false;
+    }
+  }
+
   function nextDateForSlot(weekdayMon0: number, hour: number): string {
     const now = new Date();
     const currentMon0 = (now.getDay() + 6) % 7;
@@ -219,9 +248,16 @@
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && mobileMenuOpen) {
-      e.preventDefault();
-      closeMobileMenu();
+    if (e.key === 'Escape') {
+      if (tzPopoverOpen) {
+        e.preventDefault();
+        tzPopoverOpen = false;
+        return;
+      }
+      if (mobileMenuOpen) {
+        e.preventDefault();
+        closeMobileMenu();
+      }
     }
   }
 
@@ -464,20 +500,63 @@
         </button>
       </div>
 
-      <!-- Real Engine Telemetry -->
-      <div class="telemetry-row {sidebarCollapsed ? 'centered' : ''}">
-        <span
-          class="ff-dot {status?.ffmpeg_version ? 'ok' : 'warn'}"
-          title={status?.ffmpeg_version ?? status?.ffmpeg_error ?? ''}
-        ></span>
-        {#if !sidebarCollapsed}
-          <div class="telemetry-text">
-            <div class="ff-label">
-              {status?.ffmpeg_version ? i18n.t.chrome.ffmpegReady : i18n.t.chrome.ffmpegCheck}
+      <!-- Real Engine Telemetry + 1-Click Quick Timezone -->
+      <div class="telemetry-wrap">
+        {#if tzPopoverOpen && !sidebarCollapsed}
+          <div class="tz-popover" role="dialog" aria-label={i18n.t.dashboard.quickTzLabel}>
+            <div class="tz-popover-head">
+              <span class="field-label">{i18n.t.dashboard.timezoneLabel}</span>
+              <button
+                type="button"
+                class="icon-btn tz-close-btn"
+                aria-label={i18n.t.chrome.dismissNotice}
+                onclick={() => (tzPopoverOpen = false)}
+              >
+                <Icon name="close" size={12} />
+              </button>
             </div>
-            <div class="mono tz-foot">{status?.config.timezone ?? 'Asia/Jakarta'}</div>
+            <TimezoneQuickSelect
+              timezone={status?.config.timezone ?? 'Asia/Jakarta'}
+              saving={savingTimezone}
+              compact={true}
+              onChange={handleTimezoneChange}
+            />
           </div>
         {/if}
+
+        <button
+          type="button"
+          class="telemetry-row {sidebarCollapsed ? 'centered' : ''} {tzPopoverOpen ? 'open' : ''}"
+          title={`${status?.ffmpeg_version ?? status?.ffmpeg_error ?? ''} · ${i18n.t.dashboard.quickTzSidebarHint}`}
+          aria-expanded={tzPopoverOpen}
+          aria-label={`${i18n.t.dashboard.timezoneLabel}: ${status?.config.timezone ?? 'Asia/Jakarta'}. ${i18n.t.dashboard.quickTzSidebarHint}`}
+          onclick={() => {
+            if (sidebarCollapsed) {
+              sidebarCollapsed = false;
+              tzPopoverOpen = true;
+            } else {
+              tzPopoverOpen = !tzPopoverOpen;
+            }
+          }}
+        >
+          <span
+            class="ff-dot {status?.ffmpeg_version ? 'ok' : 'warn'}"
+            aria-hidden="true"
+          ></span>
+          {#if !sidebarCollapsed}
+            <div class="telemetry-text">
+              <div class="ff-label">
+                {status?.ffmpeg_version ? i18n.t.chrome.ffmpegReady : i18n.t.chrome.ffmpegCheck}
+              </div>
+              <div class="mono tz-foot">
+                {formatTimezoneCompact(status?.config.timezone ?? 'Asia/Jakarta')}
+              </div>
+            </div>
+            <span class="tz-foot-ico" aria-hidden="true">
+              <Icon name="clock" size={13} />
+            </span>
+          {/if}
+        </button>
       </div>
     </div>
   </aside>
@@ -549,7 +628,9 @@
           connectedCount={connectedPlatformsCount}
           totalPlatforms={SOCIAL_PLATFORMS.length}
           {aiOrWhisperReady}
+          {savingTimezone}
           onRefresh={refreshAll}
+          onChangeTimezone={handleTimezoneChange}
           onPickBestSlot={handlePickSlot}
           onOpenSettings={() => openSettings('accounts')}
           onOpenAiSettings={() => openSettings('ai')}
@@ -857,7 +938,43 @@
     color: var(--accent-ink);
   }
 
+  .telemetry-wrap {
+    position: relative;
+  }
+
+  .tz-popover {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: calc(100% + 8px);
+    padding: 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-popover);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 40;
+  }
+
+  .tz-popover-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .tz-close-btn {
+    width: 24px;
+    height: 24px;
+    min-width: 24px;
+    min-height: 24px;
+  }
+
   .telemetry-row {
+    width: 100%;
+    text-align: left;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -865,11 +982,34 @@
     border-radius: var(--radius-md);
     background: var(--bg-inset);
     border: 1px solid var(--border);
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .telemetry-row:hover,
+  .telemetry-row.open {
+    border-color: var(--accent-border);
+    background: var(--bg-hover);
   }
 
   .telemetry-row.centered {
     justify-content: center;
     padding: 9px 6px;
+  }
+
+  .telemetry-text {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .tz-foot-ico {
+    color: var(--text-muted);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .telemetry-row:hover .tz-foot-ico,
+  .telemetry-row.open .tz-foot-ico {
+    color: var(--accent);
   }
 
   .ff-dot {
@@ -885,10 +1025,6 @@
 
   .ff-dot.warn {
     background: var(--amber);
-  }
-
-  .telemetry-text {
-    min-width: 0;
   }
 
   .ff-label {

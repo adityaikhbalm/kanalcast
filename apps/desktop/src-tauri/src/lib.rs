@@ -4,9 +4,10 @@ use kanalcast_core::config::{data_dir, db_path, AppConfig, SecretKey, SecretStor
 use kanalcast_core::db::Database;
 use kanalcast_core::media::{validate_for_platform_with_short, MediaEngine};
 use kanalcast_core::models::{
-    AlgorithmReport, ClipPreset, ClipResult, ContentTemplate, FaceTrackResult, JobStatus, Platform,
-    PlatformCredentialStatus, ProjectImport, ScheduledJob, SeoPackage, TitleScore,
-    TrendRadarReport, WhisperStatus, YoutubeTrendingPulse, YoutubeTrendingSample,
+    AlgorithmReport, AudioPeak, ClipPreset, ClipResult, ContentTemplate, EncoderCapabilities,
+    FaceTrackResult, JobStatus, Platform, PlatformCredentialStatus, ProjectImport, ScheduledJob,
+    SeoPackage, TitleScore, TranscriptResult, TrendRadarReport, WhisperStatus,
+    YoutubeTrendingPulse, YoutubeTrendingSample,
 };
 use kanalcast_core::platforms::meta::MetaClient;
 use kanalcast_core::platforms::threads::ThreadsClient;
@@ -21,12 +22,16 @@ use kanalcast_core::scheduler::{
     validate_r2_media_key, AnalyticsSyncSummary, QueueRunSummary, ScheduleRequest,
 };
 use kanalcast_core::seo::{
-    detect_ai_viral_clips, enhance_seo_with_llm, fetch_available_models, generate_seo_package,
-    import_project, score_title, test_llm_connection, transcribe_video_to_srt,
+    detect_ai_viral_clips_with_peaks, enhance_seo_with_llm, fetch_available_models,
+    generate_seo_package, import_project, score_title, test_llm_connection,
+    transcribe_video_to_srt,
 };
 use kanalcast_core::storage::R2Client;
 use kanalcast_core::trends::{analyze_trends_with_ai, fetch_trend_radar};
-use kanalcast_core::whisper::{delete_offline_model, download_offline_bundle, whisper_status};
+use kanalcast_core::whisper::{
+    delete_offline_model, download_offline_bundle, save_words_sidecar, transcribe_video_detailed,
+    whisper_status,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -643,6 +648,92 @@ async fn transcribe_video_srt_cmd(video_path: String) -> Result<String, String> 
 }
 
 #[tauri::command]
+async fn transcribe_video_detailed_cmd(
+    video_path: String,
+    save_srt_path: Option<String>,
+) -> Result<TranscriptResult, String> {
+    let vp = PathBuf::from(&video_path);
+    if is_inside_data_dir(&vp) {
+        return Err("Refusing to read files inside KanalCast config directory.".into());
+    }
+    let save_p = if let Some(ref raw) = save_srt_path {
+        let p = PathBuf::from(raw.trim());
+        if is_inside_data_dir(&p) {
+            return Err("Refusing to write files inside KanalCast config directory.".into());
+        }
+        validate_allowed_extension(&p, &["srt", "vtt"], "subtitle")?;
+        Some(p)
+    } else {
+        None
+    };
+
+    let cfg = tokio::task::spawn_blocking(AppConfig::load)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+    let result = transcribe_video_detailed(&vp, &cfg).await.map_err(map_err)?;
+
+    if let Some(sp) = save_p {
+        let srt_copy = result.srt.clone();
+        let words_copy = result.words.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Some(parent) = sp.parent() {
+                std::fs::create_dir_all(parent).map_err(map_err)?;
+            }
+            std::fs::write(&sp, &srt_copy).map_err(map_err)?;
+            let _ = save_words_sidecar(&sp, &words_copy);
+            Ok::<(), String>(())
+        })
+        .await
+        .map_err(map_err)??;
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+async fn detect_encoders_cmd() -> Result<EncoderCapabilities, String> {
+    tokio::task::spawn_blocking(|| {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let media = MediaEngine::from_config(&cfg);
+        Ok(media.detect_encoders())
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>, String> {
+    let vp = PathBuf::from(&video_path);
+    if is_inside_data_dir(&vp) {
+        return Err("Refusing to read media inside KanalCast config directory.".into());
+    }
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let media = MediaEngine::from_config(&cfg);
+        media.detect_audio_peaks(&vp).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn reveal_in_folder_cmd(app: tauri::AppHandle, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("Invalid local path.".into());
+    }
+    let p = PathBuf::from(trimmed);
+    if is_inside_data_dir(&p) {
+        return Err("Refusing to reveal internal KanalCast config directory.".into());
+    }
+    if !p.exists() {
+        return Err("Target file or folder does not exist.".into());
+    }
+    app.opener().reveal_item_in_dir(&p).map_err(map_err)
+}
+
+#[tauri::command]
 async fn fetch_llm_models_cmd(
     provider: String,
     base_url: Option<String>,
@@ -932,21 +1023,44 @@ async fn render_vertical_clip_cmd(
         }
         validate_allowed_extension(sp, &["srt", "vtt"], "subtitle")?;
     }
+    if let Some(ref bgm) = preset.bgm_path {
+        if !bgm.trim().is_empty() {
+            let bp = Path::new(bgm.trim());
+            if is_inside_data_dir(bp) {
+                return Err("Refusing to read BGM inside KanalCast config directory.".into());
+            }
+            validate_allowed_extension(bp, &["mp3", "wav", "m4a", "aac", "ogg", "flac"], "BGM audio")?;
+        }
+    }
+    if let Some(ref wm) = preset.watermark_path {
+        if !wm.trim().is_empty() {
+            let wp = Path::new(wm.trim());
+            if is_inside_data_dir(wp) {
+                return Err("Refusing to read watermark inside KanalCast config directory.".into());
+            }
+            validate_allowed_extension(wp, &["png", "jpg", "jpeg", "webp"], "watermark image")?;
+        }
+    }
     let out_p = PathBuf::from(&output_path);
     if is_inside_data_dir(&out_p) {
         return Err("Refusing to render clip inside KanalCast config directory.".into());
     }
     validate_allowed_extension(&out_p, &["mp4", "mov", "mkv"], "video output")?;
 
+    let app_emit = app.clone();
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
         media
-            .render_vertical_clip(
+            .render_vertical_clip_with_progress(
                 &in_p,
                 &out_p,
                 &preset,
                 srt_path.as_deref().map(Path::new),
+                None,
+                |progress| {
+                    let _ = app_emit.emit("clip-render-progress", progress);
+                },
             )
             .map_err(map_err)
     })
@@ -969,7 +1083,30 @@ async fn detect_ai_viral_clips_cmd(
         .await
         .map_err(map_err)?
         .map_err(map_err)?;
-    detect_ai_viral_clips(&project, &srt_content, &cfg)
+
+    // Run lightweight audio-energy peak scan in parallel/ahead to boost laughter & climax detection.
+    let video_path_opt = project
+        .master_video_path
+        .clone()
+        .or_else(|| project.share_video_path.clone());
+    let peaks = if let Some(vp_str) = video_path_opt {
+        let vp = PathBuf::from(&vp_str);
+        if !is_inside_data_dir(&vp) && vp.is_file() {
+            let cfg_clone = cfg.clone();
+            tokio::task::spawn_blocking(move || {
+                let media = MediaEngine::from_config(&cfg_clone);
+                media.detect_audio_peaks(&vp).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
+    detect_ai_viral_clips_with_peaks(&project, &srt_content, &peaks, &cfg)
         .await
         .map_err(map_err)
 }
@@ -1304,6 +1441,10 @@ pub fn run() {
             delete_whisper_model_cmd,
             read_text_file_cmd,
             transcribe_video_srt_cmd,
+            transcribe_video_detailed_cmd,
+            detect_encoders_cmd,
+            detect_audio_peaks_cmd,
+            reveal_in_folder_cmd,
             capture_thumbnail_cmd,
             import_project_cmd,
             list_projects_cmd,

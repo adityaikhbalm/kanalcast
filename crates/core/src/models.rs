@@ -120,8 +120,12 @@ pub enum VerticalCropMode {
     Crop,
     /// Preserve 16:9 horizontal frame centered over a subtle darkened blurred background.
     PadBlur,
-    /// Preserve 16:9 horizontal frame centered over solid `#0B0F1E` studio canvas.
+    /// Preserve 16:9 horizontal frame centered over solid `#101318` studio canvas.
     PadSolid,
+    /// Split-screen 9:16: zoomed facecam/speaker crop on top, full 16:9 screen/gameplay below.
+    SplitTopFace,
+    /// Split-screen 9:16: full 16:9 screen/slide on top, zoomed facecam/speaker crop below.
+    SplitTopScreen,
 }
 
 fn default_karaoke_true() -> bool {
@@ -129,7 +133,97 @@ fn default_karaoke_true() -> bool {
 }
 
 fn default_subtitle_style() -> String {
-    "karaoke".to_string()
+    "cobalt".to_string()
+}
+
+fn default_subtitle_font() -> String {
+    "Segoe UI".to_string()
+}
+
+fn default_subtitle_position() -> String {
+    "bottom_safe".to_string()
+}
+
+fn default_subtitle_font_size() -> u16 {
+    60
+}
+
+fn default_subtitle_max_words() -> u8 {
+    4
+}
+
+fn default_hook_banner_sec() -> f32 {
+    3.2
+}
+
+fn default_watermark_opacity() -> f32 {
+    0.65
+}
+
+fn default_watermark_position() -> String {
+    "top_right".to_string()
+}
+
+fn default_silence_db() -> f32 {
+    -34.0
+}
+
+fn default_silence_min_sec() -> f32 {
+    0.65
+}
+
+fn default_bgm_volume() -> f32 {
+    0.22
+}
+
+fn default_split_face_zoom() -> f32 {
+    1.5
+}
+
+fn default_output_fps() -> u32 {
+    30
+}
+
+fn default_hw_encoder() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WordTimestamp {
+    pub word: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptResult {
+    pub srt: String,
+    #[serde(default)]
+    pub words: Vec<WordTimestamp>,
+    #[serde(default)]
+    pub engine: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioPeak {
+    pub time_sec: f64,
+    pub rms_db: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenderProgressEvent {
+    pub clip_label: String,
+    pub percent: u8,
+    pub out_time_sec: f64,
+    pub total_sec: f64,
+    pub speed: String,
+    pub stage: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EncoderCapabilities {
+    pub available: Vec<String>,
+    pub recommended: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,12 +244,120 @@ pub struct ClipPreset {
     /// Render dynamic word-by-word karaoke `.ASS` captions when `burn_subtitles` is true.
     #[serde(default = "default_karaoke_true")]
     pub karaoke_subtitles: bool,
-    /// Subtitle visual preset: `"karaoke"` (Teal), `"amber"`, or `"classic"`.
+    /// Subtitle visual preset: `"cobalt"` | `"karaoke"` (Teal) | `"amber"` | `"box"` | `"classic"`.
     #[serde(default = "default_subtitle_style")]
     pub subtitle_style: String,
     /// Optional AI virality / hook score (`0..=100`).
     #[serde(default)]
     pub score: Option<u8>,
+    /// Subtitle font family (e.g., `"Segoe UI"`, `"Montserrat"`, `"Arial Black"`, `"Impact"`).
+    #[serde(default = "default_subtitle_font")]
+    pub subtitle_font: String,
+    /// Subtitle vertical zone: `"bottom_safe"` | `"middle"` | `"upper_mid"`.
+    #[serde(default = "default_subtitle_position")]
+    pub subtitle_position: String,
+    /// Subtitle font size on 1080x1920 canvas (clamped 36..=92).
+    #[serde(default = "default_subtitle_font_size")]
+    pub subtitle_font_size: u16,
+    /// Maximum words per kinetic subtitle line (1..=6).
+    #[serde(default = "default_subtitle_max_words")]
+    pub subtitle_max_words: u8,
+    /// Optional 3-second opening Hook Title Banner rendered in the top safe zone.
+    #[serde(default)]
+    pub hook_banner_text: Option<String>,
+    /// Duration of the opening Hook Title Banner in seconds (1.0..=8.0).
+    #[serde(default = "default_hook_banner_sec")]
+    pub hook_banner_sec: f32,
+    /// Render a thin top retention progress bar across the clip duration.
+    #[serde(default)]
+    pub show_progress_bar: bool,
+    /// Optional local PNG/WEBP/JPG channel logo watermark overlaid in a safe corner.
+    #[serde(default)]
+    pub watermark_path: Option<String>,
+    /// Watermark opacity in [0.1, 1.0].
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: f32,
+    /// Watermark corner: `"top_right"` | `"top_left"` | `"bottom_left"`.
+    #[serde(default = "default_watermark_position")]
+    pub watermark_position: String,
+    /// Optional lightweight closing CTA text overlay during the final ~2.4 seconds.
+    #[serde(default)]
+    pub outro_cta_text: Option<String>,
+    /// Auto jump-cut silence removal via FFmpeg `silencedetect` + timeline/subtitle remapping.
+    #[serde(default)]
+    pub remove_silence: bool,
+    /// Silence detection threshold in dB (default -34.0 dB).
+    #[serde(default = "default_silence_db")]
+    pub silence_threshold_db: f32,
+    /// Minimum pause duration in seconds to jump-cut (default 0.65s).
+    #[serde(default = "default_silence_min_sec")]
+    pub silence_min_sec: f32,
+    /// Studio vocal DSP cleanup (`highpass` + `afftdn` + `acompressor`).
+    #[serde(default)]
+    pub voice_enhance: bool,
+    /// Optional local background music file mixed with automatic voice sidechain ducking.
+    #[serde(default)]
+    pub bgm_path: Option<String>,
+    /// Background music baseline volume in [0.05, 0.80] prior to voice ducking.
+    #[serde(default = "default_bgm_volume")]
+    pub bgm_volume: f32,
+    /// Horizontal focus offset [-1.0, 1.0] for facecam crop in Split-Screen modes.
+    #[serde(default)]
+    pub split_face_x_offset: f32,
+    /// Vertical focus offset [-1.0, 1.0] for corner facecam crop in Split-Screen modes.
+    #[serde(default)]
+    pub split_face_y_offset: f32,
+    /// Facecam zoom factor [1.0, 3.2] in Split-Screen modes.
+    #[serde(default = "default_split_face_zoom")]
+    pub split_face_zoom: f32,
+    /// Output frame rate (`30`, `60`, or `0` to match source up to 60fps).
+    #[serde(default = "default_output_fps")]
+    pub output_fps: u32,
+    /// Preferred video encoder: `"auto"` | `"cpu"` | `"nvenc"` | `"qsv"` | `"amf"`.
+    #[serde(default = "default_hw_encoder")]
+    pub hw_encoder: String,
+}
+
+impl Default for ClipPreset {
+    fn default() -> Self {
+        Self {
+            id: "clip-default".into(),
+            label: "9:16 Clip".into(),
+            start_sec: 0.0,
+            end_sec: 35.0,
+            crop_mode: VerticalCropMode::PadBlur,
+            crop_x_offset: 0.0,
+            burn_subtitles: true,
+            target_lufs: -14.0,
+            reason: String::new(),
+            auto_track_face: false,
+            karaoke_subtitles: true,
+            subtitle_style: default_subtitle_style(),
+            score: None,
+            subtitle_font: default_subtitle_font(),
+            subtitle_position: default_subtitle_position(),
+            subtitle_font_size: default_subtitle_font_size(),
+            subtitle_max_words: default_subtitle_max_words(),
+            hook_banner_text: None,
+            hook_banner_sec: default_hook_banner_sec(),
+            show_progress_bar: false,
+            watermark_path: None,
+            watermark_opacity: default_watermark_opacity(),
+            watermark_position: default_watermark_position(),
+            outro_cta_text: None,
+            remove_silence: false,
+            silence_threshold_db: default_silence_db(),
+            silence_min_sec: default_silence_min_sec(),
+            voice_enhance: false,
+            bgm_path: None,
+            bgm_volume: default_bgm_volume(),
+            split_face_x_offset: 0.0,
+            split_face_y_offset: 0.0,
+            split_face_zoom: default_split_face_zoom(),
+            output_fps: default_output_fps(),
+            hw_encoder: default_hw_encoder(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -186,6 +388,16 @@ pub struct ClipResult {
     pub face_tracked: bool,
     #[serde(default)]
     pub karaoke_burned: bool,
+    #[serde(default)]
+    pub encoder_used: String,
+    #[serde(default)]
+    pub silence_removed_sec: f64,
+    #[serde(default)]
+    pub voice_enhanced: bool,
+    #[serde(default)]
+    pub bgm_mixed: bool,
+    #[serde(default)]
+    pub word_level_synced: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -533,6 +745,20 @@ pub struct ContentTemplate {
     pub karaoke_subtitles: bool,
     #[serde(default = "default_subtitle_style")]
     pub subtitle_style: String,
+    #[serde(default = "default_subtitle_font")]
+    pub subtitle_font: String,
+    #[serde(default = "default_subtitle_position")]
+    pub subtitle_position: String,
+    #[serde(default)]
+    pub remove_silence: bool,
+    #[serde(default)]
+    pub voice_enhance: bool,
+    #[serde(default)]
+    pub show_progress_bar: bool,
+    #[serde(default)]
+    pub hook_banner_text: Option<String>,
+    #[serde(default)]
+    pub outro_cta_text: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 

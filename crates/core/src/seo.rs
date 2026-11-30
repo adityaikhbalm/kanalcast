@@ -3,7 +3,7 @@ use crate::error::{KanalCastError, Result};
 use crate::http::{api_client, error_snippet, validate_outbound_api_base_url};
 use crate::media::MediaEngine;
 use crate::models::{
-    ChapterMarker, ClipPreset, ProjectImport, SeoPackage, TitleScore, VerticalCropMode,
+    AudioPeak, ChapterMarker, ClipPreset, ProjectImport, SeoPackage, TitleScore, VerticalCropMode,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -473,14 +473,9 @@ pub fn suggest_clips(chapters: &[ChapterMarker], total_dur: f64) -> Vec<ClipPres
             start_sec: 0.0,
             end_sec: hook_end,
             crop_mode: VerticalCropMode::PadBlur,
-            crop_x_offset: 0.0,
-            burn_subtitles: true,
-            target_lufs: -14.0,
             reason: "Opening premise & visual hook; high 3-second retention potential.".into(),
-            auto_track_face: false,
-            karaoke_subtitles: true,
-            subtitle_style: "karaoke".into(),
             score: Some(82),
+            ..ClipPreset::default()
         });
     }
 
@@ -497,20 +492,14 @@ pub fn suggest_clips(chapters: &[ChapterMarker], total_dur: f64) -> Vec<ClipPres
                 start_sec: mid.start_sec,
                 end_sec: end,
                 crop_mode: VerticalCropMode::PadBlur,
-                crop_x_offset: 0.0,
-                burn_subtitles: true,
-                target_lufs: -14.0,
-                reason: "Core educational insight standalone enough to drive saves & shares."
-                    .into(),
-                auto_track_face: false,
-                karaoke_subtitles: true,
-                subtitle_style: "karaoke".into(),
+                reason: "Core insight standalone enough to drive saves & shares.".into(),
                 score: Some(78),
+                ..ClipPreset::default()
             });
         }
     }
 
-    // 3. Climax / Warning / Takeaway clip (~70%+ through the video)
+    // 3. Climax / Takeaway clip (~70%+ through the video)
     if let Some(late) = chapters
         .iter()
         .rev()
@@ -524,14 +513,9 @@ pub fn suggest_clips(chapters: &[ChapterMarker], total_dur: f64) -> Vec<ClipPres
                 start_sec: late.start_sec,
                 end_sec: end,
                 crop_mode: VerticalCropMode::PadSolid,
-                crop_x_offset: 0.0,
-                burn_subtitles: true,
-                target_lufs: -14.0,
                 reason: "High-impact climax & takeaway; converts short-form viewers to full YouTube video.".into(),
-                auto_track_face: false,
-                karaoke_subtitles: true,
-                subtitle_style: "karaoke".into(),
                 score: Some(76),
+                ..ClipPreset::default()
             });
         }
     }
@@ -780,11 +764,21 @@ pub fn trim_youtube_tags(tags: Vec<String>) -> Vec<String> {
 /// TikTok, Facebook, and Threads directly from a `ProjectImport` without requiring any external API.
 pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPackage {
     let topic = project.name.trim();
-    let candidates = [
-        format!("Apa yang Terjadi pada Tubuh Jika {topic}?"),
-        format!("{topic}: Proses di Otak & Tubuh Jam demi Jam"),
-        format!("Efek {topic} Menurut Sains (Penjelasan Visual 3D)"),
-    ];
+    let is_en = cfg.default_language.eq_ignore_ascii_case("en")
+        || cfg.ui_language.eq_ignore_ascii_case("en");
+    let candidates = if is_en {
+        [
+            format!("{topic}: Everything You Need to Know"),
+            format!("Why {topic} Actually Matters (Full Breakdown)"),
+            format!("{topic} Explained Step by Step"),
+        ]
+    } else {
+        [
+            format!("{topic}: Pembahasan Lengkap & Poin Pentingnya"),
+            format!("Kenapa {topic} Penting? Fakta & Penjelasan Jelas"),
+            format!("Bedah Tuntas {topic} dari Awal sampai Akhir"),
+        ]
+    };
     let mut title_variants: Vec<TitleScore> = candidates.iter().map(|t| score_title(t)).collect();
     title_variants.sort_by_key(|t| std::cmp::Reverse(t.score));
 
@@ -801,7 +795,11 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            format!("Penjelasan visual berbasis sains tentang {topic} secara runtut dari awal hingga akhir.")
+            if is_en {
+                format!("A clear, structured walkthrough of {topic} from start to finish.")
+            } else {
+                format!("Pembahasan runtut tentang {topic} lengkap dengan poin penting dari awal hingga akhir.")
+            }
         });
 
     let mut keywords = extract_keywords(topic, &project.narration_text, &project.chapters);
@@ -820,26 +818,37 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         .map(|k| format!("#{}", k.replace([' ', '-'], "")))
         .collect();
 
-    let footer_block = if cfg.brand_youtube_footer.trim().is_empty() {
-        "Catatan: Konten ini bersifat edukasi umum, bukan pengganti nasihat medis profesional."
-            .to_string()
+    let footer_block = cfg.brand_youtube_footer.trim().to_string();
+    let footer_section = if footer_block.is_empty() {
+        String::new()
     } else {
-        cfg.brand_youtube_footer.trim().to_string()
+        format!("\n\n{footer_block}")
     };
 
-    let youtube_description = format!(
-        "{hook_summary}\n\n\
-        Di video ini kita membedah {topic} secara jernih dan runtut.\n\n\
-        Daftar Bab:\n\
-        {chapters_text}\n\n\
-        {footer_block}\n\n\
-        {}",
-        hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
-    );
+    let youtube_description = if is_en {
+        format!(
+            "{hook_summary}\n\n\
+            Chapters:\n\
+            {chapters_text}{footer_section}\n\n\
+            {}",
+            hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+        )
+    } else {
+        format!(
+            "{hook_summary}\n\n\
+            Daftar Bab:\n\
+            {chapters_text}{footer_section}\n\n\
+            {}",
+            hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+        )
+    };
 
     let short_cta = if cfg.brand_short_cta.trim().is_empty() {
-        "Simpan (Save) biar tidak lupa, dan kirim ke teman yang butuh bahasan ini. Versi lengkap ada di YouTube."
-            .to_string()
+        if is_en {
+            "Save this for later and watch the full breakdown on YouTube.".to_string()
+        } else {
+            "Simpan (Save) biar tidak lupa, dan tonton versi lengkapnya di YouTube.".to_string()
+        }
     } else {
         cfg.brand_short_cta.trim().to_string()
     };
@@ -852,18 +861,35 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         hashtags.join(" ")
     );
 
-    let tiktok_caption = format!(
-        "{primary_title} | versi lengkap di YouTube. {}",
-        hashtags.join(" ")
-    );
+    let tiktok_caption = if is_en {
+        format!(
+            "{primary_title} | full video on YouTube. {}",
+            hashtags.join(" ")
+        )
+    } else {
+        format!(
+            "{primary_title} | versi lengkap di YouTube. {}",
+            hashtags.join(" ")
+        )
+    };
 
-    let facebook_caption = format!(
-        "{primary_title}\n\n\
-        {hook_summary}\n\n\
-        Bagian mana yang paling sering kamu alami? Tulis di komentar.\n\n\
-        {}",
-        hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
-    );
+    let facebook_caption = if is_en {
+        format!(
+            "{primary_title}\n\n\
+            {hook_summary}\n\n\
+            What part stood out most to you? Drop your thoughts below.\n\n\
+            {}",
+            hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+        )
+    } else {
+        format!(
+            "{primary_title}\n\n\
+            {hook_summary}\n\n\
+            Bagian mana yang paling relevan menurutmu? Tulis di komentar.\n\n\
+            {}",
+            hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+        )
+    };
 
     let threads_hook = truncate_on_word_boundary(&hook_summary, 240);
     let threads_post: String = format!(
@@ -1350,12 +1376,56 @@ pub async fn call_llm_text(cfg: &AppConfig, system: &str, prompt: &str) -> Resul
 }
 
 /// AI Viral Auto-Clipper: inspects timestamped `.SRT` transcript cues (or chapter excerpts)
-/// and selects 3-5 standalone high-retention short-form moments (20s-65s) snapped to sentence
-/// boundaries, complete with virality score (`0..=100`) and hook rationale.
-/// Falls back to a transcript hook-density heuristic when no LLM API key is configured.
+/// across the ENTIRE video using multi-chunk scanning (covering 60+ minute videos/podcasts)
+/// plus optional audio vocal-energy peaks, selecting 3-6 standalone high-retention moments (18s-65s).
+/// Falls back to a transcript hook-density + audio-energy heuristic when no LLM API key is configured.
 pub async fn detect_ai_viral_clips(
     project: &ProjectImport,
     srt_content: &str,
+    cfg: &AppConfig,
+) -> Result<Vec<ClipPreset>> {
+    detect_ai_viral_clips_with_peaks(project, srt_content, &[], cfg).await
+}
+
+fn split_transcript_chunks(lines: &[String], max_chars: usize, max_chunks: usize) -> Vec<String> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    for line in lines {
+        if !cur.is_empty() && cur.len() + line.len() + 1 > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+            if chunks.len() >= max_chunks {
+                break;
+            }
+        }
+        if !cur.is_empty() {
+            cur.push('\n');
+        }
+        cur.push_str(line);
+    }
+    if !cur.is_empty() && chunks.len() < max_chunks {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn clips_overlap_heavily(a: &ClipPreset, b: &ClipPreset) -> bool {
+    let overlap_s = a.start_sec.max(b.start_sec);
+    let overlap_e = a.end_sec.min(b.end_sec);
+    if overlap_e <= overlap_s {
+        return false;
+    }
+    let overlap = overlap_e - overlap_s;
+    let min_len = (a.end_sec - a.start_sec).min(b.end_sec - b.start_sec).max(1.0);
+    overlap / min_len >= 0.35 || (a.start_sec - b.start_sec).abs() < 15.0
+}
+
+pub async fn detect_ai_viral_clips_with_peaks(
+    project: &ProjectImport,
+    srt_content: &str,
+    audio_peaks: &[AudioPeak],
     cfg: &AppConfig,
 ) -> Result<Vec<ClipPreset>> {
     let total_dur = project
@@ -1368,66 +1438,84 @@ pub async fn detect_ai_viral_clips(
 
     let cues = crate::captions::parse_srt(srt_content);
 
-    // Build compact timestamped transcript lines for the LLM (capped at ~11,000 chars).
     let mut transcript_lines = Vec::new();
-    let mut chars_used = 0usize;
     if !cues.is_empty() {
         for cue in &cues {
-            let line = format!("[{:.1}s-{:.1}s] {}", cue.start_sec, cue.end_sec, cue.text);
-            if chars_used + line.len() > 11_000 {
-                break;
-            }
-            chars_used += line.len() + 1;
-            transcript_lines.push(line);
+            transcript_lines.push(format!(
+                "[{:.1}s-{:.1}s] {}",
+                cue.start_sec, cue.end_sec, cue.text
+            ));
         }
     } else {
         for ch in &project.chapters {
-            let line = format!(
-                "[{:.1}s-{:.1}s] {}: {}",
-                ch.start_sec,
-                ch.end_sec,
-                ch.title,
-                ch.narration_excerpt.as_deref().unwrap_or("")
-            );
-            if chars_used + line.len() > 11_000 {
-                break;
+            let excerpt = ch.narration_excerpt.as_deref().unwrap_or("");
+            if !excerpt.trim().is_empty() || project.chapters.len() > 1 {
+                transcript_lines.push(format!(
+                    "[{:.1}s-{:.1}s] {}: {}",
+                    ch.start_sec, ch.end_sec, ch.title, excerpt
+                ));
             }
-            chars_used += line.len() + 1;
-            transcript_lines.push(line);
         }
     }
 
-    if transcript_lines.is_empty() {
+    if transcript_lines.is_empty() && audio_peaks.is_empty() {
         return Ok(suggest_clips(&project.chapters, total_dur));
     }
 
+    // Cover up to 6 chunks (~57,000 chars -> 60+ minutes of dialogue) instead of stopping at 11k.
+    let chunks = split_transcript_chunks(&transcript_lines, 9_500, 6);
     let lang_hint = if cfg.ui_language.eq_ignore_ascii_case("en") {
         "Write clip labels and reasons in concise English."
     } else {
         "Tulis label klip dan alasan dalam Bahasa Indonesia singkat tanpa em dash."
     };
 
-    let prompt = format!(
-        "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
-         Video title: {}\n\
-         Total video duration: {:.1} seconds.\n\
-         {lang_hint}\n\n\
-         Timestamped transcript:\n{}\n\n\
-         Select 3 to 5 standalone high-retention moments (each 18 to 65 seconds long, never exceeding {:.1}s) \
-         that open with a strong curiosity hook or dramatic claim and end on a complete thought.\n\
-         Return STRICT JSON ONLY with this exact schema:\n\
-         {{\"clips\": [{{\"label\": \"Short hook title\", \"start_sec\": 12.5, \"end_sec\": 48.0, \"score\": 91, \"reason\": \"Why viewers stay until the end\"}}]}}",
-        project.name,
-        total_dur,
-        transcript_lines.join("\n"),
-        total_dur
-    );
+    let peaks_hint = if audio_peaks.is_empty() {
+        String::new()
+    } else {
+        let stamps: Vec<String> = audio_peaks
+            .iter()
+            .take(12)
+            .map(|p| format!("{:.1}s ({:.1} dB)", p.time_sec, p.rms_db))
+            .collect();
+        format!(
+            "\nHigh-energy audio moments (laughter, vocal emphasis, climax peaks): {}\n",
+            stamps.join(", ")
+        )
+    };
 
-    if let Ok(raw) = call_configured_llm(cfg, &prompt, true).await {
+    let per_chunk_target = if chunks.len() > 1 { "2 to 3" } else { "3 to 5" };
+    let mut llm_candidates: Vec<ClipPreset> = Vec::new();
+
+    for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
+        let prompt = format!(
+            "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
+             Video title: {}\n\
+             Total video duration: {:.1} seconds. (Transcript segment {}/{})\n\
+             {lang_hint}{peaks_hint}\n\
+             Timestamped transcript:\n{chunk_text}\n\n\
+             Select {per_chunk_target} standalone high-retention moments (each 18 to 65 seconds long, never exceeding {:.1}s) \
+             that open with a strong curiosity hook or dramatic claim and end on a complete thought.\n\
+             Return STRICT JSON ONLY with this exact schema:\n\
+             {{\"clips\": [{{\"label\": \"Short hook title\", \"start_sec\": 12.5, \"end_sec\": 48.0, \"score\": 91, \"reason\": \"Why viewers stay until the end\"}}]}}",
+            project.name,
+            total_dur,
+            chunk_idx + 1,
+            chunks.len(),
+            total_dur
+        );
+
+        let Ok(raw) = call_configured_llm(cfg, &prompt, true).await else {
+            // If LLM is unconfigured or fails on the first chunk, break straight to offline heuristic.
+            if chunk_idx == 0 {
+                break;
+            }
+            continue;
+        };
+
         let json_str = extract_json_object(&raw);
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
             if let Some(arr) = val["clips"].as_array() {
-                let mut out = Vec::new();
                 for (idx, item) in arr.iter().enumerate().take(6) {
                     let s = item["start_sec"].as_f64().unwrap_or(-1.0);
                     let e = item["end_sec"].as_f64().unwrap_or(-1.0);
@@ -1448,37 +1536,56 @@ pub async fn detect_ai_viral_clips(
                         .filter(|t| !t.is_empty())
                         .map(String::from)
                         .unwrap_or_else(|| "High-retention standalone moment.".into());
-                    let score = item["score"].as_u64().map(|v| v.clamp(50, 99) as u8).unwrap_or(85);
-                    out.push(ClipPreset {
-                        id: format!("ai-clip-{}", idx + 1),
-                        label,
+                    let has_peak = audio_peaks
+                        .iter()
+                        .any(|p| p.time_sec >= start_clamped && p.time_sec <= end_clamped);
+                    let base_score = item["score"].as_u64().map(|v| v.clamp(50, 99) as u8).unwrap_or(85);
+                    let boosted_score = if has_peak {
+                        base_score.saturating_add(3).min(99)
+                    } else {
+                        base_score
+                    };
+                    llm_candidates.push(ClipPreset {
+                        id: format!("ai-clip-{}-{}", chunk_idx + 1, idx + 1),
+                        label: label.clone(),
                         start_sec: (start_clamped * 10.0).round() / 10.0,
                         end_sec: (end_clamped * 10.0).round() / 10.0,
-                        crop_mode: VerticalCropMode::PadBlur,
-                        crop_x_offset: 0.0,
-                        burn_subtitles: true,
-                        target_lufs: -14.0,
                         reason,
-                        auto_track_face: false,
-                        karaoke_subtitles: true,
-                        subtitle_style: "karaoke".into(),
-                        score: Some(score),
+                        score: Some(boosted_score),
+                        hook_banner_text: Some(label),
+                        ..ClipPreset::default()
                     });
-                }
-                if !out.is_empty() {
-                    out.sort_by_key(|a| std::cmp::Reverse(a.score));
-                    return Ok(out);
                 }
             }
         }
     }
 
-    // Smart offline fallback when no LLM API key is configured: score 30-45s cue windows by hook density.
+    if !llm_candidates.is_empty() {
+        llm_candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
+        let mut deduped: Vec<ClipPreset> = Vec::new();
+        for mut clip in llm_candidates {
+            if deduped.iter().any(|existing| clips_overlap_heavily(existing, &clip)) {
+                continue;
+            }
+            clip.id = format!("ai-clip-{}", deduped.len() + 1);
+            deduped.push(clip);
+            if deduped.len() >= 6 {
+                break;
+            }
+        }
+        if !deduped.is_empty() {
+            return Ok(deduped);
+        }
+    }
+
+    // Smart offline fallback when no LLM API key is configured: score 25-45s cue windows by
+    // hook density + speech cadence + vocal energy peaks across the full video.
     if !cues.is_empty() {
-        let mut windows: Vec<(f64, f64, u8, String)> = Vec::new();
+        let mut windows: Vec<(f64, f64, u8, String, bool)> = Vec::new();
         let hook_terms = [
             "?", "ternyata", "rahasia", "kenapa", "mengapa", "bahaya", "fakta", "jangan",
-            "kesalahan", "caranya", "why", "secret", "mistake", "never", "actually", "truth",
+            "kesalahan", "caranya", "tips", "penting", "why", "secret", "mistake", "never",
+            "actually", "truth", "how to",
         ];
         for i in 0..cues.len() {
             let start = cues[i].start_sec;
@@ -1498,40 +1605,67 @@ pub async fn detect_ai_viral_clips(
             let lower = combined.to_ascii_lowercase();
             let hits = hook_terms.iter().filter(|t| lower.contains(**t)).count();
             let word_rate = combined.split_whitespace().count() as f64 / span.max(1.0);
-            let score = (68.0 + (hits as f64 * 6.0) + (word_rate * 4.0).min(12.0))
+            let peak_hit = audio_peaks
+                .iter()
+                .any(|p| p.time_sec >= start && p.time_sec <= end);
+            let peak_bonus = if peak_hit { 9.0 } else { 0.0 };
+            let score = (66.0 + (hits as f64 * 6.0) + (word_rate * 4.0).min(12.0) + peak_bonus)
                 .round()
-                .clamp(65.0, 94.0) as u8;
+                .clamp(65.0, 96.0) as u8;
             let preview: String = cues[i].text.chars().take(46).collect();
-            windows.push((start, end.min(total_dur), score, preview));
+            windows.push((start, end.min(total_dur), score, preview, peak_hit));
         }
         windows.sort_by_key(|a| std::cmp::Reverse(a.2));
         let mut picked: Vec<ClipPreset> = Vec::new();
-        for (start, end, score, preview) in windows {
-            if picked
-                .iter()
-                .any(|p| (start < p.end_sec && end > p.start_sec) && (start - p.start_sec).abs() < 20.0)
-            {
-                continue;
-            }
-            let n = picked.len() + 1;
-            picked.push(ClipPreset {
-                id: format!("transcript-clip-{n}"),
-                label: format!("Clip {n}: {preview}"),
+        for (start, end, score, preview, peak_hit) in windows {
+            let cand = ClipPreset {
+                id: format!("transcript-clip-{}", picked.len() + 1),
+                label: format!("Clip {}: {preview}", picked.len() + 1),
                 start_sec: (start * 10.0).round() / 10.0,
                 end_sec: (end * 10.0).round() / 10.0,
-                crop_mode: VerticalCropMode::PadBlur,
-                crop_x_offset: 0.0,
-                burn_subtitles: true,
-                target_lufs: -14.0,
-                reason: "Selected from transcript hook density & complete sentence boundaries.".into(),
-                auto_track_face: false,
-                karaoke_subtitles: true,
-                subtitle_style: "karaoke".into(),
+                reason: if peak_hit {
+                    "Selected from high-energy vocal peak + transcript hook density.".into()
+                } else {
+                    "Selected from transcript hook density & complete sentence boundaries.".into()
+                },
                 score: Some(score),
-            });
-            if picked.len() >= 4 {
+                ..ClipPreset::default()
+            };
+            if picked.iter().any(|p| clips_overlap_heavily(p, &cand)) {
+                continue;
+            }
+            picked.push(cand);
+            if picked.len() >= 5 {
                 break;
             }
+        }
+        if !picked.is_empty() {
+            return Ok(picked);
+        }
+    }
+
+    // Pure audio-peak fallback when video has no transcript yet (e.g. gaming/reaction highlights).
+    if !audio_peaks.is_empty() {
+        let mut picked = Vec::new();
+        for (idx, peak) in audio_peaks.iter().take(4).enumerate() {
+            let s = (peak.time_sec - 8.0).max(0.0);
+            let e = (s + 35.0).min(total_dur);
+            if e - s < 8.0 {
+                continue;
+            }
+            let cand = ClipPreset {
+                id: format!("audio-peak-{}", idx + 1),
+                label: format!("Audio Highlight #{} ({})", idx + 1, format_youtube_timestamp(peak.time_sec)),
+                start_sec: (s * 10.0).round() / 10.0,
+                end_sec: (e * 10.0).round() / 10.0,
+                reason: format!("Strong audio energy peak ({:.1} dB) detected around {}.", peak.rms_db, format_youtube_timestamp(peak.time_sec)),
+                score: Some(80),
+                ..ClipPreset::default()
+            };
+            if picked.iter().any(|p| clips_overlap_heavily(p, &cand)) {
+                continue;
+            }
+            picked.push(cand);
         }
         if !picked.is_empty() {
             return Ok(picked);

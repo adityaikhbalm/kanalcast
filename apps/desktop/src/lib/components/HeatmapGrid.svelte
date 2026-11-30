@@ -1,7 +1,9 @@
 <script lang="ts">
   import { openExternalUrl } from '../api';
   import { i18n } from '../i18n/index.svelte';
+  import { formatTimezoneCompact } from '../timezones';
   import Icon from './Icon.svelte';
+  import TimezoneQuickSelect from './TimezoneQuickSelect.svelte';
 
   interface Props {
     heatmap: number[][];
@@ -10,6 +12,8 @@
     igRealtimeUpdatedAt?: string | null;
     ytTrendingUpdatedAt?: string | null;
     timezone: string;
+    savingTimezone?: boolean;
+    onChangeTimezone?: (nextTz: string) => Promise<void>;
     onSelectSlot?: (weekday: number, hour: number) => void;
   }
 
@@ -20,6 +24,8 @@
     igRealtimeUpdatedAt = null,
     ytTrendingUpdatedAt = null,
     timezone,
+    savingTimezone = false,
+    onChangeTimezone,
     onSelectSlot,
   }: Props = $props();
 
@@ -92,10 +98,10 @@
 
 <div class="hm-wrap">
   <div class="hm-head">
-    <div>
+    <div class="hm-head-title">
       <h2 class="section-title">{i18n.t.heatmap.title}</h2>
       <p class="hm-sub mono">
-        {timezone}
+        {formatTimezoneCompact(timezone)}
         {#if activeSourceLabel}
           · <span class="hm-source-badge">{i18n.t.heatmap.sourcePrefix}: {activeSourceLabel}</span>
         {:else if selectedPlatform === 'instagram' && igRealtimeUpdatedAt}
@@ -105,13 +111,23 @@
         {/if}
       </p>
     </div>
-    {#if hasRealData}
-      <div class="hm-legend" aria-hidden="true">
-        <span class="leg-item"><span class="swatch lv-0"></span>{i18n.t.heatmap.low}</span>
-        <span class="leg-item"><span class="swatch lv-2"></span>{i18n.t.heatmap.mid}</span>
-        <span class="leg-item"><span class="swatch lv-4"></span>{i18n.t.heatmap.high}</span>
-      </div>
-    {/if}
+    <div class="hm-head-right">
+      {#if onChangeTimezone}
+        <TimezoneQuickSelect
+          {timezone}
+          saving={savingTimezone}
+          compact={true}
+          onChange={onChangeTimezone}
+        />
+      {/if}
+      {#if hasRealData}
+        <div class="hm-legend" aria-hidden="true">
+          <span class="leg-item"><span class="swatch lv-0"></span>{i18n.t.heatmap.low}</span>
+          <span class="leg-item"><span class="swatch lv-2"></span>{i18n.t.heatmap.mid}</span>
+          <span class="leg-item"><span class="swatch lv-4"></span>{i18n.t.heatmap.high}</span>
+        </div>
+      {/if}
+    </div>
   </div>
 
   <div class="hm-toolbar">
@@ -227,6 +243,20 @@
     align-items: flex-start;
     gap: 10px;
     flex-wrap: wrap;
+  }
+
+  .hm-head-title {
+    min-width: 0;
+    flex: 1 1 165px;
+  }
+
+  .hm-head-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 7px;
+    flex-shrink: 0;
+    max-width: 100%;
   }
 
   .hm-sub {
@@ -429,5 +459,12 @@
     font-size: 12.5px;
     line-height: 1.55;
     color: var(--text-secondary);
+  }
+
+  @media (max-width: 640px) {
+    .hm-head-right {
+      align-items: flex-start;
+      width: 100%;
+    }
   }
 </style>

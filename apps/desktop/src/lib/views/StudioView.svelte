@@ -5,8 +5,10 @@
     formatDuration,
     isTauriRuntime,
     mediaUrlFromPath,
+    onClipRenderProgress,
     onWhisperDownloadProgress,
     openExternalUrl,
+    pickAudioFile,
     pickImage,
     pickPath,
     pickSrtFile,
@@ -16,25 +18,31 @@
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
   import StudioBatchDrawer, { type StudioTarget } from '../components/StudioBatchDrawer.svelte';
+  import StudioProDrawer from '../components/StudioProDrawer.svelte';
   import StudioWorkflowBar from '../components/StudioWorkflowBar.svelte';
+  import SubtitleEditorDrawer from '../components/SubtitleEditorDrawer.svelte';
   import TemplateLibraryDrawer from '../components/TemplateLibraryDrawer.svelte';
   import VerticalFeedPreview from '../components/VerticalFeedPreview.svelte';
   import VideoClipPreview from '../components/VideoClipPreview.svelte';
   import { i18n } from '../i18n/index.svelte';
   import type {
     AppConfig,
+    AudioPeak,
     ClipPreset,
     ClipResult,
     ContentTemplate,
+    EncoderCapabilities,
     FaceTrackKeyframe,
     Platform,
     PlatformPayload,
     ProjectImport,
+    RenderProgressEvent,
     SeoPackage,
     TitleScore,
     VerticalCropMode,
     WhisperDownloadProgress,
     WhisperStatus,
+    WordTimestamp,
   } from '../types';
 
   interface Props {
@@ -91,6 +99,12 @@
   let downloadingWhisper = $state(false);
   let whisperProgress = $state<WhisperDownloadProgress | null>(null);
   let unlistenWhisper: (() => void) | null = null;
+  let renderProgress = $state<RenderProgressEvent | null>(null);
+  let unlistenRender: (() => void) | null = null;
+  let encoderCaps = $state<EncoderCapabilities | null>(null);
+  let wordTimestamps = $state.raw<WordTimestamp[]>([]);
+  let audioPeaks = $state.raw<AudioPeak[]>([]);
+  let subtitleEditorOpen = $state(false);
 
   $effect(() => {
     if (suggestedScheduleLocal && suggestedScheduleSeq > lastAppliedSeq) {
@@ -118,7 +132,7 @@
     }
   });
 
-  // Clip controls + opt-in moving face/character auto-track + karaoke .ASS + multi-clip bin
+  // Clip controls + opt-in moving face/speaker auto-track + Studio Pro DSP/brand/export options
   let clipStart = $state(0);
   let clipEnd = $state(35);
   let clipCropMode = $state<VerticalCropMode>('pad_blur');
@@ -128,7 +142,30 @@
   let trackingBusy = $state(false);
   let burnSubtitles = $state(true);
   let karaokeSubtitles = $state(true);
-  let subtitleStyle = $state<'karaoke' | 'amber' | 'classic'>('karaoke');
+  let subtitleStyle = $state<string>('cobalt');
+  let subtitleFont = $state('Segoe UI');
+  let subtitlePosition = $state('bottom_safe');
+  let subtitleFontSize = $state(60);
+  let subtitleMaxWords = $state(4);
+  let hookBannerText = $state('');
+  let hookBannerSec = $state(3.2);
+  let outroCtaText = $state('');
+  let removeSilence = $state(false);
+  let silenceThresholdDb = $state(-34);
+  let silenceMinSec = $state(0.65);
+  let voiceEnhance = $state(false);
+  let bgmPath = $state('');
+  let bgmVolume = $state(0.22);
+  let targetLufs = $state(-14);
+  let showProgressBar = $state(false);
+  let watermarkPath = $state('');
+  let watermarkOpacity = $state(0.65);
+  let watermarkPosition = $state('top_right');
+  let splitFaceZoom = $state(1.5);
+  let splitFaceX = $state(0);
+  let splitFaceY = $state(0);
+  let outputFps = $state(30);
+  let hwEncoder = $state('auto');
   let renderedClip = $state<ClipResult | null>(null);
   let renderedClips = $state<ClipResult[]>([]);
 
@@ -314,16 +351,47 @@
     }
   }
 
+  let activeSampleSubtitleLine = $derived.by(() => {
+    const raw = seo?.srt_subtitles ?? '';
+    if (!raw.trim()) return '';
+    for (const block of raw.replace(/\r\n/g, '\n').split(/\n{2,}/)) {
+      const lines = block
+        .split('\n')
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const tsIdx = lines.findIndex((l) => l.includes('-->'));
+      if (tsIdx >= 0 && lines.length > tsIdx + 1) {
+        const text = lines.slice(tsIdx + 1).join(' ').trim();
+        if (text) return text;
+      }
+    }
+    return '';
+  });
+
+  async function refreshEncoderCapabilities() {
+    if (!isTauriRuntime()) return;
+    try {
+      encoderCaps = await api.detectEncoders();
+    } catch {
+      // Fall back silently to CPU default
+    }
+  }
+
   onMount(async () => {
     void refreshRecentProjects();
     void refreshTemplates();
+    void refreshEncoderCapabilities();
     unlistenWhisper = await onWhisperDownloadProgress((p) => {
       whisperProgress = p;
+    });
+    unlistenRender = await onClipRenderProgress((p) => {
+      renderProgress = p;
     });
   });
 
   onDestroy(() => {
     unlistenWhisper?.();
+    unlistenRender?.();
     if (copiedTimer) clearTimeout(copiedTimer);
   });
 
@@ -347,6 +415,9 @@
     renderedClip = null;
     renderedClips = [];
     trackKeyframes = [];
+    wordTimestamps = [];
+    audioPeaks = [];
+    subtitleEditorOpen = false;
     lastPublishedShortId = null;
     ytThumbPath = '';
     ytSrtPath = '';
@@ -380,6 +451,19 @@
       kind: 'ok',
       text: `${noticePrefix} '${imported.name}' (${imported.chapters.length} ${i18n.t.studio.chaptersWord}, ${imported.recommended_clips.length} ${i18n.t.studio.clipsWord}).`,
     };
+
+    // Scan vocal energy peaks quietly in the background so timeline highlight markers appear.
+    const mediaSrc = imported.master_video_path ?? imported.share_video_path;
+    if (mediaSrc && isTauriRuntime()) {
+      void api
+        .detectAudioPeaks(mediaSrc)
+        .then((peaks) => {
+          if (project?.id === imported.id) {
+            audioPeaks = peaks;
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   async function attachScriptFile() {
@@ -553,12 +637,11 @@
     if (preset.karaoke_subtitles !== undefined) {
       karaokeSubtitles = preset.karaoke_subtitles;
     }
-    if (
-      preset.subtitle_style === 'karaoke' ||
-      preset.subtitle_style === 'amber' ||
-      preset.subtitle_style === 'classic'
-    ) {
+    if (preset.subtitle_style) {
       subtitleStyle = preset.subtitle_style;
+    }
+    if (preset.hook_banner_text !== undefined && preset.hook_banner_text !== null) {
+      hookBannerText = preset.hook_banner_text;
     }
     trackKeyframes = [];
   }
@@ -598,6 +681,10 @@
     }
   }
 
+  function hasTimedSrtCues(raw: string | undefined | null): boolean {
+    return Boolean(raw && raw.includes('-->'));
+  }
+
   async function runAiAutoClip() {
     if (!project) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
@@ -608,11 +695,33 @@
       return;
     }
     busyAction = 'ai_clips';
-    busyMessage = i18n.t.studio.busyAiClips;
     toast = null;
     try {
-      const clips = await api.detectAiViralClips(project, seo?.srt_subtitles ?? '');
-      project = { ...project, recommended_clips: clips };
+      let currentProject = project;
+      let currentSrt = seo?.srt_subtitles ?? '';
+
+      // Automatically transcribe audio via Whisper first if no timed .SRT cues exist yet.
+      const src = currentProject.master_video_path ?? currentProject.share_video_path;
+      if (!hasTimedSrtCues(currentSrt) && whisperStatus?.ready && src) {
+        busyMessage = i18n.t.studio.busyAiClipsWhisper;
+        const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
+        const tr = await api.transcribeVideoDetailed(src, srtPath);
+        currentSrt = tr.srt;
+        wordTimestamps = tr.words;
+        ytSrtPath = srtPath;
+        if (seo) {
+          seo = { ...seo, srt_subtitles: tr.srt };
+        }
+        if (narrationSource !== 'script_file') {
+          currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
+          project = currentProject;
+          narrationSource = 'whisper_audio';
+        }
+      }
+
+      busyMessage = i18n.t.studio.busyAiClips;
+      const clips = await api.detectAiViralClips(currentProject, currentSrt);
+      project = { ...currentProject, recommended_clips: clips };
       if (clips.length > 0) {
         selectPreset(clips[0]);
       }
@@ -728,23 +837,68 @@
     busyMessage = i18n.t.studio.busyWhisper;
     toast = null;
     try {
-      const srt = await api.transcribeVideoSrt(src);
+      const srtPath = `${project?.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
+      const tr = await api.transcribeVideoDetailed(src, srtPath);
+      wordTimestamps = tr.words;
       if (seo) {
-        seo = { ...seo, srt_subtitles: srt };
+        seo = { ...seo, srt_subtitles: tr.srt };
       }
       if (project && narrationSource !== 'script_file') {
-        project = { ...project, narration_text: srtToPlainText(srt) };
+        project = { ...project, narration_text: srtToPlainText(tr.srt) };
         narrationSource = 'whisper_audio';
       }
-      const srtPath = `${project?.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
-      await api.writeSrt(srtPath, srt);
       ytSrtPath = srtPath;
-      toast = { kind: 'ok', text: `${i18n.t.studio.whisperSuccess} (${srtPath})` };
+      const wordNote = tr.words.length > 0 ? ` · ${tr.words.length} word-timestamps` : '';
+      toast = { kind: 'ok', text: `${i18n.t.studio.whisperSuccess}${wordNote} (${srtPath})` };
     } catch (err) {
       toast = { kind: 'err', text: String(err), showAiLink: true };
     } finally {
       busyAction = null;
       busyMessage = null;
+    }
+  }
+
+  async function saveEditedSrt(nextSrt: string) {
+    if (seo) {
+      seo = { ...seo, srt_subtitles: nextSrt };
+    }
+    if (project && narrationSource !== 'script_file') {
+      project = { ...project, narration_text: srtToPlainText(nextSrt) };
+    }
+    if (isTauriRuntime()) {
+      const targetPath =
+        ytSrtPath.trim() || `${project?.root_dir || '.'}/kanalcast_exports/subtitles_edited.srt`;
+      await api.writeSrt(targetPath, nextSrt);
+      ytSrtPath = targetPath;
+    }
+    subtitleEditorOpen = false;
+    toast = { kind: 'ok', text: i18n.t.studio.subtitleEditorSavedMsg };
+  }
+
+  async function pickBgmFile() {
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const p = await pickAudioFile();
+    if (p) bgmPath = p;
+  }
+
+  async function pickWatermarkFile() {
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const p = await pickImage();
+    if (p) watermarkPath = p;
+  }
+
+  async function openRenderedFolder(path: string) {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.revealInFolder(path);
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
     }
   }
 
@@ -839,12 +993,12 @@
       const src = currentProject.master_video_path ?? currentProject.share_video_path;
       if (narrationSource === 'none' && whisperStatus?.ready && src) {
         busyMessage = i18n.t.studio.busyAutoWhisper;
-        const srt = await api.transcribeVideoSrt(src);
         const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
-        await api.writeSrt(srtPath, srt);
+        const tr = await api.transcribeVideoDetailed(src, srtPath);
+        wordTimestamps = tr.words;
         ytSrtPath = srtPath;
-        currentSeo = { ...currentSeo, srt_subtitles: srt };
-        currentProject = { ...currentProject, narration_text: srtToPlainText(srt) };
+        currentSeo = { ...currentSeo, srt_subtitles: tr.srt };
+        currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
         project = currentProject;
         seo = currentSeo;
         narrationSource = 'whisper_audio';
@@ -883,6 +1037,54 @@
     }
   }
 
+  function buildClipPresetPayload(
+    base: Partial<ClipPreset>,
+    srtPath: string | null,
+  ): ClipPreset {
+    const resolvedCropMode: VerticalCropMode = autoTrackFace
+      ? 'crop'
+      : (base.crop_mode ?? clipCropMode);
+    const trimmedHook = (base.hook_banner_text ?? hookBannerText).trim();
+    const trimmedOutro = outroCtaText.trim();
+    return {
+      id: base.id ?? 'studio-clip',
+      label: base.label ?? 'Studio 9:16 Clip',
+      start_sec: base.start_sec ?? clipStart,
+      end_sec: base.end_sec ?? clipEnd,
+      crop_mode: resolvedCropMode,
+      crop_x_offset: base.crop_x_offset ?? clipPanX,
+      burn_subtitles: burnSubtitles && Boolean(srtPath),
+      target_lufs: targetLufs,
+      reason: base.reason ?? 'Desktop Studio export',
+      auto_track_face: autoTrackFace,
+      karaoke_subtitles: burnSubtitles && karaokeSubtitles,
+      subtitle_style: subtitleStyle,
+      score: base.score ?? null,
+      subtitle_font: subtitleFont,
+      subtitle_position: subtitlePosition,
+      subtitle_font_size: subtitleFontSize,
+      subtitle_max_words: subtitleMaxWords,
+      hook_banner_text: trimmedHook || null,
+      hook_banner_sec: hookBannerSec,
+      show_progress_bar: showProgressBar,
+      watermark_path: watermarkPath.trim() || null,
+      watermark_opacity: watermarkOpacity,
+      watermark_position: watermarkPosition,
+      outro_cta_text: trimmedOutro || null,
+      remove_silence: removeSilence,
+      silence_threshold_db: silenceThresholdDb,
+      silence_min_sec: silenceMinSec,
+      voice_enhance: voiceEnhance,
+      bgm_path: bgmPath.trim() || null,
+      bgm_volume: bgmVolume,
+      split_face_x_offset: splitFaceX,
+      split_face_y_offset: splitFaceY,
+      split_face_zoom: splitFaceZoom,
+      output_fps: outputFps,
+      hw_encoder: hwEncoder,
+    };
+  }
+
   async function renderVerticalClip() {
     const src = project?.master_video_path ?? project?.share_video_path;
     if (!src) {
@@ -895,39 +1097,30 @@
     }
     busyAction = 'render';
     busyMessage = i18n.t.studio.busyRender;
+    renderProgress = null;
     toast = null;
     try {
       const srtPath = await prepareSrtForClip();
       const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(clipStart)}_${Math.floor(clipEnd)}.mp4`;
-      const res = await api.renderClip(
-        src,
-        outPath,
-        {
-          id: 'studio-clip',
-          label: 'Studio 9:16 Clip',
-          start_sec: clipStart,
-          end_sec: clipEnd,
-          crop_mode: autoTrackFace ? 'crop' : clipCropMode,
-          crop_x_offset: clipPanX,
-          burn_subtitles: burnSubtitles && Boolean(srtPath),
-          target_lufs: -14.0,
-          reason: 'Desktop Studio export',
-          auto_track_face: autoTrackFace,
-          karaoke_subtitles: burnSubtitles && karaokeSubtitles,
-          subtitle_style: subtitleStyle,
-        },
-        srtPath,
-      );
+      const preset = buildClipPresetPayload({}, srtPath);
+      const res = await api.renderClip(src, outPath, preset, srtPath);
       registerRenderedClip(res);
+      const extraNotes: string[] = [];
+      if (res.encoder_used) extraNotes.push(res.encoder_used);
+      if ((res.silence_removed_sec ?? 0) > 0) {
+        extraNotes.push(`-${res.silence_removed_sec?.toFixed(1)}s dead air`);
+      }
+      const suffix = extraNotes.length > 0 ? ` [${extraNotes.join(', ')}]` : '';
       toast = {
         kind: 'ok',
-        text: `${i18n.t.studio.clipReady} (${res.width}x${res.height}, ${res.duration_sec.toFixed(1)}s, ${(res.size_bytes / 1048576).toFixed(1)} MB).`,
+        text: `${i18n.t.studio.clipReady} (${res.width}x${res.height}, ${res.duration_sec.toFixed(1)}s, ${(res.size_bytes / 1048576).toFixed(1)} MB)${suffix}.`,
       };
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
     } finally {
       busyAction = null;
       busyMessage = null;
+      renderProgress = null;
     }
   }
 
@@ -944,27 +1137,17 @@
     }
     busyAction = 'render_batch';
     busyMessage = i18n.t.studio.renderingAllClips;
+    renderProgress = null;
     toast = null;
     let okCount = 0;
     try {
       const srtPath = await prepareSrtForClip();
       for (let idx = 0; idx < list.length; idx += 1) {
-        const preset = list[idx];
+        const presetItem = list[idx];
         busyMessage = `${i18n.t.studio.renderingAllClips} (${idx + 1}/${list.length})`;
-        const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_${idx + 1}_${Math.floor(preset.start_sec)}_${Math.floor(preset.end_sec)}.mp4`;
-        const res = await api.renderClip(
-          src,
-          outPath,
-          {
-            ...preset,
-            crop_mode: autoTrackFace ? 'crop' : preset.crop_mode,
-            burn_subtitles: burnSubtitles && Boolean(srtPath),
-            auto_track_face: autoTrackFace,
-            karaoke_subtitles: burnSubtitles && karaokeSubtitles,
-            subtitle_style: subtitleStyle,
-          },
-          srtPath,
-        );
+        const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_${idx + 1}_${Math.floor(presetItem.start_sec)}_${Math.floor(presetItem.end_sec)}.mp4`;
+        const built = buildClipPresetPayload(presetItem, srtPath);
+        const res = await api.renderClip(src, outPath, built, srtPath);
         registerRenderedClip(res);
         okCount += 1;
       }
@@ -977,6 +1160,7 @@
     } finally {
       busyAction = null;
       busyMessage = null;
+      renderProgress = null;
     }
   }
 
@@ -1028,6 +1212,13 @@
       auto_track_face: autoTrackFace,
       karaoke_subtitles: karaokeSubtitles,
       subtitle_style: subtitleStyle,
+      subtitle_font: subtitleFont,
+      subtitle_position: subtitlePosition,
+      remove_silence: removeSilence,
+      voice_enhance: voiceEnhance,
+      show_progress_bar: showProgressBar,
+      hook_banner_text: hookBannerText.trim() || null,
+      outro_cta_text: outroCtaText.trim() || null,
       created_at: new Date().toISOString(),
     };
     savingTemplate = true;
@@ -1050,13 +1241,16 @@
     clipCropMode = tpl.crop_mode;
     autoTrackFace = tpl.auto_track_face;
     karaokeSubtitles = tpl.karaoke_subtitles;
-    if (
-      tpl.subtitle_style === 'karaoke' ||
-      tpl.subtitle_style === 'amber' ||
-      tpl.subtitle_style === 'classic'
-    ) {
+    if (tpl.subtitle_style) {
       subtitleStyle = tpl.subtitle_style;
     }
+    if (tpl.subtitle_font) subtitleFont = tpl.subtitle_font;
+    if (tpl.subtitle_position) subtitlePosition = tpl.subtitle_position;
+    if (tpl.remove_silence !== undefined) removeSilence = tpl.remove_silence;
+    if (tpl.voice_enhance !== undefined) voiceEnhance = tpl.voice_enhance;
+    if (tpl.show_progress_bar !== undefined) showProgressBar = tpl.show_progress_bar;
+    if (tpl.hook_banner_text !== undefined) hookBannerText = tpl.hook_banner_text ?? '';
+    if (tpl.outro_cta_text !== undefined) outroCtaText = tpl.outro_cta_text ?? '';
     if (tpl.hook_template.trim()) {
       if (activeTarget === 'youtube_shorts') {
         shortsTitle = tpl.hook_template;
@@ -1350,6 +1544,75 @@
       busyMessage = null;
     }
   }
+
+  async function dispatchDripCampaign(intervalDays: number, hourLocal: number) {
+    if (renderedClips.length < 2) {
+      toast = { kind: 'err', text: i18n.t.studio.dripNoClipsErr };
+      return;
+    }
+    const shortTargets: StudioTarget[] = (
+      ['youtube_shorts', 'instagram', 'tiktok', 'facebook'] as StudioTarget[]
+    ).filter((t) => batchTargets[t]);
+    if (shortTargets.length === 0) {
+      toast = { kind: 'err', text: i18n.t.studio.batchNoneErr };
+      return;
+    }
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+
+    busyAction = 'publish';
+    busyMessage = `${i18n.t.studio.busySchedule} Drip Campaign (${renderedClips.length} clip)...`;
+    toast = null;
+
+    const startDate = new Date();
+    startDate.setDate(startDate.getDate() + 1);
+    startDate.setHours(hourLocal, 0, 0, 0);
+
+    let scheduledOk = 0;
+    let failedCount = 0;
+    const orderedClips = [...renderedClips].reverse();
+
+    try {
+      for (let cIdx = 0; cIdx < orderedClips.length; cIdx += 1) {
+        const clip = orderedClips[cIdx];
+        const dayOffset = cIdx * Math.max(1, intervalDays);
+        for (let pIdx = 0; pIdx < shortTargets.length; pIdx += 1) {
+          const t = shortTargets[pIdx];
+          const built = buildTargetDispatch(t);
+          if ('error' in built) {
+            failedCount += 1;
+            continue;
+          }
+          const slotDate = new Date(startDate.getTime());
+          slotDate.setDate(slotDate.getDate() + dayOffset);
+          slotDate.setMinutes(slotDate.getMinutes() + pIdx * 30);
+
+          try {
+            await api.scheduleJob({
+              project_id: project?.id ?? null,
+              local_video_path: clip.output_path,
+              scheduled_for: slotDate.toISOString(),
+              payload: built.payload,
+              force_queue: false,
+            });
+            scheduledOk += 1;
+          } catch {
+            failedCount += 1;
+          }
+        }
+      }
+      await onJobCreated();
+      toast = {
+        kind: scheduledOk > 0 ? 'ok' : 'err',
+        text: `${i18n.t.studio.dripDonePrefix} ${scheduledOk} job${failedCount > 0 ? ` (${failedCount} gagal)` : ''}.`,
+      };
+    } finally {
+      busyAction = null;
+      busyMessage = null;
+    }
+  }
 </script>
 
 <div class="studio view-enter">
@@ -1550,7 +1813,33 @@
   {/if}
 
   {#if busyMessage}
-    <div class="banner banner-amber" role="status" aria-live="polite">{busyMessage}</div>
+    <div class="banner banner-amber" role="status" aria-live="polite">
+      <div class="busy-stack">
+        <span>{busyMessage}</span>
+        {#if renderProgress}
+          <div class="render-prog-meta mono">
+            <span>
+              {renderProgress.stage === 'silence_scan'
+                ? i18n.t.studio.renderStageSilence
+                : renderProgress.stage === 'face_track'
+                  ? i18n.t.studio.renderStageTrack
+                  : renderProgress.stage.startsWith('render:')
+                    ? `${i18n.t.studio.renderStageEncode} (${renderProgress.stage.slice(7)})`
+                    : i18n.t.studio.renderStagePrepare}
+            </span>
+            <span>
+              {renderProgress.percent}%
+              {#if renderProgress.speed}
+                · {renderProgress.speed}
+              {/if}
+            </span>
+          </div>
+          <div class="dl-track">
+            <div class="dl-fill" style={`width: ${renderProgress.percent}%;`}></div>
+          </div>
+        {/if}
+      </div>
+    </div>
   {/if}
 
   <div class="studio-grid">
@@ -1601,6 +1890,7 @@
           cropXOffset={clipPanX}
           {autoTrackFace}
           {trackKeyframes}
+          {audioPeaks}
           {trackingBusy}
           onRangeChange={(s, e) => {
             clipStart = s;
@@ -1618,39 +1908,78 @@
           onPickFolder={browseFolder}
         />
 
-        <!-- Subtitle & Karaoke .ASS Options -->
-        <div class="clip-footer">
-          <div class="subtitle-controls">
-            <label class="studio-check">
-              <input type="checkbox" bind:checked={burnSubtitles} />
-              <span>{i18n.t.studio.burnSubtitles}</span>
-            </label>
-            {#if burnSubtitles}
-              <div class="karaoke-row">
-                <label class="studio-check">
-                  <input type="checkbox" bind:checked={karaokeSubtitles} />
-                  <span>{i18n.t.studio.karaokeToggleLabel}</span>
-                </label>
-                <div class="style-picker">
-                  <label class="field-label style-label" for="sub-style">
-                    {i18n.t.studio.subtitleStyleLabel}
-                  </label>
-                  <select id="sub-style" class="select select-compact" bind:value={subtitleStyle}>
-                    <option value="karaoke">{i18n.t.studio.styleKaraokeTeal}</option>
-                    <option value="amber">{i18n.t.studio.styleKaraokeAmber}</option>
-                    <option value="classic">{i18n.t.studio.styleClassic}</option>
-                  </select>
-                </div>
-              </div>
-            {/if}
-          </div>
+        <!-- Tabbed Studio Pro Controls (Subtitle/Hook, Audio DSP, Split-Screen/Brand, Export/GPU) -->
+        <StudioProDrawer
+          cropMode={clipCropMode}
+          bind:burnSubtitles
+          bind:karaokeSubtitles
+          bind:subtitleStyle
+          bind:subtitleFont
+          bind:subtitlePosition
+          bind:subtitleFontSize
+          bind:subtitleMaxWords
+          bind:hookBannerText
+          bind:hookBannerSec
+          bind:outroCtaText
+          wordCount={wordTimestamps.length}
+          hasSrt={Boolean(seo?.srt_subtitles.trim())}
+          bind:removeSilence
+          bind:silenceThresholdDb
+          bind:silenceMinSec
+          bind:voiceEnhance
+          bind:bgmPath
+          bind:bgmVolume
+          bind:targetLufs
+          bind:showProgressBar
+          bind:watermarkPath
+          bind:watermarkOpacity
+          bind:watermarkPosition
+          bind:splitFaceZoom
+          bind:splitFaceX
+          bind:splitFaceY
+          bind:outputFps
+          bind:hwEncoder
+          {encoderCaps}
+          {subtitleEditorOpen}
+          onToggleSubtitleEditor={() => (subtitleEditorOpen = !subtitleEditorOpen)}
+          onPickBgm={pickBgmFile}
+          onPickWatermark={pickWatermarkFile}
+        />
 
-          {#if renderedClip}
+        {#if subtitleEditorOpen}
+          <div class="sub-editor-wrap">
+            <SubtitleEditorDrawer
+              srtContent={seo?.srt_subtitles ?? ''}
+              {clipStart}
+              {clipEnd}
+              wordCount={wordTimestamps.length}
+              onSave={saveEditedSrt}
+              onClose={() => (subtitleEditorOpen = false)}
+            />
+          </div>
+        {/if}
+
+        {#if renderedClip}
+          <div class="clip-footer">
             <span class="tag tag-accent mono">
               {i18n.t.studio.activeClipBadge}: {renderedClip.width}x{renderedClip.height} ({renderedClip.duration_sec.toFixed(1)}s)
             </span>
-          {/if}
-        </div>
+            {#if renderedClip.encoder_used}
+              <span class="tag tag-neutral mono">{renderedClip.encoder_used}</span>
+            {/if}
+            {#if (renderedClip.silence_removed_sec ?? 0) > 0}
+              <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}s dead air</span>
+            {/if}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => renderedClip && void openRenderedFolder(renderedClip.output_path)}
+            >
+              <Icon name="folder" size={13} />
+              <span>{i18n.t.studio.openExportFolderBtn}</span>
+            </button>
+          </div>
+        {/if}
 
         <!-- AI Auto-Clipper & Recommended Short-Form Presets -->
         <div class="presets">
@@ -1780,11 +2109,15 @@
         <VerticalFeedPreview
           platformLabel={i18n.platformName(activeTarget)}
           caption={activeVerticalCaption}
+          {renderedClip}
           thumbPath={renderedClip?.thumbnail_path ?? (ytThumbPath.trim() || null)}
           durationSec={renderedClip?.duration_sec ?? Math.max(1, clipEnd - clipStart)}
           karaokeEnabled={burnSubtitles && karaokeSubtitles}
           {subtitleStyle}
           autoTrackEnabled={autoTrackFace}
+          sampleSubtitleLine={activeSampleSubtitleLine}
+          {hookBannerText}
+          onOpenFolder={(p) => void openRenderedFolder(p)}
         />
       {/if}
 
@@ -2398,6 +2731,7 @@
             targets={studioTargets}
             selected={batchTargets}
             staggerHours={batchStaggerHours}
+            renderedClipCount={renderedClips.length}
             disabled={Boolean(busyMessage)}
             onToggleTarget={(t, checked) => {
               batchTargets[t] = checked;
@@ -2407,6 +2741,7 @@
             }}
             onApplyCampaignPreset={applyCampaignPreset}
             onDispatch={dispatchBatch}
+            onDispatchDrip={dispatchDripCampaign}
           />
         {/if}
       </section>
@@ -2490,6 +2825,26 @@
   .dl-stage {
     font-size: 11.5px;
     color: var(--text-secondary);
+  }
+
+  .busy-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .render-prog-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .sub-editor-wrap {
+    margin-top: 10px;
   }
 
   .sched-presets {
@@ -2659,39 +3014,6 @@
     align-items: flex-start;
     flex-wrap: wrap;
     gap: 10px;
-  }
-
-  .subtitle-controls {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    flex: 1 1 280px;
-  }
-
-  .karaoke-row {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 10px 16px;
-    padding-left: 24px;
-  }
-
-  .style-picker {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  .style-label {
-    margin: 0;
-    white-space: nowrap;
-  }
-
-  .select-compact {
-    min-height: 32px;
-    padding: 4px 28px 4px 10px;
-    font-size: 12.5px;
-    width: auto;
   }
 
   .presets {
@@ -3121,9 +3443,6 @@
     }
     .yt-mobile-card-row {
       grid-template-columns: 1fr;
-    }
-    .karaoke-row {
-      padding-left: 0;
     }
   }
 </style>

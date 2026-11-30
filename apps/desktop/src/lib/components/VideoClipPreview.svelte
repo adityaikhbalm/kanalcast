@@ -1,7 +1,7 @@
 <script lang="ts">
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
-  import type { FaceTrackKeyframe, VerticalCropMode } from '../types';
+  import type { AudioPeak, FaceTrackKeyframe, VerticalCropMode } from '../types';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -13,6 +13,7 @@
     cropXOffset: number;
     autoTrackFace?: boolean;
     trackKeyframes?: FaceTrackKeyframe[];
+    audioPeaks?: AudioPeak[];
     trackingBusy?: boolean;
     onRangeChange: (start: number, end: number) => void;
     onCropChange: (mode: VerticalCropMode, offset: number) => void;
@@ -32,6 +33,7 @@
     cropXOffset,
     autoTrackFace = false,
     trackKeyframes = [],
+    audioPeaks = [],
     trackingBusy = false,
     onRangeChange,
     onCropChange,
@@ -166,7 +168,11 @@
         <div class="pad-note">
           {cropMode === 'pad_blur'
             ? i18n.t.studio.padModeBannerBlur
-            : i18n.t.studio.padModeBannerSolid}
+            : cropMode === 'pad_solid'
+              ? i18n.t.studio.padModeBannerSolid
+              : cropMode === 'split_top_face'
+                ? i18n.t.studio.splitModeBannerTopFace
+                : i18n.t.studio.splitModeBannerTopScreen}
         </div>
       {/if}
     {:else}
@@ -216,6 +222,14 @@
         class="timeline-range"
         style={`left: ${startPct.toFixed(2)}%; width: ${widthPct.toFixed(2)}%;`}
       ></span>
+      {#each audioPeaks as pk}
+        {@const pkPct = Math.min(99, Math.max(1, (pk.time_sec / safeDuration) * 100))}
+        <span
+          class="timeline-peak"
+          style={`left: ${pkPct.toFixed(2)}%;`}
+          title={`${i18n.t.studio.audioPeaksBadge}: ${formatDuration(pk.time_sec)} (${pk.rms_db} dB)`}
+        ></span>
+      {/each}
       {#if videoSrc}
         <span class="timeline-playhead" style={`left: ${playheadPct.toFixed(2)}%;`}></span>
       {/if}
@@ -270,6 +284,8 @@
           <option value="pad_blur">{i18n.t.studio.modePadBlur}</option>
           <option value="pad_solid">{i18n.t.studio.modePadSolid}</option>
           <option value="crop">{i18n.t.studio.modeCrop}</option>
+          <option value="split_top_face">{i18n.t.studio.modeSplitTopFace}</option>
+          <option value="split_top_screen">{i18n.t.studio.modeSplitTopScreen}</option>
         </select>
       </div>
 
@@ -488,9 +504,9 @@
     width: 48px;
     height: 48px;
     border-radius: var(--radius-lg);
-    background: rgba(45, 212, 191, 0.12);
-    border: 1px solid rgba(45, 212, 191, 0.3);
-    color: #2dd4bf;
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--accent);
     display: grid;
     place-items: center;
     margin-bottom: 12px;
@@ -563,6 +579,17 @@
     bottom: 0;
     width: 2px;
     background: var(--amber);
+  }
+
+  .timeline-peak {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    width: 3px;
+    border-radius: 2px;
+    background: var(--amber);
+    opacity: 0.78;
+    pointer-events: none;
   }
 
   .controls-bar {

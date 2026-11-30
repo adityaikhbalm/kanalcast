@@ -596,21 +596,42 @@ impl YoutubeClient {
     }
 
     /// Fetches realtime trending videos from YouTube Data API v3 (`chart=mostPopular`, 1 quota unit).
+    /// Fetches real-time YouTube `mostPopular` trending videos for a region and optional category.
+    /// When YouTube does not maintain a dedicated `mostPopular` chart for `(region, category)`
+    /// (which returns HTTP 404 `notFound`), transparently falls back to filtering the regional
+    /// `mostPopular` feed and hydrating top-viewed videos from the past 7 days in that category.
     pub async fn fetch_trending_videos(
         &self,
         region_code: &str,
         category_id: Option<&str>,
         max_results: usize,
     ) -> Result<Vec<TrendingVideo>> {
+        let (videos, _) = self
+            .fetch_trending_videos_with_source(region_code, category_id, max_results)
+            .await?;
+        Ok(videos)
+    }
+
+    pub async fn fetch_trending_videos_with_source(
+        &self,
+        region_code: &str,
+        category_id: Option<&str>,
+        max_results: usize,
+    ) -> Result<(Vec<TrendingVideo>, String)> {
         let token = self.refresh_access_token().await?;
+        let clean_cat = category_id
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && *c != "0" && c.chars().all(|ch| ch.is_ascii_digit()));
+        let clamped = max_results.clamp(1, 50);
+
         let mut url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("part", "snippet,contentDetails,statistics");
             q.append_pair("chart", "mostPopular");
             q.append_pair("regionCode", region_code);
-            q.append_pair("maxResults", &max_results.clamp(1, 50).to_string());
-            if let Some(cat) = category_id.filter(|c| !c.is_empty() && *c != "0") {
+            q.append_pair("maxResults", &clamped.to_string());
+            if let Some(cat) = clean_cat {
                 q.append_pair("videoCategoryId", cat);
             }
         }
@@ -618,103 +639,133 @@ impl YoutubeClient {
         let resp = self.http.get(url).bearer_auth(&token).send().await?;
         let status = resp.status();
         let body_text = resp.text().await?;
-        if !status.is_success() {
-            return Err(KanalCastError::PlatformApi {
-                platform: "youtube".into(),
-                message: format!(
-                    "YouTube trending chart failed ({status}): {}",
-                    body_text.chars().take(400).collect::<String>()
-                ),
-            });
-        }
-        let json: serde_json::Value = serde_json::from_str(&body_text)?;
-        let now = Utc::now();
-        let mut out = Vec::new();
 
-        for item in json["items"].as_array().cloned().unwrap_or_default() {
-            let video_id = item["id"].as_str().unwrap_or_default().to_string();
-            if video_id.is_empty() {
-                continue;
+        if status.is_success() {
+            let json: serde_json::Value = serde_json::from_str(&body_text)?;
+            let items = json["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let mut out = parse_trending_video_items(items, Utc::now());
+            sort_trending_by_velocity(&mut out);
+            return Ok((out, "youtube_most_popular_live".into()));
+        }
+
+        // YouTube Data API v3 returns 404 `notFound` when a region has no dedicated
+        // `mostPopular` chart for the requested `videoCategoryId` (e.g. Education 27 in ID).
+        if status.as_u16() == 404 {
+            if let Some(cat) = clean_cat {
+                let fallback = self
+                    .fetch_category_rising_fallback(&token, region_code, cat, clamped)
+                    .await?;
+                return Ok((fallback, "youtube_category_rising_7d".into()));
             }
-            let snippet = &item["snippet"];
-            let stats = &item["statistics"];
-            let title = snippet["title"].as_str().unwrap_or("Untitled").to_string();
-            let channel_title = snippet["channelTitle"].as_str().unwrap_or("").to_string();
-            let published_at = snippet["publishedAt"]
-                .as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|d| d.with_timezone(&Utc))
-                .unwrap_or(now);
-            let duration_sec = parse_iso8601_duration(
-                item["contentDetails"]["duration"]
-                    .as_str()
-                    .unwrap_or("PT0S"),
-            );
-            let views = parse_u64(&stats["viewCount"]);
-            let likes = parse_u64(&stats["likeCount"]);
-            let comments = parse_u64(&stats["commentCount"]);
-            let age_hours = ((now - published_at).num_minutes().max(30) as f64) / 60.0;
-            let views_per_hour = ((views as f64 / age_hours) * 10.0).round() / 10.0;
-            let engagement_rate = if views > 0 {
-                (((likes + comments) as f64 / views as f64) * 1000.0).round() / 10.0
-            } else {
-                0.0
-            };
-            let tags: Vec<String> = snippet["tags"]
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(String::from))
-                        .take(10)
-                        .collect()
-                })
-                .unwrap_or_default();
-            // Official YouTube Shorts threshold is strictly <= 180 seconds (3 minutes).
-            // Never rely on `#shorts` tags alone because long-form/live streams often include them.
-            let is_short = duration_sec > 0.0 && duration_sec <= 180.0;
-
-            let raw_thumb = snippet["thumbnails"]["medium"]["url"]
-                .as_str()
-                .or_else(|| snippet["thumbnails"]["high"]["url"].as_str())
-                .or_else(|| snippet["thumbnails"]["default"]["url"].as_str())
-                .unwrap_or("");
-            let thumbnail_url = if crate::http::validate_https_url_hosts(
-                raw_thumb,
-                &["ytimg.com", "ggpht.com"],
-                "YouTube thumbnail URL",
-            )
-            .is_ok()
-            {
-                raw_thumb.to_string()
-            } else {
-                String::new()
-            };
-
-            out.push(TrendingVideo {
-                video_id,
-                title,
-                channel_title,
-                published_at,
-                duration_sec,
-                is_short,
-                views,
-                likes,
-                comments,
-                views_per_hour,
-                engagement_rate,
-                category_id: snippet["categoryId"].as_str().unwrap_or("0").to_string(),
-                thumbnail_url,
-                tags,
-            });
         }
 
-        // Rank by realtime velocity (views/hour) so fast-rising videos surface first.
-        out.sort_by(|a, b| {
-            b.views_per_hour
-                .partial_cmp(&a.views_per_hour)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        Ok(out)
+        Err(KanalCastError::PlatformApi {
+            platform: "youtube".into(),
+            message: format!(
+                "YouTube trending chart failed ({status}): {}",
+                yt_error_summary(&body_text)
+            ),
+        })
+    }
+
+    async fn fetch_category_rising_fallback(
+        &self,
+        token: &str,
+        region_code: &str,
+        category_id: &str,
+        max_results: usize,
+    ) -> Result<Vec<TrendingVideo>> {
+        let now = Utc::now();
+        let mut collected: Vec<TrendingVideo> = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        // Step 1 (1 quota unit): scan regional `mostPopular` (up to 50) for matching category videos.
+        let mut pop_url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
+        pop_url
+            .query_pairs_mut()
+            .append_pair("part", "snippet,contentDetails,statistics")
+            .append_pair("chart", "mostPopular")
+            .append_pair("regionCode", region_code)
+            .append_pair("maxResults", "50");
+        if let Ok(resp) = self.http.get(pop_url).bearer_auth(token).send().await {
+            if resp.status().is_success() {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let items = json["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                    for v in parse_trending_video_items(items, now) {
+                        if v.category_id == category_id && seen_ids.insert(v.video_id.clone()) {
+                            collected.push(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Step 2: if regional chart had fewer than 8 matching videos, query real recent
+        // top-viewed videos in that exact category & region over the last 7 days.
+        if collected.len() < 8 {
+            let published_after = (now - chrono::Duration::days(7)).to_rfc3339();
+            let mut search_url =
+                url::Url::parse("https://www.googleapis.com/youtube/v3/search").unwrap();
+            search_url
+                .query_pairs_mut()
+                .append_pair("part", "id")
+                .append_pair("type", "video")
+                .append_pair("videoCategoryId", category_id)
+                .append_pair("regionCode", region_code)
+                .append_pair("order", "viewCount")
+                .append_pair("publishedAfter", &published_after)
+                .append_pair("maxResults", &max_results.clamp(10, 25).to_string());
+
+            let search_resp = self.http.get(search_url).bearer_auth(token).send().await?;
+            if search_resp.status().is_success() {
+                let search_json: serde_json::Value = search_resp.json().await?;
+                let ids: Vec<String> = search_json["items"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|i| i["id"]["videoId"].as_str().map(String::from))
+                            .filter(|id| !id.is_empty() && !seen_ids.contains(id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                if !ids.is_empty() {
+                    let mut vids_url =
+                        url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
+                    vids_url
+                        .query_pairs_mut()
+                        .append_pair("part", "snippet,contentDetails,statistics")
+                        .append_pair("id", &ids.join(","));
+                    let vids_resp = self.http.get(vids_url).bearer_auth(token).send().await?;
+                    if vids_resp.status().is_success() {
+                        let vids_json: serde_json::Value = vids_resp.json().await?;
+                        let items = vids_json["items"]
+                            .as_array()
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
+                        for v in parse_trending_video_items(items, now) {
+                            if seen_ids.insert(v.video_id.clone()) {
+                                collected.push(v);
+                            }
+                        }
+                    }
+                }
+            } else if collected.is_empty() {
+                let st = search_resp.status();
+                let err_body = search_resp.text().await.unwrap_or_default();
+                return Err(KanalCastError::PlatformApi {
+                    platform: "youtube".into(),
+                    message: format!(
+                        "YouTube has no dedicated trending chart for category {category_id} in {region_code}, and category search fallback failed ({st}): {}",
+                        yt_error_summary(&err_body)
+                    ),
+                });
+            }
+        }
+
+        sort_trending_by_velocity(&mut collected);
+        collected.truncate(max_results);
+        Ok(collected)
     }
 
     /// Pulls recent channel videos + deep YouTube Analytics API v2 metrics (watch time, avg view %,
@@ -1038,4 +1089,148 @@ pub fn normalize_youtube_video_id(raw: &str) -> Option<String> {
         return Some(trimmed.to_string());
     }
     None
+}
+
+fn parse_trending_video_items(items: &[serde_json::Value], now: DateTime<Utc>) -> Vec<TrendingVideo> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let video_id = item["id"].as_str().unwrap_or_default().to_string();
+        if video_id.is_empty() {
+            continue;
+        }
+        let snippet = &item["snippet"];
+        let stats = &item["statistics"];
+        let title = snippet["title"].as_str().unwrap_or("Untitled").to_string();
+        let channel_title = snippet["channelTitle"].as_str().unwrap_or("").to_string();
+        let published_at = snippet["publishedAt"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(now);
+        let duration_sec = parse_iso8601_duration(
+            item["contentDetails"]["duration"]
+                .as_str()
+                .unwrap_or("PT0S"),
+        );
+        let views = parse_u64(&stats["viewCount"]);
+        let likes = parse_u64(&stats["likeCount"]);
+        let comments = parse_u64(&stats["commentCount"]);
+        let age_hours = ((now - published_at).num_minutes().max(30) as f64) / 60.0;
+        let views_per_hour = ((views as f64 / age_hours) * 10.0).round() / 10.0;
+        let engagement_rate = if views > 0 {
+            (((likes + comments) as f64 / views as f64) * 1000.0).round() / 10.0
+        } else {
+            0.0
+        };
+        let tags: Vec<String> = snippet["tags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .take(10)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Official YouTube Shorts threshold is strictly <= 180 seconds (3 minutes).
+        let is_short = duration_sec > 0.0 && duration_sec <= 180.0;
+
+        let raw_thumb = snippet["thumbnails"]["medium"]["url"]
+            .as_str()
+            .or_else(|| snippet["thumbnails"]["high"]["url"].as_str())
+            .or_else(|| snippet["thumbnails"]["default"]["url"].as_str())
+            .unwrap_or("");
+        let thumbnail_url = if crate::http::validate_https_url_hosts(
+            raw_thumb,
+            &["ytimg.com", "ggpht.com"],
+            "YouTube thumbnail URL",
+        )
+        .is_ok()
+        {
+            raw_thumb.to_string()
+        } else {
+            String::new()
+        };
+
+        out.push(TrendingVideo {
+            video_id,
+            title,
+            channel_title,
+            published_at,
+            duration_sec,
+            is_short,
+            views,
+            likes,
+            comments,
+            views_per_hour,
+            engagement_rate,
+            category_id: snippet["categoryId"].as_str().unwrap_or("0").to_string(),
+            thumbnail_url,
+            tags,
+        });
+    }
+    out
+}
+
+fn yt_error_summary(body: &str) -> String {
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(body) {
+        let msg = crate::http::extract_safe_json_error(&val);
+        if !msg.is_empty() && msg != "Request failed" {
+            return msg;
+        }
+    }
+    error_snippet(body, 220)
+}
+
+fn sort_trending_by_velocity(videos: &mut [TrendingVideo]) {
+    videos.sort_by(|a, b| {
+        b.views_per_hour
+            .partial_cmp(&a.views_per_hour)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_trending_enforces_strict_shorts_duration_and_thumb_host() {
+        let now = Utc::now();
+        let items = vec![
+            serde_json::json!({
+                "id": "long1234567",
+                "snippet": {
+                    "title": "1 Hour Stream #shorts",
+                    "channelTitle": "Chan",
+                    "publishedAt": now.to_rfc3339(),
+                    "categoryId": "27",
+                    "tags": ["shorts"],
+                    "thumbnails": { "medium": { "url": "https://i.ytimg.com/vi/long1234567/mqdefault.jpg" } }
+                },
+                "contentDetails": { "duration": "PT55M10S" },
+                "statistics": { "viewCount": "5000", "likeCount": "100", "commentCount": "10" }
+            }),
+            serde_json::json!({
+                "id": "short123456",
+                "snippet": {
+                    "title": "Quick Tip",
+                    "channelTitle": "Chan",
+                    "publishedAt": now.to_rfc3339(),
+                    "categoryId": "27",
+                    "thumbnails": { "medium": { "url": "https://evil.example/a.jpg" } }
+                },
+                "contentDetails": { "duration": "PT45S" },
+                "statistics": { "viewCount": "2000", "likeCount": "50", "commentCount": "5" }
+            }),
+        ];
+        let parsed = parse_trending_video_items(&items, now);
+        assert_eq!(parsed.len(), 2);
+        assert!(!parsed[0].is_short);
+        assert_eq!(
+            parsed[0].thumbnail_url,
+            "https://i.ytimg.com/vi/long1234567/mqdefault.jpg"
+        );
+        assert!(parsed[1].is_short);
+        assert!(parsed[1].thumbnail_url.is_empty());
+    }
 }

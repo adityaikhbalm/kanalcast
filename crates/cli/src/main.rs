@@ -628,6 +628,8 @@ async fn main() -> Result<()> {
             let crop_mode = match mode.to_ascii_lowercase().as_str() {
                 "crop" => VerticalCropMode::Crop,
                 "pad_solid" => VerticalCropMode::PadSolid,
+                "split_top_face" => VerticalCropMode::SplitTopFace,
+                "split_top_screen" => VerticalCropMode::SplitTopScreen,
                 _ => VerticalCropMode::PadBlur,
             };
             let preset = ClipPreset {
@@ -638,12 +640,8 @@ async fn main() -> Result<()> {
                 crop_mode,
                 crop_x_offset: pan_x,
                 burn_subtitles: srt.is_some(),
-                target_lufs: -14.0,
                 reason: "CLI export".into(),
-                auto_track_face: false,
-                karaoke_subtitles: true,
-                subtitle_style: "karaoke".into(),
-                score: None,
+                ..ClipPreset::default()
             };
             let media = MediaEngine::from_config(&cfg);
             let res = media.render_vertical_clip(&input, &output, &preset, srt.as_deref())?;

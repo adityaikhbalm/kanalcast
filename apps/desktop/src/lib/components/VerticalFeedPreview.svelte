@@ -1,46 +1,92 @@
 <script lang="ts">
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
+  import type { ClipResult } from '../types';
   import Icon from './Icon.svelte';
 
   interface Props {
     platformLabel: string;
     caption: string;
+    renderedClip?: ClipResult | null;
     thumbPath: string | null;
     durationSec: number;
     karaokeEnabled: boolean;
     subtitleStyle: string;
     autoTrackEnabled: boolean;
+    sampleSubtitleLine?: string;
+    hookBannerText?: string;
+    onOpenFolder?: (path: string) => void;
   }
 
   let {
     platformLabel,
     caption,
+    renderedClip = null,
     thumbPath,
     durationSec,
     karaokeEnabled,
     subtitleStyle,
     autoTrackEnabled,
+    sampleSubtitleLine = '',
+    hookBannerText = '',
+    onOpenFolder,
   }: Props = $props();
 
+  let showOverlay = $state(true);
+
+  let videoUrl = $derived(mediaUrlFromPath(renderedClip?.output_path ?? null));
   let thumbUrl = $derived(mediaUrlFromPath(thumbPath));
   let headline = $derived(caption.trim().split('\n')[0] || '');
+  let previewWords = $derived.by(() => {
+    const raw = sampleSubtitleLine.trim();
+    if (raw) {
+      return raw.split(/\s+/).slice(0, 4);
+    }
+    return i18n.locale === 'en'
+      ? ['Main', 'hook', 'in', 'safe']
+      : ['Hook', 'utama', 'zona', 'aman'];
+  });
 </script>
 
 <section class="panel vprev-panel">
   <div class="vprev-head">
-    <h2 class="section-title">{i18n.t.studio.verticalPreviewHeading}</h2>
+    <div class="vprev-title-row">
+      <h2 class="section-title">{i18n.t.studio.verticalPreviewHeading}</h2>
+      <span class="tag {videoUrl ? 'tag-accent' : 'tag-neutral'}">
+        {videoUrl ? i18n.t.studio.previewRenderedBadge : i18n.t.studio.previewMockBadge}
+      </span>
+    </div>
     <div class="vprev-badges">
-      <span class="tag tag-neutral">{platformLabel}</span>
-      {#if autoTrackEnabled}
-        <span class="tag tag-accent">Auto-Track</span>
+      <label class="studio-check overlay-toggle">
+        <input type="checkbox" bind:checked={showOverlay} />
+        <span>{i18n.t.studio.safeZoneToggle}</span>
+      </label>
+      {#if renderedClip && onOpenFolder}
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => onOpenFolder(renderedClip.output_path)}
+        >
+          <Icon name="folder" size={13} />
+          <span>{i18n.t.studio.openExportFolderBtn}</span>
+        </button>
       {/if}
     </div>
   </div>
 
   <div class="vprev-layout">
     <div class="phone-frame" aria-label={i18n.t.studio.verticalPreviewHeading}>
-      {#if thumbUrl}
+      {#if videoUrl}
+        <video
+          src={videoUrl}
+          poster={thumbUrl ?? undefined}
+          controls
+          playsinline
+          class="phone-video"
+        >
+          <track kind="captions" />
+        </video>
+      {:else if thumbUrl}
         <img src={thumbUrl} alt="Vertical preview" class="phone-img" width="180" height="320" />
       {:else}
         <div class="phone-empty">
@@ -49,44 +95,84 @@
         </div>
       {/if}
 
-      <div class="phone-top mono">
-        <span>{platformLabel}</span>
-        <span>{formatDuration(durationSec)}</span>
-      </div>
+      {#if showOverlay}
+        <div class="phone-top mono">
+          <span>{platformLabel}</span>
+          <span>{formatDuration(durationSec)}</span>
+        </div>
 
-      {#if karaokeEnabled}
-        <div class="phone-sub {subtitleStyle === 'amber' ? 'amber' : subtitleStyle === 'classic' ? 'classic' : 'teal'}">
-          {#if i18n.locale === 'en'}
-            <span>Main</span>
-            <strong class="active-word">hook</strong>
-            <span>in safe zone</span>
-          {:else}
-            <span>Hook</span>
-            <strong class="active-word">utama</strong>
-            <span>di zona aman</span>
-          {/if}
+        {#if !videoUrl && hookBannerText.trim()}
+          <div class="phone-hook">{hookBannerText.trim().slice(0, 48)}</div>
+        {/if}
+
+        {#if !videoUrl && karaokeEnabled}
+          <div
+            class="phone-sub {subtitleStyle === 'amber' || subtitleStyle === 'box'
+              ? 'amber'
+              : subtitleStyle === 'classic'
+                ? 'classic'
+                : subtitleStyle === 'karaoke'
+                  ? 'teal'
+                  : 'cobalt'}"
+          >
+            {#each previewWords as w, idx}
+              {#if idx === 1}
+                <strong class="active-word">{w}</strong>
+              {:else}
+                <span>{w}</span>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+
+        <div class="phone-rail" aria-hidden="true">
+          <span class="rail-dot"></span>
+          <span class="rail-dot"></span>
+          <span class="rail-dot"></span>
+        </div>
+
+        <div class="phone-bottom">
+          <div class="phone-caption">{headline || i18n.t.studio.ytTitlePlaceholder}</div>
         </div>
       {/if}
-
-      <div class="phone-rail" aria-hidden="true">
-        <span class="rail-dot"></span>
-        <span class="rail-dot"></span>
-        <span class="rail-dot"></span>
-      </div>
-
-      <div class="phone-bottom">
-        <div class="phone-caption">{headline || i18n.t.studio.ytTitlePlaceholder}</div>
-      </div>
     </div>
 
     <div class="vprev-notes">
       <div class="note-item">
-        <strong>9:16 (1080x1920)</strong>
-        <span>{formatDuration(durationSec)} · BT.709 · -14 LUFS</span>
+        <strong>
+          {renderedClip ? `${renderedClip.width}x${renderedClip.height}` : '1080x1920'} (9:16)
+        </strong>
+        <span>
+          {formatDuration(durationSec)} · BT.709 · -14 LUFS
+          {#if renderedClip?.size_bytes}
+            · {(renderedClip.size_bytes / 1048576).toFixed(1)} MB
+          {/if}
+        </span>
       </div>
-      <div class="note-item">
-        <strong>{i18n.t.studio.safeZoneToggle}</strong>
-        <span>{i18n.t.studio.burnSubtitles}</span>
+
+      {#if videoUrl}
+        <p class="vprev-hint">{i18n.t.studio.playRenderedHint}</p>
+      {/if}
+
+      <div class="telemetry-chips">
+        {#if renderedClip?.encoder_used}
+          <span class="tag tag-neutral mono">{renderedClip.encoder_used}</span>
+        {/if}
+        {#if autoTrackEnabled || renderedClip?.face_tracked}
+          <span class="tag tag-accent">Auto-Track</span>
+        {/if}
+        {#if renderedClip?.word_level_synced}
+          <span class="tag tag-accent">{i18n.t.studio.wordSyncBadge}</span>
+        {/if}
+        {#if renderedClip && (renderedClip.silence_removed_sec ?? 0) > 0}
+          <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}s dead air</span>
+        {/if}
+        {#if renderedClip?.voice_enhanced}
+          <span class="tag tag-neutral">Voice DSP</span>
+        {/if}
+        {#if renderedClip?.bgm_mixed}
+          <span class="tag tag-neutral">BGM Ducking</span>
+        {/if}
       </div>
     </div>
   </div>
@@ -107,22 +193,34 @@
     gap: 8px;
   }
 
+  .vprev-title-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
   .vprev-badges {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .overlay-toggle {
+    font-size: 12px;
   }
 
   .vprev-layout {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     gap: 16px;
     flex-wrap: wrap;
   }
 
   .phone-frame {
     position: relative;
-    width: 166px;
+    width: 196px;
     aspect-ratio: 9 / 16;
     border-radius: 16px;
     background: #0a0d14;
@@ -131,11 +229,13 @@
     flex-shrink: 0;
   }
 
+  .phone-video,
   .phone-img {
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
+    background: #000000;
   }
 
   .phone-empty {
@@ -162,13 +262,30 @@
     background: rgba(8, 10, 14, 0.72);
     padding: 3px 6px;
     border-radius: 5px;
+    pointer-events: none;
+  }
+
+  .phone-hook {
+    position: absolute;
+    top: 42px;
+    left: 12px;
+    right: 26px;
+    text-align: center;
+    font-size: 10px;
+    font-weight: 800;
+    color: #f3f5f8;
+    background: rgba(16, 19, 24, 0.88);
+    border: 1px solid rgba(92, 164, 246, 0.55);
+    padding: 4px 6px;
+    border-radius: 6px;
+    pointer-events: none;
   }
 
   .phone-sub {
     position: absolute;
     left: 10px;
-    right: 26px;
-    bottom: 74px;
+    right: 28px;
+    bottom: 82px;
     text-align: center;
     font-size: 11px;
     font-weight: 700;
@@ -176,6 +293,15 @@
     background: rgba(8, 10, 14, 0.78);
     padding: 4px 6px;
     border-radius: 5px;
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    pointer-events: none;
+  }
+
+  .phone-sub.cobalt .active-word {
+    color: #5ca4f6;
   }
 
   .phone-sub.teal .active-word {
@@ -189,33 +315,35 @@
   .phone-rail {
     position: absolute;
     right: 7px;
-    bottom: 66px;
+    bottom: 74px;
     display: flex;
     flex-direction: column;
     gap: 8px;
+    pointer-events: none;
   }
 
   .rail-dot {
     width: 14px;
     height: 14px;
     border-radius: 50%;
-    background: rgba(243, 245, 248, 0.28);
-    border: 1px solid rgba(243, 245, 248, 0.55);
+    background: rgba(243, 245, 248, 0.4);
   }
 
   .phone-bottom {
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    padding: 16px 10px 10px;
-    background: linear-gradient(transparent, rgba(8, 10, 14, 0.92));
+    left: 8px;
+    right: 28px;
+    bottom: 38px;
+    pointer-events: none;
   }
 
   .phone-caption {
-    font-size: 10.5px;
+    font-size: 10px;
     line-height: 1.3;
-    color: #f3f5f8;
+    color: #eef2f8;
+    background: rgba(8, 10, 14, 0.68);
+    padding: 4px 6px;
+    border-radius: 5px;
     display: -webkit-box;
     line-clamp: 2;
     -webkit-line-clamp: 2;
@@ -224,27 +352,39 @@
   }
 
   .vprev-notes {
-    flex: 1 1 180px;
     display: flex;
     flex-direction: column;
     gap: 10px;
+    flex: 1 1 180px;
     min-width: 0;
   }
 
   .note-item {
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    padding: 10px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-inset);
-    border: 1px solid var(--border);
-    font-size: 12px;
-    color: var(--text-secondary);
+    gap: 2px;
+    font-size: 12.5px;
   }
 
   .note-item strong {
     color: var(--text);
-    font-size: 12.5px;
+  }
+
+  .note-item span {
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
+  .vprev-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .telemetry-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
   }
 </style>

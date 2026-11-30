@@ -1,49 +1,49 @@
 :root,
 :root[data-theme='dark'] {
-  --bg-canvas: #0c0e12;
-  --bg-rail: #101319;
-  --bg-surface: #141820;
-  --bg-elevated: #1b202b;
-  --bg-hover: #222836;
-  --bg-inset: #0e1117;
-  --brand-surface: #101520;
+  --bg-canvas: #101318;
+  --bg-rail: #13171e;
+  --bg-surface: #171b23;
+  --bg-elevated: #1f242f;
+  --bg-hover: #262d3b;
+  --bg-inset: #12151c;
+  --brand-surface: #121620;
 
-  --border: #252c3b;
-  --border-subtle: rgba(143, 155, 176, 0.14);
-  --border-strong: #60708a;
+  --border: #2d3443;
+  --border-subtle: rgba(143, 153, 171, 0.16);
+  --border-strong: #667185;
 
-  --text: #f3f5f8;
-  --text-secondary: #b6c0d2;
-  --text-muted: #8f9bb0;
+  --text: #e8ecf2;
+  --text-secondary: #b4bcc9;
+  --text-muted: #8f99ab;
 
-  --accent: #2dd4bf;
-  --accent-hover: #5eead4;
-  --accent-ink: #061311;
-  --accent-soft: rgba(45, 212, 191, 0.13);
-  --accent-border: rgba(45, 212, 191, 0.36);
+  --accent: #5ca4f6;
+  --accent-hover: #7cb8fa;
+  --accent-ink: #061221;
+  --accent-soft: rgba(92, 164, 246, 0.14);
+  --accent-border: rgba(92, 164, 246, 0.38);
 
-  --amber: #f5b841;
-  --amber-hover: #f9c964;
-  --amber-ink: #181204;
-  --amber-soft: rgba(245, 184, 65, 0.14);
-  --amber-border: rgba(245, 184, 65, 0.36);
+  --amber: #e8b14a;
+  --amber-hover: #f2c36b;
+  --amber-ink: #181103;
+  --amber-soft: rgba(232, 177, 74, 0.14);
+  --amber-border: rgba(232, 177, 74, 0.36);
 
-  --danger: #f87171;
-  --danger-soft: rgba(248, 113, 113, 0.14);
-  --danger-border: rgba(248, 113, 113, 0.42);
+  --danger: #f27777;
+  --danger-soft: rgba(242, 119, 119, 0.14);
+  --danger-border: rgba(242, 119, 119, 0.42);
 
-  --hm-0: #1b212e;
-  --hm-1: #1e323c;
-  --hm-2: #195352;
-  --hm-3: #1e8278;
-  --hm-4: #2dd4bf;
+  --hm-0: #1d222d;
+  --hm-1: #1e324d;
+  --hm-2: #224b7d;
+  --hm-3: #3371b8;
+  --hm-4: #5ca4f6;
 
-  --chart-grid: rgba(143, 155, 176, 0.18);
-  --chart-area-top: rgba(45, 212, 191, 0.24);
-  --chart-area-bottom: rgba(45, 212, 191, 0.01);
+  --chart-grid: rgba(143, 153, 171, 0.18);
+  --chart-area-top: rgba(92, 164, 246, 0.24);
+  --chart-area-bottom: rgba(92, 164, 246, 0.01);
 
   --shadow-popover: 0 14px 34px rgba(0, 0, 0, 0.48);
-  --focus-ring: #2dd4bf;
+  --focus-ring: #5ca4f6;
 
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -55,50 +55,50 @@
 }
 
 :root[data-theme='light'] {
-  --bg-canvas: #f4f5f7;
-  --bg-rail: #eceff3;
-  --bg-surface: #ffffff;
-  --bg-elevated: #f8f9fb;
-  --bg-hover: #eaeef4;
-  --bg-inset: #f1f3f7;
-  --brand-surface: #121722;
+  --bg-canvas: #eceff4;
+  --bg-rail: #e5e9f0;
+  --bg-surface: #f7f8fa;
+  --bg-elevated: #ffffff;
+  --bg-hover: #e7ecf3;
+  --bg-inset: #eef1f6;
+  --brand-surface: #141925;
 
-  --border: #dce1ea;
-  --border-subtle: rgba(17, 21, 29, 0.08);
-  --border-strong: #7e8899;
+  --border: #cfd6e2;
+  --border-subtle: rgba(21, 26, 34, 0.08);
+  --border-strong: #6f7a8e;
 
-  --text: #11151d;
-  --text-secondary: #3b4454;
-  --text-muted: #556072;
+  --text: #151a22;
+  --text-secondary: #394252;
+  --text-muted: #525d70;
 
-  --accent: #0f766e;
-  --accent-hover: #115e59;
+  --accent: #1b63b8;
+  --accent-hover: #155099;
   --accent-ink: #ffffff;
-  --accent-soft: rgba(15, 118, 110, 0.1);
-  --accent-border: rgba(15, 118, 110, 0.34);
+  --accent-soft: rgba(27, 99, 184, 0.11);
+  --accent-border: rgba(27, 99, 184, 0.34);
 
-  --amber: #925406;
-  --amber-hover: #7c4705;
+  --amber: #8c5608;
+  --amber-hover: #734605;
   --amber-ink: #ffffff;
-  --amber-soft: rgba(146, 84, 6, 0.1);
-  --amber-border: rgba(146, 84, 6, 0.32);
+  --amber-soft: rgba(140, 86, 8, 0.1);
+  --amber-border: rgba(140, 86, 8, 0.32);
 
   --danger: #b91c1c;
   --danger-soft: rgba(185, 28, 28, 0.09);
   --danger-border: rgba(185, 28, 28, 0.32);
 
-  --hm-0: #e6ebf2;
-  --hm-1: #cce4e1;
-  --hm-2: #8cd0c7;
-  --hm-3: #369c91;
-  --hm-4: #0f766e;
+  --hm-0: #e3e8f0;
+  --hm-1: #c4d9f4;
+  --hm-2: #89b6eb;
+  --hm-3: #4688d6;
+  --hm-4: #1b63b8;
 
-  --chart-grid: rgba(17, 21, 29, 0.11);
-  --chart-area-top: rgba(15, 118, 110, 0.2);
-  --chart-area-bottom: rgba(15, 118, 110, 0.01);
+  --chart-grid: rgba(21, 26, 34, 0.11);
+  --chart-area-top: rgba(27, 99, 184, 0.2);
+  --chart-area-bottom: rgba(27, 99, 184, 0.01);
 
-  --shadow-popover: 0 12px 28px rgba(17, 21, 29, 0.14);
-  --focus-ring: #0f766e;
+  --shadow-popover: 0 12px 28px rgba(21, 26, 34, 0.14);
+  --focus-ring: #1b63b8;
 }
 
 *,
