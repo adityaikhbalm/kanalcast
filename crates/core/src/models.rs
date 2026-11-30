@@ -654,12 +654,22 @@ pub struct AlgorithmReport {
     pub best_slots: Vec<BestTimeSlot>,
     pub heatmap_wib: Vec<Vec<f64>>,
     /// Per-platform 7x24 heatmaps keyed by `"youtube" | "instagram" | "tiktok" | "facebook" | "threads"`.
-    /// Only populated for platforms backed by real synced channel data, Instagram `online_followers`, or live YouTube Trending.
+    /// Only populated for platforms backed by own synced channel data or realtime Instagram `online_followers`.
     #[serde(default)]
     pub platform_heatmaps: HashMap<String, Vec<Vec<f64>>>,
-    /// Verifiable source description for each populated platform heatmap (and `"all"`).
+    /// Verifiable source description for each populated own-account platform heatmap (and `"all"`).
     #[serde(default)]
     pub platform_heatmap_sources: HashMap<String, String>,
+    /// Published industry-research 7x24 local-timezone heatmaps (Buffer, Sprout Social & Hootsuite 2025-2026)
+    /// keyed by `"all" | "youtube" | "instagram" | "tiktok" | "facebook" | "threads"`.
+    #[serde(default)]
+    pub industry_heatmaps: HashMap<String, Vec<Vec<f64>>>,
+    /// Explicit source attribution for each industry-research heatmap key.
+    #[serde(default)]
+    pub industry_heatmap_sources: HashMap<String, String>,
+    /// Top local-timezone publishing slots derived from published industry research (2025-2026).
+    #[serde(default)]
+    pub industry_best_slots: Vec<BestTimeSlot>,
     /// Realtime 24-hour follower activity array (converted to user's local timezone) from Instagram `online_followers`.
     #[serde(default)]
     pub instagram_online_followers: Option<Vec<u64>>,

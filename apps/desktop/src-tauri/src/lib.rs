@@ -1,7 +1,8 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use kanalcast_core::analytics::build_algorithm_report_with_realtime;
 use kanalcast_core::config::{data_dir, db_path, AppConfig, SecretKey, SecretStore};
 use kanalcast_core::db::Database;
+use kanalcast_core::http::{validate_https_redirect_uri, validate_outbound_api_base_url};
 use kanalcast_core::media::{validate_for_platform_with_short, MediaEngine};
 use kanalcast_core::models::{
     AlgorithmReport, AudioPeak, ClipPreset, ClipResult, ContentTemplate, EncoderCapabilities,
@@ -48,9 +49,22 @@ struct ManualOAuthPending {
     redirect_uri: String,
     state: String,
     verifier: Option<String>,
+    expires_at: DateTime<Utc>,
 }
 
 struct ManualOAuthState(Mutex<Option<ManualOAuthPending>>);
+
+#[derive(Debug, Serialize)]
+pub struct MetaDiscoveryResponse {
+    pub page_id: Option<String>,
+    pub page_name: Option<String>,
+    pub ig_user_id: Option<String>,
+    pub ig_username: Option<String>,
+    pub pages_found: usize,
+    pub diagnostic: Option<String>,
+    pub config: AppConfig,
+    pub credentials: Vec<PlatformCredentialStatus>,
+}
 
 #[derive(Debug, Serialize)]
 pub struct OAuthManualStart {
@@ -84,18 +98,78 @@ fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
 }
 
+fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let mut existing: Option<PathBuf> = None;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = path;
+    loop {
+        if cursor.exists() {
+            if let Ok(canon) = std::fs::canonicalize(cursor) {
+                existing = Some(canon);
+                break;
+            }
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cursor = parent;
+    }
+    let mut out = existing.unwrap_or_else(|| path.to_path_buf());
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    #[cfg(windows)]
+    {
+        let raw = out.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        out
+    }
+}
+
 fn is_inside_data_dir(path: &Path) -> bool {
     let Ok(cfg_dir) = data_dir() else {
         return false;
     };
-    let canon_dir = std::fs::canonicalize(&cfg_dir).unwrap_or(cfg_dir);
-    let canon_target = std::fs::canonicalize(path).unwrap_or_else(|_| {
-        path.parent()
-            .and_then(|p| std::fs::canonicalize(p).ok())
-            .map(|p| p.join(path.file_name().unwrap_or_default()))
-            .unwrap_or_else(|| path.to_path_buf())
-    });
-    canon_target.starts_with(&canon_dir)
+    let norm_dir = normalize_path_for_compare(&cfg_dir);
+    let norm_target = normalize_path_for_compare(path);
+    norm_target.starts_with(&norm_dir)
+}
+
+fn reject_unsafe_ipc_path(path: &Path, label: &str, reject_symlink: bool) -> Result<(), String> {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
+        return Err(format!("Invalid or network UNC path for {label}."));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("Parent traversal ('..') is not allowed in {label} path."));
+    }
+    if reject_symlink {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("Symlinks are not allowed for {label}."));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_allowed_extension(path: &Path, allowed: &[&str], label: &str) -> Result<(), String> {
@@ -158,16 +232,22 @@ fn allow_asset_if_media(app: &tauri::AppHandle, path_str: &str) {
 #[tauri::command]
 async fn allow_media_preview_cmd(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let p = PathBuf::from(path.trim());
+    reject_unsafe_ipc_path(&p, "media preview", true)?;
     if is_inside_data_dir(&p) {
         return Err("Refusing to expose internal KanalCast config directory.".into());
     }
+    let canon = std::fs::canonicalize(&p)
+        .map_err(|_| "Media preview file does not exist.".to_string())?;
+    if is_inside_data_dir(&canon) {
+        return Err("Refusing to expose internal KanalCast config directory.".into());
+    }
     validate_allowed_extension(
-        &p,
+        &canon,
         &["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"],
         "media preview",
     )?;
     app.asset_protocol_scope()
-        .allow_file(&p)
+        .allow_file(&canon)
         .map_err(map_err)
 }
 
@@ -200,6 +280,16 @@ async fn get_system_status() -> Result<SystemStatus, String> {
 async fn save_app_config(config: AppConfig) -> Result<AppConfig, String> {
     validate_binary_name(&config.ffmpeg_bin, "ffmpeg")?;
     validate_binary_name(&config.ffprobe_bin, "ffprobe")?;
+    if !config.llm_base_url.trim().is_empty() {
+        validate_outbound_api_base_url(&config.llm_base_url, "AI Base URL").map_err(map_err)?;
+    }
+    if !config.whisper_base_url.trim().is_empty() {
+        validate_outbound_api_base_url(&config.whisper_base_url, "Whisper Base URL")
+            .map_err(map_err)?;
+    }
+    if !config.oauth_https_redirect_uri.trim().is_empty() {
+        validate_https_redirect_uri(&config.oauth_https_redirect_uri).map_err(map_err)?;
+    }
     tokio::task::spawn_blocking(move || {
         config.save().map_err(map_err)?;
         AppConfig::load().map_err(map_err)
@@ -355,22 +445,24 @@ async fn oauth_login_localhost_cmd(
                 expires_in.map(|s| (Utc::now() + chrono::Duration::seconds(s as i64)).to_rfc3339());
             let mut auto_note = String::new();
             if cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty() {
-                let (pid, iid) = meta.discover_page_and_ig_ids(&long_token).await;
+                let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
                 let mut found_id = false;
                 if cfg.meta_page_id.is_empty() {
-                    if let Some(id) = pid {
+                    if let Some(id) = disc.page_id {
                         cfg.meta_page_id = id;
                         found_id = true;
                     }
                 }
                 if cfg.meta_ig_user_id.is_empty() {
-                    if let Some(id) = iid {
+                    if let Some(id) = disc.ig_user_id {
                         cfg.meta_ig_user_id = id;
                         found_id = true;
                     }
                 }
-                if found_id {
-                    auto_note = " Page/IG IDs auto-detected.".to_string();
+                if found_id && disc.diagnostic.is_none() {
+                    auto_note = " Page & IG IDs auto-detected.".to_string();
+                } else if let Some(diag) = disc.diagnostic {
+                    auto_note = format!(" {diag}");
                 }
             }
             cfg.save().map_err(map_err)?;
@@ -389,6 +481,16 @@ async fn oauth_login_localhost_cmd(
 }
 
 #[tauri::command]
+fn oauth_cancel_manual_cmd(
+    manual_state: tauri::State<'_, ManualOAuthState>,
+) -> Result<(), String> {
+    if let Ok(mut guard) = manual_state.0.lock() {
+        *guard = None;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn oauth_start_manual_cmd(
     app: tauri::AppHandle,
     manual_state: tauri::State<'_, ManualOAuthState>,
@@ -397,9 +499,7 @@ fn oauth_start_manual_cmd(
 ) -> Result<OAuthManualStart, String> {
     let prov = provider.trim().to_ascii_lowercase();
     let redir = redirect_uri.trim().to_string();
-    if !redir.starts_with("https://") {
-        return Err("Meta, Threads, and TikTok require a valid https:// Redirect URI.".to_string());
-    }
+    validate_https_redirect_uri(&redir).map_err(map_err)?;
 
     let mut cfg = AppConfig::load().map_err(map_err)?;
     let (canonical_prov, auth_url, state, verifier) = match prov.as_str() {
@@ -446,6 +546,7 @@ fn oauth_start_manual_cmd(
             redirect_uri: redir,
             state: state.clone(),
             verifier,
+            expires_at: Utc::now() + Duration::minutes(10),
         });
     }
 
@@ -498,6 +599,12 @@ async fn oauth_complete_manual_cmd(
         .ok_or_else(|| {
             "No active OAuth Step 1 session found for this provider. Click Step 1 first.".to_string()
         })?;
+    if Utc::now() > pend.expires_at {
+        if let Ok(mut guard) = manual_state.0.lock() {
+            *guard = None;
+        }
+        return Err("OAuth Step 1 session expired (>10 minutes). Click Step 1 again.".to_string());
+    }
 
     let got_state = extract_oauth_state(&code_or_url).ok_or_else(|| {
         "Missing OAuth 'state' parameter. Click 'Copy Full URL' on the callback page (including ?code=...&state=...) and paste the full URL here."
@@ -531,22 +638,24 @@ async fn oauth_complete_manual_cmd(
                 expires_in.map(|s| (Utc::now() + chrono::Duration::seconds(s as i64)).to_rfc3339());
             let mut auto_note = String::new();
             if cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty() {
-                let (pid, iid) = meta.discover_page_and_ig_ids(&long_token).await;
+                let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
                 let mut found_id = false;
                 if cfg.meta_page_id.is_empty() {
-                    if let Some(id) = pid {
+                    if let Some(id) = disc.page_id {
                         cfg.meta_page_id = id;
                         found_id = true;
                     }
                 }
                 if cfg.meta_ig_user_id.is_empty() {
-                    if let Some(id) = iid {
+                    if let Some(id) = disc.ig_user_id {
                         cfg.meta_ig_user_id = id;
                         found_id = true;
                     }
                 }
-                if found_id {
-                    auto_note = " Page/IG IDs auto-detected.".to_string();
+                if found_id && disc.diagnostic.is_none() {
+                    auto_note = " Page & IG IDs auto-detected.".to_string();
+                } else if let Some(diag) = disc.diagnostic {
+                    auto_note = format!(" {diag}");
                 }
             }
             cfg.save().map_err(map_err)?;
@@ -598,6 +707,49 @@ async fn oauth_complete_manual_cmd(
     Ok(OAuthCompleteResult {
         provider: prov,
         message,
+        config: reloaded,
+        credentials,
+    })
+}
+
+#[tauri::command]
+async fn discover_meta_ids_cmd() -> Result<MetaDiscoveryResponse, String> {
+    let mut cfg = tokio::task::spawn_blocking(AppConfig::load)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+    let token = SecretStore::get(SecretKey::MetaAccessToken).ok_or_else(|| {
+        "Meta access token not found. Sign in to Meta first.".to_string()
+    })?;
+    let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
+    let disc = meta.discover_page_and_ig_ids_detailed(&token).await;
+
+    let mut changed = false;
+    if let Some(ref pid) = disc.page_id {
+        if cfg.meta_page_id != *pid {
+            cfg.meta_page_id = pid.clone();
+            changed = true;
+        }
+    }
+    if let Some(ref iid) = disc.ig_user_id {
+        if cfg.meta_ig_user_id != *iid {
+            cfg.meta_ig_user_id = iid.clone();
+            changed = true;
+        }
+    }
+    if changed {
+        cfg.save().map_err(map_err)?;
+    }
+
+    let reloaded = AppConfig::load().unwrap_or(cfg);
+    let credentials = SecretStore::status_report(&reloaded);
+    Ok(MetaDiscoveryResponse {
+        page_id: disc.page_id,
+        page_name: disc.page_name,
+        ig_user_id: disc.ig_user_id,
+        ig_username: disc.ig_username,
+        pages_found: disc.pages_found,
+        diagnostic: disc.diagnostic,
         config: reloaded,
         credentials,
     })
@@ -752,19 +904,33 @@ async fn fetch_llm_models_cmd(
         .trim_end_matches('/');
 
     // Prevent cross-provider/arbitrary-host key exfiltration: only attach stored cloud keys
-    // when targeting an official provider endpoint or the already-saved custom base URL.
+    // when targeting an official provider endpoint or the exact already-saved custom base URL.
     let api_key = if use_whisper {
+        if prov != "openai" && prov != "openai_compatible" {
+            return Err(
+                "Whisper model discovery only supports OpenAI or OpenAI-compatible endpoints."
+                    .into(),
+            );
+        }
         let saved_w = cfg.whisper_base_url.trim().trim_end_matches('/');
-        let saved_l = cfg.llm_base_url.trim().trim_end_matches('/');
-        let matches_saved = req_base.is_empty()
-            || (!saved_w.is_empty() && req_base.eq_ignore_ascii_case(saved_w))
-            || (!saved_l.is_empty() && req_base.eq_ignore_ascii_case(saved_l));
-        if matches_saved {
+        let req_is_openai_default =
+            req_base.is_empty() || req_base.eq_ignore_ascii_case("https://api.openai.com/v1");
+        if kanalcast_core::seo::is_localhost_url(req_base) {
+            None
+        } else if (!saved_w.is_empty() && req_base.eq_ignore_ascii_case(saved_w))
+            || (saved_w.is_empty() && req_is_openai_default)
+        {
             SecretStore::whisper_api_key(&cfg)
+        } else if saved_w.is_empty()
+            && cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
+            && !cfg.llm_base_url.trim().is_empty()
+            && req_base.eq_ignore_ascii_case(cfg.llm_base_url.trim().trim_end_matches('/'))
+        {
+            // Only fall back to LLM_API_KEY (never a dedicated WHISPER_API_KEY) when sharing LLM host.
+            SecretStore::get(SecretKey::LlmApiKey)
         } else {
             return Err(
-                "Save your new Whisper Base URL first before fetching models with your stored API key."
-                    .into(),
+                "Save your Whisper Base URL and API key first before fetching models.".into(),
             );
         }
     } else if prov == "openai_compatible" {
@@ -990,6 +1156,7 @@ async fn write_srt_file_cmd(output_path: String, srt_content: String) -> Result<
     }
     tokio::task::spawn_blocking(move || {
         let p = Path::new(&output_path);
+        reject_unsafe_ipc_path(p, "subtitle output", true)?;
         if is_inside_data_dir(p) {
             return Err("Refusing to write files inside KanalCast config directory.".into());
         }
@@ -1013,6 +1180,7 @@ async fn render_vertical_clip_cmd(
     srt_path: Option<String>,
 ) -> Result<ClipResult, String> {
     let in_p = PathBuf::from(&input_path);
+    reject_unsafe_ipc_path(&in_p, "input media", true)?;
     if is_inside_data_dir(&in_p) {
         return Err("Refusing to read input media inside KanalCast config directory.".into());
     }
@@ -1042,6 +1210,7 @@ async fn render_vertical_clip_cmd(
         }
     }
     let out_p = PathBuf::from(&output_path);
+    reject_unsafe_ipc_path(&out_p, "clip output", true)?;
     if is_inside_data_dir(&out_p) {
         return Err("Refusing to render clip inside KanalCast config directory.".into());
     }
@@ -1432,7 +1601,9 @@ pub fn run() {
             oauth_login_localhost_cmd,
             oauth_cancel_localhost_cmd,
             oauth_start_manual_cmd,
+            oauth_cancel_manual_cmd,
             oauth_complete_manual_cmd,
+            discover_meta_ids_cmd,
             oauth_refresh_threads_cmd,
             test_llm_cmd,
             fetch_llm_models_cmd,

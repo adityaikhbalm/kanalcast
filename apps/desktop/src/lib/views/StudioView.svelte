@@ -177,7 +177,8 @@
   let ytThumbPath = $state('');
   let ytSrtPath = $state('');
   let ytFirstComment = $state('');
-  let ytPrivacy = $state<'private' | 'unlisted' | 'public'>('private');
+  let ytPrivacy = $state<'private' | 'unlisted' | 'public'>('public');
+  let unlockingPreAudit = $state(false);
 
   // Dedicated YouTube Shorts composer fields
   let shortsTitle = $state('');
@@ -187,11 +188,23 @@
   let shortsFirstComment = $state('');
   let lastPublishedShortId = $state<string | null>(null);
 
-  $effect(() => {
-    if (config?.youtube_audit_locked_private) {
-      ytPrivacy = 'private';
+  async function disablePreAuditLock() {
+    if (!config) return;
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
     }
-  });
+    unlockingPreAudit = true;
+    try {
+      await api.saveConfig({ ...config, youtube_audit_locked_private: false });
+      await onJobCreated();
+      toast = { kind: 'ok', text: i18n.t.studio.ytPrivacyLockDisabledMsg };
+    } catch (e) {
+      toast = { kind: 'err', text: String(e) };
+    } finally {
+      unlockingPreAudit = false;
+    }
+  }
 
   let igCaption = $state('');
   let igFirstComment = $state('');
@@ -1326,7 +1339,7 @@
           tags,
           category_id: config?.youtube_default_category_id ?? '27',
           default_language: config?.default_language ?? 'id',
-          privacy_status: config?.youtube_audit_locked_private ? 'private' : ytPrivacy,
+          privacy_status: ytPrivacy,
           made_for_kids: false,
           contains_synthetic_media: false,
           thumbnail_path: ytThumbPath.trim() || null,
@@ -1354,7 +1367,7 @@
           tags,
           category_id: config?.youtube_default_category_id ?? '27',
           default_language: config?.default_language ?? 'id',
-          privacy_status: config?.youtube_audit_locked_private ? 'private' : ytPrivacy,
+          privacy_status: ytPrivacy,
           made_for_kids: false,
           contains_synthetic_media: false,
           thumbnail_path: null,
@@ -2336,18 +2349,25 @@
             <div class="grid-2">
               <div>
                 <label class="field-label" for="yt-privacy">{i18n.t.studio.ytPrivacyLabel}</label>
-                <select
-                  id="yt-privacy"
-                  class="select"
-                  bind:value={ytPrivacy}
-                  disabled={Boolean(config?.youtube_audit_locked_private)}
-                >
+                <select id="yt-privacy" class="select" bind:value={ytPrivacy}>
                   <option value="private">{i18n.t.studio.ytPrivacyPrivate}</option>
                   <option value="unlisted">{i18n.t.studio.ytPrivacyUnlisted}</option>
                   <option value="public">{i18n.t.studio.ytPrivacyPublic}</option>
                 </select>
                 {#if config?.youtube_audit_locked_private}
-                  <div class="field-hint">{i18n.t.studio.ytPrivacyAuditHint}</div>
+                  <div class="privacy-hint-row">
+                    <span class="field-hint">{i18n.t.studio.ytPrivacyAuditHint}</span>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={unlockingPreAudit}
+                      onclick={() => void disablePreAuditLock()}
+                    >
+                      {i18n.t.studio.ytPrivacyDisableLockBtn}
+                    </button>
+                  </div>
+                {:else if ytPrivacy !== 'private'}
+                  <div class="field-hint">{i18n.t.studio.ytPrivacyUnverifiedNote}</div>
                 {/if}
               </div>
               <div>
@@ -2481,16 +2501,26 @@
               </div>
               <div>
                 <label class="field-label" for="shorts-privacy">{i18n.t.studio.ytPrivacyLabel}</label>
-                <select
-                  id="shorts-privacy"
-                  class="select"
-                  bind:value={ytPrivacy}
-                  disabled={Boolean(config?.youtube_audit_locked_private)}
-                >
+                <select id="shorts-privacy" class="select" bind:value={ytPrivacy}>
                   <option value="private">{i18n.t.studio.ytPrivacyPrivate}</option>
                   <option value="unlisted">{i18n.t.studio.ytPrivacyUnlisted}</option>
                   <option value="public">{i18n.t.studio.ytPrivacyPublic}</option>
                 </select>
+                {#if config?.youtube_audit_locked_private}
+                  <div class="privacy-hint-row">
+                    <span class="field-hint">{i18n.t.studio.ytPrivacyAuditHint}</span>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      disabled={unlockingPreAudit}
+                      onclick={() => void disablePreAuditLock()}
+                    >
+                      {i18n.t.studio.ytPrivacyDisableLockBtn}
+                    </button>
+                  </div>
+                {:else if ytPrivacy !== 'private'}
+                  <div class="field-hint">{i18n.t.studio.ytPrivacyUnverifiedNote}</div>
+                {/if}
               </div>
             </div>
 
@@ -2518,7 +2548,7 @@
                     class="btn btn-sm btn-primary"
                     onclick={() =>
                       void openExternalUrl(
-                        `https://studio.youtube.com/video/${lastPublishedShortId}/edit`,
+                        `https://studio.youtube.com/video/${encodeURIComponent(lastPublishedShortId ?? '')}/edit`,
                       )}
                   >
                     <Icon name="external" size={13} />
@@ -3368,8 +3398,24 @@
   }
 
   .field-hint {
+    margin-top: 6px;
     font-size: 12px;
     color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .privacy-hint-row {
+    margin-top: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .privacy-hint-row .field-hint {
+    margin-top: 0;
+    color: var(--amber);
+    flex: 1 1 200px;
   }
 
   .info-note {

@@ -621,6 +621,7 @@
       {#if activeTab === 'dashboard'}
         <DashboardView
           {report}
+          credentials={status?.credentials ?? []}
           {loading}
           {loadError}
           hasConnectedPlatform={connectedPlatformsCount > 0}

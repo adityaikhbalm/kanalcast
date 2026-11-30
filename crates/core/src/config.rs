@@ -106,7 +106,7 @@ impl Default for AppConfig {
             default_language: "id".to_string(),
             ui_language: default_ui_language(),
             youtube_default_category_id: "27".to_string(),
-            youtube_audit_locked_private: true,
+            youtube_audit_locked_private: false,
             youtube_advanced_features_enabled: false,
             trend_default_region: default_trend_region(),
             tiktok_post_mode: "UPLOAD".to_string(),
@@ -469,17 +469,23 @@ impl SecretStore {
     }
 
     /// Resolves the Whisper API key: prefers dedicated `WHISPER_API_KEY`, falling back to
-    /// `LLM_API_KEY` only when Whisper shares the same OpenAI/OpenAI-compatible endpoint.
+    /// `LLM_API_KEY` only when Whisper targets the exact same OpenAI or OpenAI-compatible origin.
     pub fn whisper_api_key(cfg: &AppConfig) -> Option<String> {
         if let Some(key) = Self::get(SecretKey::WhisperApiKey) {
             return Some(key);
         }
         let w_base = cfg.whisper_base_url.trim().trim_end_matches('/');
-        let l_base = cfg.llm_base_url.trim().trim_end_matches('/');
-        let llm_is_openai = cfg.llm_provider.eq_ignore_ascii_case("openai")
-            || cfg.llm_provider.eq_ignore_ascii_case("openai_compatible");
-        if llm_is_openai && (w_base.is_empty() || w_base.eq_ignore_ascii_case(l_base)) {
-            return Self::get(SecretKey::LlmApiKey);
+        if cfg.llm_provider.eq_ignore_ascii_case("openai") {
+            if w_base.is_empty() || w_base.eq_ignore_ascii_case("https://api.openai.com/v1") {
+                return Self::get(SecretKey::LlmApiKey);
+            }
+            return None;
+        }
+        if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible") {
+            let l_base = cfg.llm_base_url.trim().trim_end_matches('/');
+            if !l_base.is_empty() && (w_base.is_empty() || w_base.eq_ignore_ascii_case(l_base)) {
+                return Self::get(SecretKey::LlmApiKey);
+            }
         }
         None
     }

@@ -218,7 +218,7 @@ mod tests {
             TrendingVideo {
                 video_id: "b".into(),
                 title: "Mengapa Roket Tidak Jatuh ke Bumi".into(),
-                channel_title: "Penalar".into(),
+                channel_title: "Science Lab".into(),
                 published_at: now,
                 duration_sec: 540.0,
                 is_short: false,

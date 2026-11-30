@@ -12,10 +12,11 @@
     optionalLocal?: boolean;
     saving?: boolean;
     saveVariant?: 'default' | 'amber';
+    showInlineSave?: boolean;
     extraActionLabel?: string;
     onExtraAction?: () => void;
     onInput: (val: string) => void;
-    onSave: () => void;
+    onSave?: () => void;
     hint?: string;
     revealSeq?: number;
   }
@@ -30,6 +31,7 @@
     optionalLocal = false,
     saving = false,
     saveVariant = 'default',
+    showInlineSave = false,
     extraActionLabel,
     onExtraAction,
     onInput,
@@ -39,6 +41,7 @@
   }: Props = $props();
 
   let revealed = $state(false);
+  let hasPendingValue = $derived(value.trim().length > 0);
 
   $effect(() => {
     if (revealSeq > 0) {
@@ -57,19 +60,23 @@
         </button>
       {/if}
       <span
-        class="tag {saved
-          ? 'tag-accent'
-          : optionalLocal
-            ? 'tag-neutral'
-            : saveVariant === 'amber'
-              ? 'tag-amber'
-              : 'tag-neutral'}"
+        class="tag {hasPendingValue
+          ? 'tag-amber'
+          : saved
+            ? 'tag-accent'
+            : optionalLocal
+              ? 'tag-neutral'
+              : saveVariant === 'amber'
+                ? 'tag-amber'
+                : 'tag-neutral'}"
       >
-        {saved
-          ? i18n.t.settings.keySavedBadge
-          : optionalLocal
-            ? i18n.t.settings.keyOptionalLocalBadge
-            : i18n.t.settings.keyNotSetBadge}
+        {hasPendingValue
+          ? i18n.t.settings.keyPendingSaveBadge
+          : saved
+            ? i18n.t.settings.keySavedBadge
+            : optionalLocal
+              ? i18n.t.settings.keyOptionalLocalBadge
+              : i18n.t.settings.keyNotSetBadge}
       </span>
     </div>
   </div>
@@ -91,17 +98,19 @@
     >
       <Icon name={revealed ? 'eye-off' : 'eye'} size={14} />
     </button>
-    <button
-      type="button"
-      class="btn btn-sm {saveVariant === 'amber' ? 'btn-amber' : ''}"
-      disabled={saving || !value.trim()}
-      onclick={onSave}
-    >
-      {#if saveVariant === 'amber'}
-        <Icon name="key" size={13} />
-      {/if}
-      <span>{i18n.t.settings.saveKeyInlineBtn}</span>
-    </button>
+    {#if showInlineSave && onSave}
+      <button
+        type="button"
+        class="btn btn-sm {saveVariant === 'amber' ? 'btn-amber' : ''}"
+        disabled={saving || !hasPendingValue}
+        onclick={onSave}
+      >
+        {#if saveVariant === 'amber'}
+          <Icon name="key" size={13} />
+        {/if}
+        <span>{i18n.t.settings.saveKeyInlineBtn}</span>
+      </button>
+    {/if}
   </div>
 
   {#if hint}

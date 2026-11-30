@@ -16,7 +16,6 @@
   const desc = document.getElementById('desc');
   const codeBox = document.getElementById('code-box');
   const errBox = document.getElementById('err-box');
-  const codeOut = document.getElementById('code-out');
   const urlOut = document.getElementById('url-out');
   const errOut = document.getElementById('err-out');
 
@@ -46,16 +45,13 @@
     errOut.value = err;
     errBox.classList.remove('hidden');
   } else if (rawCode) {
-    const cleanCode = rawCode.trim().replace(/#_$/, '');
     badge.textContent = 'Ready to Copy';
     badge.className = 'badge ok';
     heading.textContent = 'Authorization code received';
     desc.textContent =
-      'Click "Copy Full URL" (required for OAuth CSRF state verification) and paste it into Step 2 inside KanalCast Settings.';
-    codeOut.value = cleanCode;
+      'Click "Copy Full URL" (includes required CSRF state) and paste it into Step 2 inside KanalCast Settings.';
     urlOut.value = fullHref;
     codeBox.classList.remove('hidden');
-    wireCopy('copy-url', urlOut, 'Copy Full URL (Recommended)');
-    wireCopy('copy-code', codeOut, 'Copy Code Only');
+    wireCopy('copy-url', urlOut, 'Copy Full URL');
   }
 })();

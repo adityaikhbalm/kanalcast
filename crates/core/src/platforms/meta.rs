@@ -1,16 +1,27 @@
 use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
-    api_client, error_snippet, extract_safe_json_error, upload_client, validate_https_url_hosts,
-    validate_numeric_id,
+    api_client, error_snippet, extract_safe_json_error, format_reqwest_error, upload_client,
+    validate_https_url_hosts, validate_numeric_id, validate_outbound_api_base_url,
 };
 use crate::models::{
     FacebookOptions, InstagramOptions, Platform, PublishOutcome, VideoMetricSnapshot,
 };
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct MetaDiscoveryResult {
+    pub page_id: Option<String>,
+    pub page_name: Option<String>,
+    pub ig_user_id: Option<String>,
+    pub ig_username: Option<String>,
+    pub pages_found: usize,
+    pub diagnostic: Option<String>,
+}
 
 pub const META_GRAPH_VERSION: &str = "v25.0";
 
@@ -133,44 +144,123 @@ impl MetaClient {
         Ok((token, expires_in))
     }
 
-    /// Best-effort lookup of the user's Facebook Page ID and linked Instagram Business Account ID
-    /// right after OAuth login so users do not need to hunt them down manually in Graph Explorer.
-    pub async fn discover_page_and_ig_ids(
+    /// Detailed lookup of the user's Facebook Page ID and linked Instagram Professional
+    /// (Business or Creator) Account ID via Graph API `me/accounts`.
+    /// Queries both `instagram_business_account` and `connected_instagram_account` and returns
+    /// an actionable diagnostic when Meta returns an error or empty page list.
+    pub async fn discover_page_and_ig_ids_detailed(
         &self,
         access_token: &str,
-    ) -> (Option<String>, Option<String>) {
+    ) -> MetaDiscoveryResult {
         let resp: serde_json::Value = match self
             .http
             .get(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/me/accounts"
             ))
             .bearer_auth(access_token)
-            .query(&[("fields", "id,name,instagram_business_account")])
+            .query(&[(
+                "fields",
+                "id,name,instagram_business_account{id,username},connected_instagram_account{id,username}",
+            )])
             .send()
             .await
         {
-            Ok(r) => r.json().await.unwrap_or_default(),
-            Err(_) => return (None, None),
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    return MetaDiscoveryResult {
+                        diagnostic: Some(format!(
+                            "Failed to parse Meta /me/accounts response: {}",
+                            format_reqwest_error(&e)
+                        )),
+                        ..Default::default()
+                    };
+                }
+            },
+            Err(e) => {
+                return MetaDiscoveryResult {
+                    diagnostic: Some(format!(
+                        "Meta /me/accounts request failed: {}",
+                        format_reqwest_error(&e)
+                    )),
+                    ..Default::default()
+                };
+            }
         };
-        let mut page_id: Option<String> = None;
-        let mut ig_id: Option<String> = None;
-        if let Some(arr) = resp["data"].as_array() {
-            for item in arr {
-                let pid = item["id"].as_str().map(String::from);
-                let iid = item["instagram_business_account"]["id"]
-                    .as_str()
-                    .map(String::from);
-                if page_id.is_none() {
-                    page_id = pid.clone();
-                }
-                if iid.is_some() {
-                    page_id = pid.or(page_id);
-                    ig_id = iid;
-                    break;
-                }
+
+        if resp["error"].is_object() {
+            return MetaDiscoveryResult {
+                diagnostic: Some(format!(
+                    "Meta Graph API /me/accounts error: {}",
+                    extract_safe_json_error(&resp)
+                )),
+                ..Default::default()
+            };
+        }
+
+        let Some(arr) = resp["data"].as_array() else {
+            return MetaDiscoveryResult {
+                diagnostic: Some(
+                    "Meta /me/accounts returned no page list. Check Facebook Login permissions."
+                        .into(),
+                ),
+                ..Default::default()
+            };
+        };
+
+        let mut out = MetaDiscoveryResult {
+            pages_found: arr.len(),
+            ..Default::default()
+        };
+
+        for item in arr {
+            let pid = item["id"].as_str().map(String::from);
+            let pname = item["name"].as_str().map(String::from);
+            let ig_obj = if item["instagram_business_account"]["id"].is_string() {
+                &item["instagram_business_account"]
+            } else {
+                &item["connected_instagram_account"]
+            };
+            let iid = ig_obj["id"].as_str().map(String::from);
+            let iuser = ig_obj["username"].as_str().map(String::from);
+
+            if out.page_id.is_none() {
+                out.page_id = pid.clone();
+                out.page_name = pname.clone();
+            }
+            if iid.is_some() {
+                out.page_id = pid.or(out.page_id);
+                out.page_name = pname.or(out.page_name);
+                out.ig_user_id = iid;
+                out.ig_username = iuser;
+                break;
             }
         }
-        (page_id, ig_id)
+
+        if out.pages_found == 0 {
+            out.diagnostic = Some(
+                "Meta returned 0 Facebook Pages for this token. Ensure: (1) you have a Facebook Page, (2) you selected/checked that Page in the Facebook Login consent screen, and (3) your Instagram account is switched to Professional (Creator/Business) and linked to that Page."
+                    .into(),
+            );
+        } else if out.ig_user_id.is_none() {
+            out.diagnostic = Some(format!(
+                "Found Facebook Page '{}' (ID {}), but no linked Instagram Business/Creator account was returned. Link your Professional Instagram account to this Facebook Page in Meta Accounts Center, then re-detect.",
+                out.page_name.as_deref().unwrap_or("Page"),
+                out.page_id.as_deref().unwrap_or("")
+            ));
+        }
+
+        out
+    }
+
+    /// Best-effort lookup of the user's Facebook Page ID and linked Instagram Business Account ID
+    /// right after OAuth login so users do not need to hunt them down manually in Graph Explorer.
+    pub async fn discover_page_and_ig_ids(
+        &self,
+        access_token: &str,
+    ) -> (Option<String>, Option<String>) {
+        let d = self.discover_page_and_ig_ids_detailed(access_token).await;
+        (d.page_id, d.ig_user_id)
     }
 
     fn access_token(&self) -> Result<String> {
@@ -252,7 +342,16 @@ impl MetaClient {
         }
 
         if let Some(ref cover) = opts.cover_url {
-            params.push(("cover_url".into(), cover.clone()));
+            let trimmed = cover.trim();
+            if !trimmed.is_empty() {
+                let parsed = validate_outbound_api_base_url(trimmed, "Instagram cover_url")?;
+                if parsed.scheme() != "https" {
+                    return Err(KanalCastError::Validation(
+                        "Instagram cover_url must use https://.".into(),
+                    ));
+                }
+                params.push(("cover_url".into(), trimmed.to_string()));
+            }
         } else if let Some(ms) = opts.thumb_offset_ms {
             params.push(("thumb_offset".into(), ms.to_string()));
         }
@@ -432,7 +531,7 @@ impl MetaClient {
                         let txt = r.text().await.unwrap_or_default();
                         notes.push(format!("IG first comment skipped: {}", error_snippet(&txt, 160)));
                     }
-                    Err(e) => notes.push(format!("IG first comment skipped: {e}")),
+                    Err(e) => notes.push(format!("IG first comment skipped: {}", format_reqwest_error(&e))),
                 }
             }
         }
@@ -695,7 +794,7 @@ impl MetaClient {
                                 error_snippet(&txt, 160)
                             ));
                         }
-                        Err(e) => notes.push(format!("FB first comment skipped: {e}")),
+                        Err(e) => notes.push(format!("FB first comment skipped: {}", format_reqwest_error(&e))),
                     }
                 }
             }

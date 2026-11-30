@@ -93,6 +93,7 @@
     border: 1px solid var(--border-strong);
     background: var(--bg-surface);
     min-height: 40px;
+    min-width: 0;
     max-width: 100%;
     transition: border-color 140ms ease;
   }

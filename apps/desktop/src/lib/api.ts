@@ -12,6 +12,7 @@ import type {
   ContentTemplate,
   EncoderCapabilities,
   FaceTrackResult,
+  MetaDiscoveryResponse,
   OAuthCompleteResult,
   OAuthManualStart,
   Platform,
@@ -145,6 +146,9 @@ export async function openExternalUrl(url: string): Promise<void> {
   if (parsed.protocol !== 'https:') {
     throw new Error(`Blocked non-HTTPS external URL protocol: ${parsed.protocol}`);
   }
+  if (parsed.username || parsed.password) {
+    throw new Error('Blocked external URL containing embedded credentials.');
+  }
   const safeHref = parsed.toString();
   if (isTauriRuntime()) {
     await openUrl(safeHref);
@@ -164,6 +168,7 @@ export const api = {
   oauthCancelLocalhost: () => invoke<void>('oauth_cancel_localhost_cmd'),
   oauthStartManual: (provider: 'meta' | 'threads' | 'tiktok', redirectUri: string) =>
     invoke<OAuthManualStart>('oauth_start_manual_cmd', { provider, redirectUri }),
+  oauthCancelManual: () => invoke<void>('oauth_cancel_manual_cmd'),
   oauthCompleteManual: (
     provider: 'meta' | 'threads' | 'tiktok',
     redirectUri: string,
@@ -176,6 +181,7 @@ export const api = {
       codeOrUrl,
       verifier,
     }),
+  discoverMetaIds: () => invoke<MetaDiscoveryResponse>('discover_meta_ids_cmd'),
   oauthRefreshThreads: () => invoke<OAuthCompleteResult>('oauth_refresh_threads_cmd'),
   testLlm: () => invoke<string>('test_llm_cmd'),
   fetchLlmModels: (provider: string, baseUrl: string | null, useWhisperKey = false) =>
@@ -275,7 +281,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.2.5',
+    version: '0.2.6',
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {
@@ -285,7 +291,7 @@ export function buildBrowserPreviewState(): {
       default_language: 'id',
       ui_language: 'id',
       youtube_default_category_id: '27',
-      youtube_audit_locked_private: true,
+      youtube_audit_locked_private: false,
       youtube_advanced_features_enabled: false,
       trend_default_region: 'ID',
       tiktok_post_mode: 'UPLOAD',
@@ -400,6 +406,46 @@ export function buildBrowserPreviewState(): {
     ],
   };
 
+  const buildMatrix = (dayW: number[], hrW: number[]): number[][] => {
+    let maxV = 0;
+    const raw = dayW.map((dw) =>
+      hrW.map((hw) => {
+        const v = dw * hw;
+        if (v > maxV) maxV = v;
+        return v;
+      }),
+    );
+    return raw.map((row) => row.map((v) => (maxV > 0 ? Math.round((v / maxV) * 1000) / 1000 : 0)));
+  };
+
+  const ytInd = buildMatrix(
+    [0.78, 0.85, 0.96, 1.0, 0.95, 0.88, 0.82],
+    [0.1, 0.08, 0.08, 0.08, 0.1, 0.14, 0.22, 0.3, 0.38, 0.46, 0.52, 0.56, 0.62, 0.68, 0.86, 0.96, 1.0, 0.92, 0.88, 0.96, 0.92, 0.8, 0.5, 0.28],
+  );
+  const igInd = buildMatrix(
+    [0.84, 0.96, 1.0, 0.95, 0.86, 0.78, 0.68],
+    [0.1, 0.08, 0.08, 0.08, 0.1, 0.14, 0.24, 0.36, 0.52, 0.66, 0.78, 0.88, 0.96, 0.94, 0.84, 0.74, 0.76, 0.8, 0.92, 1.0, 0.94, 0.78, 0.48, 0.26],
+  );
+  const ttInd = buildMatrix(
+    [0.8, 0.94, 1.0, 0.97, 0.88, 0.82, 0.84],
+    [0.14, 0.1, 0.08, 0.08, 0.1, 0.14, 0.22, 0.32, 0.44, 0.56, 0.64, 0.72, 0.76, 0.78, 0.86, 0.94, 0.96, 0.9, 0.88, 0.96, 1.0, 0.94, 0.74, 0.42],
+  );
+  const fbInd = buildMatrix(
+    [0.9, 0.98, 1.0, 0.96, 0.88, 0.68, 0.64],
+    [0.08, 0.06, 0.06, 0.06, 0.08, 0.12, 0.24, 0.48, 0.72, 0.9, 1.0, 0.96, 0.9, 0.86, 0.84, 0.8, 0.74, 0.68, 0.74, 0.76, 0.68, 0.46, 0.28, 0.16],
+  );
+  const thInd = buildMatrix(
+    [0.86, 0.94, 1.0, 0.97, 0.86, 0.72, 0.7],
+    [0.08, 0.06, 0.06, 0.06, 0.08, 0.14, 0.38, 0.78, 0.96, 1.0, 0.9, 0.78, 0.84, 0.8, 0.64, 0.6, 0.62, 0.68, 0.78, 0.82, 0.74, 0.48, 0.28, 0.16],
+  );
+  const allIndRaw = Array.from({ length: 7 }, (_, d) =>
+    Array.from({ length: 24 }, (_, h) => (ytInd[d][h] + igInd[d][h] + ttInd[d][h] + fbInd[d][h] + thInd[d][h]) / 5),
+  );
+  const maxAllInd = Math.max(...allIndRaw.flat(), 0.001);
+  const allInd = allIndRaw.map((row) => row.map((v) => Math.round((v / maxAllInd) * 1000) / 1000));
+  const SRC_ALL = 'industry_research:buffer_sprout_hootsuite_2025_2026';
+  const SRC_TH = 'industry_research:buffer_sprout_2025_2026';
+
   const report: AlgorithmReport = {
     generated_at: new Date().toISOString(),
     timezone: 'Asia/Jakarta',
@@ -415,6 +461,34 @@ export function buildBrowserPreviewState(): {
     heatmap_wib: emptyHeatmap,
     platform_heatmaps: {},
     platform_heatmap_sources: {},
+    industry_heatmaps: {
+      all: allInd,
+      youtube: ytInd,
+      instagram: igInd,
+      tiktok: ttInd,
+      facebook: fbInd,
+      threads: thInd,
+    },
+    industry_heatmap_sources: {
+      all: SRC_ALL,
+      youtube: SRC_ALL,
+      instagram: SRC_ALL,
+      tiktok: SRC_ALL,
+      facebook: SRC_ALL,
+      threads: SRC_TH,
+    },
+    industry_best_slots: [
+      { platform: 'youtube', weekday: 3, weekday_label: 'Kamis', hour_local: 16, score: 100, source: SRC_ALL },
+      { platform: 'youtube', weekday: 2, weekday_label: 'Rabu', hour_local: 15, score: 92, source: SRC_ALL },
+      { platform: 'instagram', weekday: 2, weekday_label: 'Rabu', hour_local: 19, score: 100, source: SRC_ALL },
+      { platform: 'instagram', weekday: 1, weekday_label: 'Selasa', hour_local: 12, score: 92, source: SRC_ALL },
+      { platform: 'tiktok', weekday: 2, weekday_label: 'Rabu', hour_local: 20, score: 100, source: SRC_ALL },
+      { platform: 'tiktok', weekday: 3, weekday_label: 'Kamis', hour_local: 16, score: 93, source: SRC_ALL },
+      { platform: 'facebook', weekday: 2, weekday_label: 'Rabu', hour_local: 10, score: 100, source: SRC_ALL },
+      { platform: 'facebook', weekday: 1, weekday_label: 'Selasa', hour_local: 11, score: 94, source: SRC_ALL },
+      { platform: 'threads', weekday: 2, weekday_label: 'Rabu', hour_local: 9, score: 100, source: SRC_TH },
+      { platform: 'threads', weekday: 3, weekday_label: 'Kamis', hour_local: 8, score: 93, source: SRC_TH },
+    ],
     instagram_online_followers: null,
     instagram_online_updated_at: null,
     youtube_trending_updated_at: null,

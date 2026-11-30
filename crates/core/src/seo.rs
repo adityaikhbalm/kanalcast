@@ -1003,10 +1003,14 @@ pub fn is_localhost_url(raw: &str) -> bool {
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    matches!(
-        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
-        Some("127.0.0.1" | "localhost" | "[::1]")
-    )
+    crate::http::is_localhost_url(raw)
+}
+
+fn sanitized_endpoint_label(endpoint: &str) -> String {
+    url::Url::parse(endpoint)
+        .ok()
+        .map(|u| format!("{}{}", u.host_str().unwrap_or("unknown"), u.path()))
+        .unwrap_or_else(|| "endpoint".to_string())
 }
 
 fn validate_safe_gemini_model_id(model: &str) -> Result<&str> {
@@ -1087,7 +1091,7 @@ pub async fn fetch_available_models(
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "gemini".into(),
-                    message: format!("Gemini models returned {status}: {}", text.chars().take(300).collect::<String>()),
+                    message: format!("Gemini models returned {status}: {}", error_snippet(&text, 300)),
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;
@@ -1128,7 +1132,7 @@ pub async fn fetch_available_models(
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "anthropic".into(),
-                    message: format!("Anthropic models returned {status}: {}", text.chars().take(300).collect::<String>()),
+                    message: format!("Anthropic models returned {status}: {}", error_snippet(&text, 300)),
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;
@@ -1171,7 +1175,11 @@ pub async fn fetch_available_models(
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "llm".into(),
-                    message: format!("Models endpoint returned {status}: {}", error_snippet(&text, 300)),
+                    message: format!(
+                        "Models endpoint ({}) returned {status}: {}",
+                        sanitized_endpoint_label(&endpoint),
+                        error_snippet(&text, 300)
+                    ),
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;
@@ -1253,7 +1261,11 @@ async fn call_openai_compatible(
     if !status.is_success() {
         return Err(KanalCastError::PlatformApi {
             platform: "llm".into(),
-            message: format!("AI endpoint returned {status}: {}", error_snippet(&body_text, 400)),
+            message: format!(
+                "AI endpoint ({}) returned {status}: {}",
+                sanitized_endpoint_label(endpoint),
+                error_snippet(&body_text, 400)
+            ),
         });
     }
     let val: serde_json::Value = serde_json::from_str(&body_text)?;
@@ -1317,7 +1329,7 @@ async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_json: bool) -
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "anthropic".into(),
-                    message: format!("Anthropic returned {status}: {}", text.chars().take(400).collect::<String>()),
+                    message: format!("Anthropic returned {status}: {}", error_snippet(&text, 400)),
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;
@@ -1353,7 +1365,7 @@ async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_json: bool) -
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "gemini".into(),
-                    message: format!("Gemini returned {status}: {}", text.chars().take(400).collect::<String>()),
+                    message: format!("Gemini returned {status}: {}", error_snippet(&text, 400)),
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;

@@ -69,18 +69,33 @@ pub fn save_cli_oauth_state(
     Ok(())
 }
 
-/// Consumes and deletes any unexpired pending CLI OAuth state for `provider`.
-pub fn take_cli_oauth_state(provider: &str) -> Option<PendingCliOAuthState> {
+/// Reads any unexpired pending CLI OAuth state for `provider` WITHOUT deleting it first,
+/// so a failed/forged CSRF attempt cannot consume the pending file and bypass checks.
+pub fn peek_cli_oauth_state(provider: &str) -> Option<PendingCliOAuthState> {
     let path = data_dir().ok()?.join("oauth_pending.json");
     let raw = std::fs::read_to_string(&path).ok()?;
     let rec: PendingCliOAuthState = serde_json::from_str(&raw).ok()?;
-    if rec.provider != provider || Utc::now() > rec.expires_at {
-        if Utc::now() > rec.expires_at {
-            let _ = std::fs::remove_file(&path);
-        }
+    if Utc::now() > rec.expires_at {
+        let _ = std::fs::remove_file(&path);
         return None;
     }
-    let _ = std::fs::remove_file(&path);
+    if rec.provider != provider {
+        return None;
+    }
+    Some(rec)
+}
+
+/// Deletes the pending CLI OAuth state file after CSRF `state` verification succeeds.
+pub fn clear_cli_oauth_state() {
+    if let Ok(dir) = data_dir() {
+        let _ = std::fs::remove_file(dir.join("oauth_pending.json"));
+    }
+}
+
+/// Consumes and deletes any unexpired pending CLI OAuth state for `provider`.
+pub fn take_cli_oauth_state(provider: &str) -> Option<PendingCliOAuthState> {
+    let rec = peek_cli_oauth_state(provider)?;
+    clear_cli_oauth_state();
     Some(rec)
 }
 

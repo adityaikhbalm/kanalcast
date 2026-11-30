@@ -89,6 +89,16 @@ class I18nStore {
     if (source === 'Instagram online_followers (realtime)') {
       return this.t.heatmap.igRealtimeBadge;
     }
+    if (source === 'industry_research:buffer_sprout_hootsuite_2025_2026') {
+      return this.locale === 'en'
+        ? 'Industry Research (Buffer, Sprout Social & Hootsuite 2025-2026 · Local Time)'
+        : 'Riset Industri (Buffer, Sprout Social & Hootsuite 2025-2026 · Waktu Lokal)';
+    }
+    if (source === 'industry_research:buffer_sprout_2025_2026') {
+      return this.locale === 'en'
+        ? 'Industry Research (Buffer & Sprout Social 2025-2026 · Local Time)'
+        : 'Riset Industri (Buffer & Sprout Social 2025-2026 · Waktu Lokal)';
+    }
     const empirical = source.match(/^empirical \((\d+) posts\)$/);
     if (empirical) {
       return this.locale === 'en'

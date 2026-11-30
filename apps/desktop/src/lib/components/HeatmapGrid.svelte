@@ -5,12 +5,17 @@
   import Icon from './Icon.svelte';
   import TimezoneQuickSelect from './TimezoneQuickSelect.svelte';
 
+  type TimingMode = 'account' | 'industry';
+
   interface Props {
     heatmap: number[][];
     platformHeatmaps?: Record<string, number[][]>;
     platformSources?: Record<string, string>;
+    industryHeatmaps?: Record<string, number[][]>;
+    industrySources?: Record<string, string>;
+    mode?: TimingMode;
+    onChangeMode?: (next: TimingMode) => void;
     igRealtimeUpdatedAt?: string | null;
-    ytTrendingUpdatedAt?: string | null;
     timezone: string;
     savingTimezone?: boolean;
     onChangeTimezone?: (nextTz: string) => Promise<void>;
@@ -21,8 +26,11 @@
     heatmap,
     platformHeatmaps,
     platformSources,
+    industryHeatmaps,
+    industrySources,
+    mode = 'account',
+    onChangeMode,
     igRealtimeUpdatedAt = null,
-    ytTrendingUpdatedAt = null,
     timezone,
     savingTimezone = false,
     onChangeTimezone,
@@ -35,6 +43,9 @@
   let inspected = $state<{ day: number; hour: number; score: number } | null>(null);
 
   let activeMatrix = $derived.by(() => {
+    if (mode === 'industry') {
+      return industryHeatmaps?.[selectedPlatform] ?? null;
+    }
     if (selectedPlatform === 'all') {
       return heatmap;
     }
@@ -52,10 +63,23 @@
     return false;
   });
 
+  let hasIndustryData = $derived(
+    Boolean(industryHeatmaps && Object.keys(industryHeatmaps).length > 0),
+  );
+
   let activeSourceLabel = $derived.by(() => {
-    const raw = platformSources?.[selectedPlatform];
+    const raw =
+      mode === 'industry'
+        ? industrySources?.[selectedPlatform]
+        : platformSources?.[selectedPlatform];
     return raw ? i18n.slotSourceLabel(raw) : null;
   });
+
+  function switchMode(next: TimingMode) {
+    if (next === mode) return;
+    inspected = null;
+    onChangeMode?.(next);
+  }
 
   let emptyExplanation = $derived.by(() => {
     if (selectedPlatform === 'all') return i18n.t.heatmap.emptyBodyAll;
@@ -104,10 +128,8 @@
         {formatTimezoneCompact(timezone)}
         {#if activeSourceLabel}
           · <span class="hm-source-badge">{i18n.t.heatmap.sourcePrefix}: {activeSourceLabel}</span>
-        {:else if selectedPlatform === 'instagram' && igRealtimeUpdatedAt}
+        {:else if mode === 'account' && selectedPlatform === 'instagram' && igRealtimeUpdatedAt}
           · <span class="hm-source-badge">{i18n.t.heatmap.igRealtimeBadge}</span>
-        {:else if selectedPlatform === 'youtube' && ytTrendingUpdatedAt && hasRealData}
-          · <span class="hm-source-badge">{i18n.formatDateTime(ytTrendingUpdatedAt)}</span>
         {/if}
       </p>
     </div>
@@ -129,6 +151,27 @@
       {/if}
     </div>
   </div>
+
+  {#if hasIndustryData}
+    <div class="hm-mode-row" role="group" aria-label={i18n.t.heatmap.modeSwitchAria}>
+      <button
+        type="button"
+        class="hm-mode-btn {mode === 'account' ? 'active' : ''}"
+        aria-pressed={mode === 'account'}
+        onclick={() => switchMode('account')}
+      >
+        {i18n.t.heatmap.modeAccountBtn}
+      </button>
+      <button
+        type="button"
+        class="hm-mode-btn {mode === 'industry' ? 'active' : ''}"
+        aria-pressed={mode === 'industry'}
+        onclick={() => switchMode('industry')}
+      >
+        {i18n.t.heatmap.modeIndustryBtn}
+      </button>
+    </div>
+  {/if}
 
   <div class="hm-toolbar">
     <div class="hm-filter-row" role="group" aria-label={i18n.t.platforms.all}>
@@ -214,6 +257,9 @@
         {/if}
       </div>
     {/if}
+    {#if mode === 'industry'}
+      <p class="hm-research-note">{i18n.t.heatmap.industryFootnote}</p>
+    {/if}
   {:else}
     <div class="hm-empty" role="status">
       <div class="hm-empty-head">
@@ -223,6 +269,17 @@
         <strong class="hm-empty-title">{i18n.t.heatmap.emptyTitle}</strong>
       </div>
       <p class="hm-empty-body">{emptyExplanation}</p>
+      {#if mode === 'account' && hasIndustryData}
+        <div class="hm-empty-actions">
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => switchMode('industry')}
+          >
+            {i18n.t.heatmap.switchToIndustryBtn}
+          </button>
+        </div>
+      {/if}
     </div>
   {/if}
 </div>
@@ -268,6 +325,56 @@
   .hm-source-badge {
     color: var(--accent);
     font-weight: 600;
+  }
+
+  .hm-mode-row {
+    display: inline-flex;
+    align-items: center;
+    align-self: flex-start;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .hm-mode-btn {
+    min-height: 30px;
+    padding: 4px 11px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  }
+
+  .hm-mode-btn:hover {
+    color: var(--text);
+  }
+
+  .hm-mode-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .hm-research-note {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+  }
+
+  .hm-empty-actions {
+    margin-top: 4px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .hm-toolbar {

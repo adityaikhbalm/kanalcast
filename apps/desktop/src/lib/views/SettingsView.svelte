@@ -81,9 +81,9 @@
   let manualSession = $state<OAuthManualStart | null>(null);
   let manualCodeInput = $state('');
   let manualBusy = $state(false);
+  let discoveringMetaIds = $state(false);
 
   const YT_REDIRECT_URI = 'http://127.0.0.1:8765/callback/youtube';
-  const DEFAULT_HTTPS_CALLBACK_URI = 'https://adityaikhbalm.github.io/kanalcast/callback.html';
 
   const ytCategories = [
     { id: '27', idLabel: '27 - Edukasi', enLabel: '27 - Education' },
@@ -355,7 +355,29 @@ gh secret set KANALCAST_QUEUE_KEY`;
     ],
   };
 
-  let dirtySubTabs = $derived.by(() => {
+  const secretKeyToTab: Record<string, SettingsSubTab> = {
+    YOUTUBE_CLIENT_ID: 'accounts',
+    YOUTUBE_CLIENT_SECRET: 'accounts',
+    META_APP_ID: 'accounts',
+    META_APP_SECRET: 'accounts',
+    THREADS_APP_ID: 'accounts',
+    THREADS_APP_SECRET: 'accounts',
+    TIKTOK_CLIENT_KEY: 'accounts',
+    TIKTOK_CLIENT_SECRET: 'accounts',
+    LLM_API_KEY: 'ai',
+    WHISPER_API_KEY: 'ai',
+    R2_ACCESS_KEY_ID: 'advanced',
+    R2_SECRET_ACCESS_KEY: 'advanced',
+    KANALCAST_QUEUE_KEY: 'advanced',
+  };
+
+  let pendingSecretEntries = $derived(
+    Object.entries(inlineSecrets)
+      .map(([k, v]) => [k, v.trim()] as const)
+      .filter(([, v]) => v.length > 0),
+  );
+
+  let dirtyConfigSubTabs = $derived.by(() => {
     const dirty = new Set<SettingsSubTab>();
     if (!draft || !lastSyncedConfig) return dirty;
     for (const [tab, fields] of Object.entries(tabFieldGroups) as [
@@ -369,6 +391,15 @@ gh secret set KANALCAST_QUEUE_KEY`;
     return dirty;
   });
 
+  let dirtySubTabs = $derived.by(() => {
+    const dirty = new Set<SettingsSubTab>(dirtyConfigSubTabs);
+    for (const [k] of pendingSecretEntries) {
+      dirty.add(secretKeyToTab[k] ?? 'advanced');
+    }
+    return dirty;
+  });
+
+  let hasUnsavedConfig = $derived(dirtyConfigSubTabs.size > 0);
   let hasUnsavedChanges = $derived(dirtySubTabs.size > 0);
 
   let dirtyTabsLabel = $derived.by(() => {
@@ -439,9 +470,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
   let selectedOfflineReady = $derived(
     whisperEngineInstalled && selectedOfflineInstalled && selectedOfflineIsActive,
   );
-  let isDefaultCallbackActive = $derived(
-    httpsRedirectUri.trim() === DEFAULT_HTTPS_CALLBACK_URI,
-  );
 
   function hasPlatformToken(platform: string): boolean {
     return Boolean(status?.credentials.find((c) => c.platform === platform)?.has_token);
@@ -510,6 +538,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
     whisperModeManuallyChosen = false;
     ytCatCustomMode = !ytCategoryIdSet.has(restored.youtube_default_category_id.trim());
     httpsRedirectUri = restored.oauth_https_redirect_uri ?? '';
+    inlineSecrets = {};
   }
 
   async function saveConfig(): Promise<boolean> {
@@ -521,14 +550,33 @@ gh secret set KANALCAST_QUEUE_KEY`;
     savingConfig = true;
     msg = null;
     try {
-      const saved = normalizeConfig(await api.saveConfig({ ...draft, ui_language: i18n.locale }));
-      draft = saved;
-      lastSyncedConfig = { ...saved };
-      lastSyncedJson = JSON.stringify(saved);
-      whisperViewMode = saved.whisper_mode === 'online' ? 'online' : 'offline';
-      whisperModeManuallyChosen = false;
+      const secretsToSave = [...pendingSecretEntries];
+      const shouldSaveConfig = hasUnsavedConfig || secretsToSave.length === 0;
+      if (shouldSaveConfig) {
+        const saved = normalizeConfig(await api.saveConfig({ ...draft, ui_language: i18n.locale }));
+        draft = saved;
+        lastSyncedConfig = { ...saved };
+        lastSyncedJson = JSON.stringify(saved);
+        whisperViewMode = saved.whisper_mode === 'online' ? 'online' : 'offline';
+        whisperModeManuallyChosen = false;
+      }
+      if (secretsToSave.length > 0) {
+        const nextInline = { ...inlineSecrets };
+        for (const [k, val] of secretsToSave) {
+          await api.saveSecret(k, val);
+          nextInline[k] = '';
+          if (k === secretKey) secretValue = '';
+        }
+        inlineSecrets = nextInline;
+      }
       await onRefresh();
-      msg = { kind: 'ok', text: i18n.t.settings.configSavedMsg };
+      msg = {
+        kind: 'ok',
+        text:
+          secretsToSave.length > 0
+            ? `${i18n.t.settings.configSavedMsg} (${secretsToSave.length} ${i18n.t.settings.keysSavedCountSuffix})`
+            : i18n.t.settings.configSavedMsg,
+      };
       return true;
     } catch (e) {
       msg = { kind: 'err', text: `${i18n.t.settings.saveFailPrefix} ${String(e)}` };
@@ -560,15 +608,34 @@ gh secret set KANALCAST_QUEUE_KEY`;
     }
   }
 
+  function llmHostChangedWithoutNewKey(): boolean {
+    if (!draft || !lastSyncedConfig) return false;
+    const providerChanged =
+      draft.llm_provider.trim().toLowerCase() !== lastSyncedConfig.llm_provider.trim().toLowerCase();
+    const baseChanged =
+      (draft.llm_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase() !==
+      (lastSyncedConfig.llm_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase();
+    const hasNewKey = (inlineSecrets['LLM_API_KEY'] ?? '').trim().length > 0;
+    return (providerChanged || baseChanged) && !hasNewKey && !llmIsLocal && isSecretSaved('LLM_API_KEY');
+  }
+
   async function handleFetchLlmModels() {
     if (!draft) return;
     if (!isTauriRuntime()) {
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    if (llmHostChangedWithoutNewKey()) {
+      msg = { kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr };
+      return;
+    }
     fetchingLlmModels = true;
     msg = null;
     try {
+      if (hasUnsavedChanges) {
+        const ok = await saveConfig();
+        if (!ok) return;
+      }
       const list = await api.fetchLlmModels(draft.llm_provider, draft.llm_base_url || null, false);
       fetchedLlmModels = list;
       llmPickerRef?.openList();
@@ -586,9 +653,22 @@ gh secret set KANALCAST_QUEUE_KEY`;
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const baseChanged =
+      lastSyncedConfig !== null &&
+      (draft.whisper_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase() !==
+        (lastSyncedConfig.whisper_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase();
+    const hasNewWhisperKey = (inlineSecrets['WHISPER_API_KEY'] ?? '').trim().length > 0;
+    if (baseChanged && !hasNewWhisperKey && isSecretSaved('WHISPER_API_KEY')) {
+      msg = { kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr };
+      return;
+    }
     fetchingWhisperModels = true;
     msg = null;
     try {
+      if (hasUnsavedChanges) {
+        const ok = await saveConfig();
+        if (!ok) return;
+      }
       const base = draft.whisper_base_url?.trim() || 'https://api.openai.com/v1';
       const all = await api.fetchLlmModels('openai_compatible', base, true);
       const audioOnly = all.filter(
@@ -690,6 +770,20 @@ gh secret set KANALCAST_QUEUE_KEY`;
     }
   }
 
+  async function flushPendingAccountSecrets(keys: string[]) {
+    const toSave = keys
+      .map((k) => [k, (inlineSecrets[k] ?? '').trim()] as const)
+      .filter(([, v]) => v.length > 0);
+    if (toSave.length === 0) return;
+    const nextInline = { ...inlineSecrets };
+    for (const [k, v] of toSave) {
+      await api.saveSecret(k, v);
+      nextInline[k] = '';
+    }
+    inlineSecrets = nextInline;
+    await onRefresh();
+  }
+
   async function startLocalhostOAuth(provider: 'youtube' | 'meta') {
     if (!isTauriRuntime()) {
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
@@ -698,6 +792,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
     oauthLocalBusy = provider;
     msg = null;
     try {
+      await flushPendingAccountSecrets(
+        provider === 'youtube'
+          ? ['YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET']
+          : ['META_APP_ID', 'META_APP_SECRET'],
+      );
       const res = await api.oauthLoginLocalhost(provider);
       await onRefresh();
       msg = { kind: 'ok', text: res.message };
@@ -735,6 +834,13 @@ gh secret set KANALCAST_QUEUE_KEY`;
     manualBusy = true;
     msg = null;
     try {
+      const credKeys =
+        provider === 'meta'
+          ? ['META_APP_ID', 'META_APP_SECRET']
+          : provider === 'threads'
+            ? ['THREADS_APP_ID', 'THREADS_APP_SECRET']
+            : ['TIKTOK_CLIENT_KEY', 'TIKTOK_CLIENT_SECRET'];
+      await flushPendingAccountSecrets(credKeys);
       manualSession = await api.oauthStartManual(provider, redir);
       manualCodeInput = '';
     } catch (e) {
@@ -799,9 +905,41 @@ gh secret set KANALCAST_QUEUE_KEY`;
     }
   }
 
+  async function handleDiscoverMetaIds() {
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    discoveringMetaIds = true;
+    msg = null;
+    try {
+      const res = await api.discoverMetaIds();
+      await onRefresh();
+      if (res.diagnostic) {
+        msg = { kind: 'err', text: res.diagnostic };
+      } else {
+        const foundParts: string[] = [];
+        if (res.page_id) foundParts.push(`Page ID: ${res.page_id}`);
+        if (res.ig_user_id) foundParts.push(`IG ID: ${res.ig_user_id}`);
+        msg = {
+          kind: 'ok',
+          text: `${i18n.t.settings.metaIdsDetectedOk} (${foundParts.join(', ')})`,
+        };
+      }
+    } catch (e) {
+      msg = { kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` };
+    } finally {
+      discoveringMetaIds = false;
+    }
+  }
+
   async function handleTestAi() {
     if (!isTauriRuntime()) {
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    if (llmHostChangedWithoutNewKey()) {
+      msg = { kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr };
       return;
     }
     testingAi = true;
@@ -907,15 +1045,17 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 <span
                   class="tag {c.configured && c.has_token
                     ? 'tag-accent'
-                    : c.configured
+                    : c.configured || c.has_token
                       ? 'tag-amber'
                       : 'tag-neutral'}"
                 >
                   {c.configured && c.has_token
                     ? i18n.t.settings.statusReady
-                    : c.configured
-                      ? i18n.t.settings.statusNeedsAuth
-                      : i18n.t.settings.statusUnconfigured}
+                    : c.has_token && !c.configured
+                      ? i18n.t.settings.statusNeedsId
+                      : c.configured
+                        ? i18n.t.settings.statusNeedsAuth
+                        : i18n.t.settings.statusUnconfigured}
                 </span>
               </div>
               <div class="cred-mode">{meta.mode}</div>
@@ -1062,28 +1202,13 @@ gh secret set KANALCAST_QUEUE_KEY`;
             <label class="field-label" for="oauth-https-uri">
               {i18n.t.settings.oauthHttpsUriLabel}
             </label>
-            <div class="input-with-btn">
-              <input
-                id="oauth-https-uri"
-                class="input mono"
-                value={httpsRedirectUri}
-                oninput={(e) => setHttpsRedirectUri(e.currentTarget.value)}
-                placeholder={i18n.t.settings.oauthHttpsUriPlaceholder}
-              />
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={isDefaultCallbackActive}
-                onclick={() => setHttpsRedirectUri(DEFAULT_HTTPS_CALLBACK_URI)}
-              >
-                {#if isDefaultCallbackActive}
-                  <Icon name="check" size={13} />
-                  <span>{i18n.t.settings.oauthDefaultCallbackActiveBtn}</span>
-                {:else}
-                  <span>{i18n.t.settings.oauthUseDefaultCallbackBtn}</span>
-                {/if}
-              </button>
-            </div>
+            <input
+              id="oauth-https-uri"
+              class="input mono"
+              value={httpsRedirectUri}
+              oninput={(e) => setHttpsRedirectUri(e.currentTarget.value)}
+              placeholder={i18n.t.settings.oauthHttpsUriPlaceholder}
+            />
           </div>
 
           <div class="oauth-btn-row">
@@ -1131,6 +1256,28 @@ gh secret set KANALCAST_QUEUE_KEY`;
             </button>
           </div>
 
+          {#if (hasPlatformToken('instagram') || hasPlatformToken('facebook')) && (!draft?.meta_page_id?.trim() || !draft?.meta_ig_user_id?.trim())}
+            <div class="meta-missing-id-box" role="status">
+              <div class="meta-missing-id-text">
+                <strong>{i18n.t.settings.metaMissingIdsTitle}</strong>
+                <span>{i18n.t.settings.metaMissingIdsDesc}</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={discoveringMetaIds}
+                onclick={() => void handleDiscoverMetaIds()}
+              >
+                <Icon name="refresh" size={13} />
+                <span>
+                  {discoveringMetaIds
+                    ? i18n.t.settings.metaDetectingIdsBtn
+                    : i18n.t.settings.metaDetectIdsBtn}
+                </span>
+              </button>
+            </div>
+          {/if}
+
           {#if manualSession}
             <div class="manual-step2">
               <div class="manual-step2-head">
@@ -1175,6 +1322,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
                   onclick={() => {
                     manualSession = null;
                     manualCodeInput = '';
+                    if (isTauriRuntime()) void api.oauthCancelManual();
                   }}
                   disabled={manualBusy}
                 >
@@ -1300,6 +1448,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
               class="select"
               bind:value={draft.llm_provider}
               onchange={() => {
+                if (draft && draft.llm_provider !== 'openai_compatible') {
+                  draft.llm_base_url = '';
+                }
                 fetchedLlmModels = [];
                 llmPickerRef?.closeList();
                 aiTestOk = null;
@@ -1788,7 +1939,24 @@ gh secret set KANALCAST_QUEUE_KEY`;
         </section>
 
         <section class="panel">
-          <h2 class="section-title">{i18n.t.settings.ffmpegHeading}</h2>
+          <div class="panel-head-row">
+            <div>
+              <h2 class="section-title">{i18n.t.settings.ffmpegHeading}</h2>
+              <p class="sub-note">
+                {status?.ffmpeg_version
+                  ? i18n.t.settings.ffmpegAutoDetectedDesc
+                  : i18n.t.settings.ffmpegMissingDesc}
+              </p>
+            </div>
+            <span class="tag {status?.ffmpeg_version ? 'tag-accent' : 'tag-amber'}">
+              {status?.ffmpeg_version
+                ? i18n.t.settings.ffmpegAutoBadge
+                : i18n.t.settings.ffmpegMissingBadge}
+            </span>
+          </div>
+          {#if status?.ffmpeg_version}
+            <p class="ffmpeg-ver-line mono">{status.ffmpeg_version}</p>
+          {/if}
           <div class="form mt-12">
             <div>
               <label class="field-label" for="cfg-ff">{i18n.t.settings.ffmpegPathLabel}</label>
@@ -1812,8 +1980,27 @@ gh secret set KANALCAST_QUEUE_KEY`;
         </section>
 
         <section class="panel">
-          <h2 class="section-title">{i18n.t.settings.platformIdsHeading}</h2>
-          <p class="sub-note">{i18n.t.settings.platformIdsDesc}</p>
+          <div class="panel-head-row">
+            <div>
+              <h2 class="section-title">{i18n.t.settings.platformIdsHeading}</h2>
+              <p class="sub-note">{i18n.t.settings.platformIdsDesc}</p>
+            </div>
+            {#if hasPlatformToken('instagram') || hasPlatformToken('facebook')}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={discoveringMetaIds}
+                onclick={() => void handleDiscoverMetaIds()}
+              >
+                <Icon name="refresh" size={13} />
+                <span>
+                  {discoveringMetaIds
+                    ? i18n.t.settings.metaDetectingIdsBtn
+                    : i18n.t.settings.metaDetectIdsBtn}
+                </span>
+              </button>
+            {/if}
+          </div>
           <div class="form mt-12">
             <div class="grid-2">
               <div>
@@ -2544,6 +2731,39 @@ gh secret set KANALCAST_QUEUE_KEY`;
     color: var(--accent);
     flex-shrink: 0;
     margin-top: 2px;
+  }
+
+  .meta-missing-id-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-border);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .meta-missing-id-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    flex: 1 1 220px;
+    color: var(--text);
+  }
+
+  .meta-missing-id-text span {
+    color: var(--text-secondary);
+  }
+
+  .ffmpeg-ver-line {
+    margin: 6px 0 0 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    word-break: break-word;
   }
 
   @media (max-width: 1120px) {

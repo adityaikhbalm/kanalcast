@@ -6,10 +6,16 @@
   import TimezoneQuickSelect from '../components/TimezoneQuickSelect.svelte';
   import { i18n } from '../i18n/index.svelte';
   import { formatTimezoneCompact } from '../timezones';
-  import type { AlgorithmReport, AnalyticsSyncSummary } from '../types';
+  import type {
+    AlgorithmReport,
+    AnalyticsSyncSummary,
+    Platform,
+    PlatformCredentialStatus,
+  } from '../types';
 
   interface Props {
     report: AlgorithmReport | null;
+    credentials?: PlatformCredentialStatus[];
     loading: boolean;
     loadError: string | null;
     hasConnectedPlatform: boolean;
@@ -28,6 +34,7 @@
 
   let {
     report,
+    credentials = [],
     loading,
     loadError,
     hasConnectedPlatform,
@@ -47,6 +54,8 @@
   let syncing = $state(false);
   let syncResult = $state<AnalyticsSyncSummary | null>(null);
   let syncError = $state<string | null>(null);
+  let selectedTimingMode = $state<'account' | 'industry'>('account');
+  let userPickedTimingMode = $state(false);
 
   let featuredRetention = $derived(
     report?.top_performing.find((v) => v.retention_curve.length >= 2)?.retention_curve ?? [],
@@ -57,6 +66,76 @@
   );
 
   let isColdStart = $derived(totalTrackedPosts === 0);
+
+  let hasAccountHeatmap = $derived.by(() => {
+    if (!report) return false;
+    if (report.best_slots.length > 0) return true;
+    return report.heatmap_wib.some((row) => row.some((v) => v > 0));
+  });
+
+  let hasIndustryHeatmap = $derived(
+    Boolean(report?.industry_heatmaps && Object.keys(report.industry_heatmaps).length > 0),
+  );
+
+  let activeTimingMode = $derived<'account' | 'industry'>(
+    userPickedTimingMode
+      ? selectedTimingMode
+      : hasAccountHeatmap
+        ? 'account'
+        : hasIndustryHeatmap
+          ? 'industry'
+          : 'account',
+  );
+
+  let displayedBestSlots = $derived(
+    activeTimingMode === 'industry'
+      ? (report?.industry_best_slots ?? [])
+      : (report?.best_slots ?? []),
+  );
+
+  function setTimingMode(next: 'account' | 'industry') {
+    userPickedTimingMode = true;
+    selectedTimingMode = next;
+  }
+
+  function platformConnMeta(platform: Platform): {
+    connected: boolean;
+    dot: 'live' | 'warn' | 'idle';
+    label: string;
+    title: string;
+  } {
+    const cred = credentials.find((c) => c.platform === platform);
+    if (cred?.configured && cred?.has_token) {
+      return {
+        connected: true,
+        dot: 'live',
+        label: i18n.t.dashboard.connConnected,
+        title: i18n.t.dashboard.connConnectedTitle,
+      };
+    }
+    if (cred?.has_token && !cred?.configured) {
+      return {
+        connected: false,
+        dot: 'warn',
+        label: i18n.t.dashboard.connCheckId,
+        title: i18n.t.dashboard.connCheckIdTitle,
+      };
+    }
+    if (cred?.configured && !cred?.has_token) {
+      return {
+        connected: false,
+        dot: 'warn',
+        label: i18n.t.dashboard.connNeedsLogin,
+        title: i18n.t.dashboard.connNeedsLoginTitle,
+      };
+    }
+    return {
+      connected: false,
+      dot: 'idle',
+      label: i18n.t.dashboard.connNotSet,
+      title: i18n.t.dashboard.connNotSetTitle,
+    };
+  }
 
   async function handleSync() {
     if (!isTauriRuntime()) {
@@ -248,10 +327,16 @@
           <span class="strip-label">{i18n.t.dashboard.coldStartPlatformsLabel}:</span>
           <div class="strip-chips">
             {#each report.platform_summaries as ps}
-              <button type="button" class="strip-chip" onclick={onOpenSettings}>
-                <span class="plat-dot idle" aria-hidden="true"></span>
+              {@const conn = platformConnMeta(ps.platform)}
+              <button
+                type="button"
+                class="strip-chip {conn.connected ? 'is-connected' : conn.dot === 'warn' ? 'is-warn' : ''}"
+                title={conn.title}
+                onclick={onOpenSettings}
+              >
+                <span class="plat-dot {conn.dot}" aria-hidden="true"></span>
                 <span>{i18n.platformName(ps.platform)}</span>
-                <span class="strip-chip-sub mono">0</span>
+                <span class="strip-chip-sub {conn.connected ? 'connected-text' : ''}">{conn.label}</span>
               </button>
             {/each}
           </div>
@@ -259,10 +344,15 @@
       {:else}
         <div class="platform-grid">
           {#each report.platform_summaries as ps}
+            {@const conn = platformConnMeta(ps.platform)}
             <article class="panel platform-card">
               <div class="plat-head">
                 <span class="plat-name">{i18n.platformName(ps.platform)}</span>
-                <span class="plat-dot {ps.tracked_posts > 0 ? 'live' : 'idle'}" aria-hidden="true"></span>
+                <span
+                  class="plat-dot {ps.tracked_posts > 0 ? 'live' : conn.dot}"
+                  title={conn.title}
+                  aria-hidden="true"
+                ></span>
               </div>
 
               {#if ps.tracked_posts > 0}
@@ -276,7 +366,9 @@
                 </div>
               {:else}
                 <div class="plat-views muted-num num">0</div>
-                <div class="plat-empty">{i18n.t.dashboard.noChannelDataYet}</div>
+                <div class="plat-empty">
+                  {conn.connected ? i18n.t.dashboard.connectedNoPostsYet : i18n.t.dashboard.noChannelDataYet}
+                </div>
               {/if}
             </article>
           {/each}
@@ -294,8 +386,11 @@
           heatmap={report.heatmap_wib}
           platformHeatmaps={report.platform_heatmaps}
           platformSources={report.platform_heatmap_sources}
+          industryHeatmaps={report.industry_heatmaps}
+          industrySources={report.industry_heatmap_sources}
+          mode={activeTimingMode}
+          onChangeMode={setTimingMode}
           igRealtimeUpdatedAt={report.instagram_online_updated_at}
-          ytTrendingUpdatedAt={report.youtube_trending_updated_at}
           timezone={report.timezone}
           {savingTimezone}
           {onChangeTimezone}
@@ -337,12 +432,21 @@
       <div class="panel">
         <div class="block-head">
           <h2 class="section-title">{i18n.t.dashboard.bestSlotsTitle}</h2>
-          <span class="mono count-chip">{formatTimezoneCompact(report.timezone)}</span>
+          <div class="slot-head-chips">
+            {#if hasIndustryHeatmap}
+              <span class="tag {activeTimingMode === 'industry' ? 'tag-amber' : 'tag-accent'}">
+                {activeTimingMode === 'industry'
+                  ? i18n.t.heatmap.modeIndustryBtn
+                  : i18n.t.heatmap.modeAccountBtn}
+              </span>
+            {/if}
+            <span class="mono count-chip">{formatTimezoneCompact(report.timezone)}</span>
+          </div>
         </div>
 
-        {#if report.best_slots.length > 0}
+        {#if displayedBestSlots.length > 0}
           <div class="slot-list">
-            {#each report.best_slots as s}
+            {#each displayedBestSlots as s}
               <div class="slot-row">
                 <div class="slot-main">
                   <div class="slot-top">
@@ -376,6 +480,17 @@
               <strong>{i18n.t.dashboard.bestSlotsEmptyTitle}</strong>
             </div>
             <p class="slot-empty-body">{i18n.t.dashboard.bestSlotsEmptyBody}</p>
+            {#if hasIndustryHeatmap && activeTimingMode === 'account'}
+              <div class="slot-empty-actions">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onclick={() => setTimingMode('industry')}
+                >
+                  {i18n.t.heatmap.switchToIndustryBtn}
+                </button>
+              </div>
+            {/if}
           </div>
         {/if}
       </div>
@@ -443,7 +558,9 @@
   .head-actions {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
+    max-width: 100%;
   }
 
   .banner-body {
@@ -662,6 +779,10 @@
     background: var(--accent);
   }
 
+  .plat-dot.warn {
+    background: var(--amber);
+  }
+
   .plat-dot.idle {
     background: var(--border-strong);
   }
@@ -734,9 +855,37 @@
     color: var(--text);
   }
 
+  .strip-chip.is-connected {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--text);
+  }
+
+  .strip-chip.is-warn {
+    border-color: var(--amber-border);
+    background: var(--amber-soft);
+    color: var(--text);
+  }
+
   .strip-chip-sub {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .strip-chip-sub.connected-text {
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .slot-head-chips {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .slot-empty-actions {
+    margin-top: 4px;
   }
 
   .charts-grid {

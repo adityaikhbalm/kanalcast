@@ -32,9 +32,9 @@ This guide walks through setting up official developer credentials for **YouTube
 
 1. Ensure your Instagram account is switched to **Professional (Creator or Business)** and linked to a **Facebook Page**.
 2. Open [Meta for Developers](https://developers.facebook.com/) -> **Create App** -> **Other -> Business**.
-3. Add **Facebook Login for Business** and register a valid **`https://` Valid OAuth Redirect URI** (Meta enforces HTTPS for Facebook Login and rejects plain `http://127.0.0.1`; you can use your own static HTTPS callback page or click **Use Built-in Callback** inside KanalCast Settings).
+3. Add **Facebook Login for Business** and register a valid **`https://` Valid OAuth Redirect URI** (Meta enforces HTTPS for Facebook Login and rejects plain `http://127.0.0.1`; host your own static HTTPS callback page, such as a copy of `site/callback.html` on your own domain).
 4. Save `META_APP_ID` and `META_APP_SECRET` in **Settings -> Accounts & OAuth**, then use the **2-Step HTTPS Sign-In** card:
-   - Enter (or auto-fill) your `https://` Redirect URI and click **1. Sign in Meta (IG & FB)**.
+   - Enter your registered `https://` Redirect URI and click **1. Sign in Meta (IG & FB)**.
    - After approving in the browser, copy the **full redirected URL** (including `?code=...&state=...` for CSRF verification), paste it into Step 2, and click **Complete Sign-In**.
    - KanalCast exchanges the code for a 60-day long-lived token and auto-detects your Facebook Page ID (`META_PAGE_ID`) and linked Instagram Business Account ID (`META_IG_USER_ID`) automatically.
 5. In **Development Mode**, publishing works for accounts assigned as Admin/Tester on your Meta App. Submit Meta App Review if you later switch to Live Mode for external accounts.
@@ -48,7 +48,7 @@ Posting to Instagram via Graph API does **not** cross-post to Threads. Meta expo
 1. In [Meta for Developers](https://developers.facebook.com/), create an app (or add a use-case) selecting **Access the Threads API**.
 2. Enable permissions: `threads_basic`, `threads_content_publish`, `threads_manage_insights`.
 3. Under **Use cases -> Access the Threads API -> Settings**, copy your **Threads App ID** (`THREADS_APP_ID`) and **Threads App Secret** (`THREADS_APP_SECRET`) (note: these differ from the top-level Meta App ID/Secret).
-4. Add a valid **`https://` Redirect Callback URL** (Threads rejects `http://localhost`; use your own static HTTPS callback page or click **Use Built-in Callback** inside Settings) and add your Threads account as a **Threads Tester** in **App roles -> Roles**, then accept the invite in the Threads app (**Settings -> Account -> Website permissions -> Invitations**).
+4. Add a valid **`https://` Redirect Callback URL** (Threads rejects `http://localhost`; host your own static HTTPS callback page, such as a copy of `site/callback.html` on your own domain) and add your Threads account as a **Threads Tester** in **App roles -> Roles**, then accept the invite in the Threads app (**Settings -> Account -> Website permissions -> Invitations**).
 5. Save `THREADS_APP_ID` and `THREADS_APP_SECRET` in **Settings -> Accounts & OAuth**, then complete **2-Step HTTPS Sign-In** (paste the **full redirected URL** including `state`), or run via CLI:
    ```bash
    kanalcast auth threads --redirect-uri https://your-domain/callback
@@ -63,7 +63,7 @@ Posting to Instagram via Graph API does **not** cross-post to Threads. Meta expo
 
 1. Open [TikTok for Developers](https://developers.tiktok.com/) -> create an app and add **Login Kit** + **Content Posting API**.
 2. Request scopes: `user.info.basic`, `user.info.stats`, `video.list`, `video.upload`, `video.publish`.
-3. TikTok rejects `http://localhost` redirect URIs. Register a valid **`https://` Redirect URI** (your own static HTTPS callback page or the built-in callback helper in Settings).
+3. TikTok rejects `http://localhost` redirect URIs. Register a valid **`https://` Redirect URI** (host your own static HTTPS callback page, such as a copy of `site/callback.html` on your own domain).
 4. Save `TIKTOK_CLIENT_KEY` and `TIKTOK_CLIENT_SECRET` in **Settings -> Accounts & OAuth**, then complete **2-Step HTTPS Sign-In** (paste the **full redirected URL** including `state`), or run via CLI:
    ```bash
    kanalcast auth tiktok --redirect-uri https://your-domain/callback

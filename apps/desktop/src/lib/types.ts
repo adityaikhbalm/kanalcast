@@ -411,6 +411,9 @@ export interface AlgorithmReport {
   heatmap_wib: number[][];
   platform_heatmaps?: Record<string, number[][]>;
   platform_heatmap_sources?: Record<string, string>;
+  industry_heatmaps?: Record<string, number[][]>;
+  industry_heatmap_sources?: Record<string, string>;
+  industry_best_slots?: BestTimeSlot[];
   instagram_online_followers?: number[] | null;
   instagram_online_updated_at?: string | null;
   youtube_trending_updated_at?: string | null;
@@ -502,6 +505,17 @@ export interface OAuthManualStart {
 export interface OAuthCompleteResult {
   provider: string;
   message: string;
+  config: AppConfig;
+  credentials: PlatformCredentialStatus[];
+}
+
+export interface MetaDiscoveryResponse {
+  page_id: string | null;
+  page_name: string | null;
+  ig_user_id: string | null;
+  ig_username: string | null;
+  pages_found: number;
+  diagnostic: string | null;
   config: AppConfig;
   credentials: PlatformCredentialStatus[];
 }

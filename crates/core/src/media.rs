@@ -17,13 +17,23 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 use uuid::Uuid;
 
-pub(crate) fn validate_local_video_path(path: &Path) -> Result<()> {
+fn reject_unsafe_media_path(path: &Path, label: &str) -> Result<()> {
     let s = path.to_string_lossy();
-    if s.trim().is_empty() || s.trim_start().starts_with('-') {
-        return Err(KanalCastError::Validation(
-            "Invalid media input path.".into(),
-        ));
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
+        return Err(KanalCastError::Validation(format!(
+            "Invalid {label} file path."
+        )));
     }
+    Ok(())
+}
+
+pub(crate) fn validate_local_video_path(path: &Path) -> Result<()> {
+    reject_unsafe_media_path(path, "media input")?;
     if !path.is_file() {
         return Err(KanalCastError::Media(format!(
             "Video file does not exist: {}",
@@ -38,12 +48,7 @@ pub(crate) fn validate_local_asset_path(
     allowed_exts: &[&str],
     label: &str,
 ) -> Result<()> {
-    let s = path.to_string_lossy();
-    if s.trim().is_empty() || s.trim_start().starts_with('-') {
-        return Err(KanalCastError::Validation(format!(
-            "Invalid {label} file path."
-        )));
-    }
+    reject_unsafe_media_path(path, label)?;
     if !path.is_file() {
         return Err(KanalCastError::Media(format!(
             "{label} file does not exist: {}",
@@ -430,6 +435,7 @@ impl MediaEngine {
             ));
         }
 
+        reject_unsafe_media_path(output_path, "clip output")?;
         if let Some(parent) = output_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -951,6 +957,7 @@ impl MediaEngine {
         timestamp_sec: f64,
     ) -> Result<String> {
         validate_local_video_path(video_path)?;
+        reject_unsafe_media_path(output_jpg, "thumbnail output")?;
         if let Some(parent) = output_jpg.parent() {
             std::fs::create_dir_all(parent)?;
         }

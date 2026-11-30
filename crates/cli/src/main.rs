@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 use kanalcast_core::analytics::build_algorithm_report;
 use kanalcast_core::config::{db_path, AppConfig, SecretKey, SecretStore};
 use kanalcast_core::db::Database;
+use kanalcast_core::http::validate_https_redirect_uri;
 use kanalcast_core::media::{validate_for_platform, MediaEngine};
 use kanalcast_core::models::{
     ClipPreset, FacebookOptions, InstagramOptions, Platform, PlatformPayload, ThreadsOptions,
@@ -14,8 +15,9 @@ use kanalcast_core::platforms::threads::{split_thread_posts, ThreadsClient};
 use kanalcast_core::platforms::tiktok::TiktokClient;
 use kanalcast_core::platforms::youtube::YoutubeClient;
 use kanalcast_core::platforms::{
-    constant_time_eq, extract_oauth_code, extract_oauth_state, generate_pkce, generate_pkce_hex,
-    save_cli_oauth_state, take_cli_oauth_state, wait_for_oauth_code,
+    clear_cli_oauth_state, constant_time_eq, extract_oauth_code, extract_oauth_state,
+    generate_pkce, generate_pkce_hex, peek_cli_oauth_state, save_cli_oauth_state,
+    wait_for_oauth_code,
 };
 use kanalcast_core::scheduler::{
     run_due_queue_with_options, schedule_job, sync_all_analytics_with_options, ScheduleRequest,
@@ -313,26 +315,47 @@ async fn main() -> Result<()> {
             }
             "meta" | "instagram" | "facebook" => {
                 let meta = MetaClient::from_config(&cfg)?;
-                let redir = redirect_uri.unwrap_or_else(|| {
-                    "https://adityaikhbalm.github.io/kanalcast/callback.html".to_string()
-                });
+                let redir = redirect_uri
+                    .or_else(|| {
+                        let saved = cfg.oauth_https_redirect_uri.trim();
+                        if saved.starts_with("https://") {
+                            Some(saved.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Meta requires --redirect-uri https://<your-registered-domain>/callback (or configure oauth_https_redirect_uri in Settings)"
+                        )
+                    })?;
+                validate_https_redirect_uri(&redir)?;
                 let auth_code = match code {
                     Some(c) => {
-                        if let Some(pend) = take_cli_oauth_state("meta") {
-                            let got_state = extract_oauth_state(&c).ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "Missing OAuth state parameter. Paste the full redirect URL (including ?code=...&state=...) from Step 1."
-                                )
-                            })?;
-                            if !constant_time_eq(&got_state, &pend.state) {
-                                anyhow::bail!(
-                                    "OAuth state mismatch (possible CSRF or stale login link). Run Step 1 again."
-                                );
-                            }
+                        let pend = peek_cli_oauth_state("meta").ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "No active/unexpired Meta Step 1 OAuth session found. Run Step 1 first."
+                            )
+                        })?;
+                        if pend.redirect_uri != redir {
+                            anyhow::bail!(
+                                "Redirect URI mismatch with Step 1 session. Run Step 1 again."
+                            );
                         }
+                        let got_state = extract_oauth_state(&c).ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Missing OAuth state parameter. Paste the full redirect URL (including ?code=...&state=...) from Step 1."
+                            )
+                        })?;
+                        if !constant_time_eq(&got_state, &pend.state) {
+                            anyhow::bail!(
+                                "OAuth state mismatch (possible CSRF or stale login link). Run Step 1 again."
+                            );
+                        }
+                        clear_cli_oauth_state();
                         extract_oauth_code(&c)
                     }
-                    None if redir.starts_with("https://") => {
+                    None => {
                         let (_ver, _ch, state) = generate_pkce();
                         save_cli_oauth_state("meta", &redir, &state, None)?;
                         let auth_url = meta.build_auth_url(&redir, &state);
@@ -344,16 +367,6 @@ async fn main() -> Result<()> {
                         );
                         return Ok(());
                     }
-                    None => {
-                        let port = url::Url::parse(&redir)
-                            .ok()
-                            .and_then(|u| u.port())
-                            .unwrap_or(8765);
-                        let (_ver, _ch, state) = generate_pkce();
-                        let auth_url = meta.build_auth_url(&redir, &state);
-                        println!("Open this URL in your browser to authorize Meta (Instagram + Facebook):\n\n{auth_url}\n");
-                        wait_for_oauth_code(port, &state).await?
-                    }
                 };
                 let (long_token, expires_in) = meta
                     .exchange_code_for_long_lived_with_meta(&auth_code, &redir)
@@ -362,16 +375,19 @@ async fn main() -> Result<()> {
                 cfg.meta_token_expires_at = expires_in
                     .map(|s| (Utc::now() + chrono::Duration::seconds(s as i64)).to_rfc3339());
                 if cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty() {
-                    let (pid, iid) = meta.discover_page_and_ig_ids(&long_token).await;
+                    let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
                     if cfg.meta_page_id.is_empty() {
-                        if let Some(id) = pid {
+                        if let Some(id) = disc.page_id {
                             cfg.meta_page_id = id;
                         }
                     }
                     if cfg.meta_ig_user_id.is_empty() {
-                        if let Some(id) = iid {
+                        if let Some(id) = disc.ig_user_id {
                             cfg.meta_ig_user_id = id;
                         }
+                    }
+                    if let Some(diag) = disc.diagnostic {
+                        eprintln!("Note: {diag}");
                     }
                 }
                 cfg.save()?;
@@ -384,19 +400,29 @@ async fn main() -> Result<()> {
                         "Threads requires --redirect-uri https://<your-registered-domain>/callback"
                     )
                 })?;
+                validate_https_redirect_uri(&redir)?;
                 if let Some(c) = code {
-                    if let Some(pend) = take_cli_oauth_state("threads") {
-                        let got_state = extract_oauth_state(&c).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Missing OAuth state parameter. Paste the full redirect URL (including ?code=...&state=...) from Step 1."
-                            )
-                        })?;
-                        if !constant_time_eq(&got_state, &pend.state) {
-                            anyhow::bail!(
-                                "OAuth state mismatch (possible CSRF or stale login link). Run Step 1 again."
-                            );
-                        }
+                    let pend = peek_cli_oauth_state("threads").ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "No active/unexpired Threads Step 1 OAuth session found. Run Step 1 first."
+                        )
+                    })?;
+                    if pend.redirect_uri != redir {
+                        anyhow::bail!(
+                            "Redirect URI mismatch with Step 1 session. Run Step 1 again."
+                        );
                     }
+                    let got_state = extract_oauth_state(&c).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Missing OAuth state parameter. Paste the full redirect URL (including ?code=...&state=...) from Step 1."
+                        )
+                    })?;
+                    if !constant_time_eq(&got_state, &pend.state) {
+                        anyhow::bail!(
+                            "OAuth state mismatch (possible CSRF or stale login link). Run Step 1 again."
+                        );
+                    }
+                    clear_cli_oauth_state();
                     let clean_code = extract_oauth_code(&c);
                     let (long_token, user_id, expires_in) = th
                         .exchange_code_for_long_lived_with_meta(&clean_code, &redir)
@@ -436,28 +462,37 @@ async fn main() -> Result<()> {
                         "TikTok requires --redirect-uri https://<your-registered-domain>/callback"
                     )
                 })?;
+                validate_https_redirect_uri(&redir)?;
                 if let Some(c) = code {
-                    let pend = take_cli_oauth_state("tiktok");
-                    if let Some(ref p) = pend {
-                        let got_state = extract_oauth_state(&c).ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Missing OAuth state parameter. Paste the full redirect URL (including ?code=...&state=...) from Step 1."
-                            )
-                        })?;
-                        if !constant_time_eq(&got_state, &p.state) {
-                            anyhow::bail!(
-                                "OAuth state mismatch (possible CSRF or stale login link). Run Step 1 again."
-                            );
-                        }
+                    let pend = peek_cli_oauth_state("tiktok").ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "No active/unexpired TikTok Step 1 OAuth session found. Run Step 1 first."
+                        )
+                    })?;
+                    if pend.redirect_uri != redir {
+                        anyhow::bail!(
+                            "Redirect URI mismatch with Step 1 session. Run Step 1 again."
+                        );
+                    }
+                    let got_state = extract_oauth_state(&c).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Missing OAuth state parameter. Paste the full redirect URL (including ?code=...&state=...) from Step 1."
+                        )
+                    })?;
+                    if !constant_time_eq(&got_state, &pend.state) {
+                        anyhow::bail!(
+                            "OAuth state mismatch (possible CSRF or stale login link). Run Step 1 again."
+                        );
                     }
                     let effective_verifier = pend
-                        .and_then(|p| p.verifier)
+                        .verifier
                         .or(verifier)
                         .ok_or_else(|| {
                             anyhow::anyhow!(
                                 "Missing saved PKCE verifier (expired or Step 1 not run). Run Step 1 again first."
                             )
                         })?;
+                    clear_cli_oauth_state();
                     let clean_code = extract_oauth_code(&c);
                     let meta = tt
                         .exchange_code_with_meta(&clean_code, &redir, &effective_verifier)

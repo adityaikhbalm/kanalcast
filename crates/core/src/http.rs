@@ -1,8 +1,9 @@
 use crate::error::{KanalCastError, Result};
 use regex::Regex;
-use std::net::IpAddr;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const APP_USER_AGENT: &str = concat!("KanalCast/", env!("CARGO_PKG_VERSION"));
@@ -11,14 +12,50 @@ static API_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static UPLOAD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 static DOWNLOAD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+/// Custom DNS resolver that enforces SSRF protections at resolution time:
+/// non-loopback hostnames must only resolve to globally routable public IPs.
+struct SafeDnsResolver;
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let allow_loopback = is_explicit_loopback_host(&host);
+            let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let filtered: Vec<SocketAddr> = resolved
+                .into_iter()
+                .filter(|sa| {
+                    let ip = sa.ip();
+                    if is_loopback_ip(ip) {
+                        allow_loopback
+                    } else {
+                        !is_forbidden_non_public_ip(ip)
+                    }
+                })
+                .collect();
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked connection to non-public IP resolved for host '{host}'."),
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Addrs = Box::new(filtered.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 /// Shared HTTP client for standard JSON/OAuth/Analytics/LLM API requests.
-/// Disables automatic redirects (`Policy::none()`) to prevent redirect-assisted SSRF and
-/// cross-origin credential leakage.
+/// Disables automatic redirects (`Policy::none()`) and enforces DNS-level SSRF filtering.
 pub fn api_client() -> reqwest::Client {
     API_CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(APP_USER_AGENT)
+                .dns_resolver(Arc::new(SafeDnsResolver))
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(60))
@@ -29,12 +66,13 @@ pub fn api_client() -> reqwest::Client {
 }
 
 /// Shared HTTP client for large direct media uploads (R2, YouTube, Meta, TikTok).
-/// Disables automatic redirects so upload tokens and media bytes never follow untrusted 3xx hops.
+/// Disables automatic redirects and enforces DNS-level SSRF filtering.
 pub fn upload_client() -> reqwest::Client {
     UPLOAD_CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .user_agent(APP_USER_AGENT)
+                .dns_resolver(Arc::new(SafeDnsResolver))
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(1800))
@@ -131,6 +169,50 @@ pub fn validate_https_url_hosts(
     Ok(parsed)
 }
 
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().map(|v4| v4.is_loopback()).unwrap_or(false)
+        }
+    }
+}
+
+/// Returns true only for explicit loopback hostnames allowed for local AI/Whisper endpoints
+/// (`localhost`, `127.0.0.1`, `[::1]` / `::1`, normalizing trailing DNS dot).
+pub fn is_explicit_loopback_host(host: &str) -> bool {
+    let norm = host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    matches!(norm.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Returns true when `url_str` parses cleanly and targets any loopback host or loopback IP
+/// (including `127.0.0.0/8`, `::1`, IPv4-mapped `::ffff:127.x.x.x`, or `localhost.`).
+pub fn is_localhost_url(url_str: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url_str.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let norm = host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if norm == "localhost" {
+        return true;
+    }
+    norm.parse::<IpAddr>().map(is_loopback_ip).unwrap_or(false)
+}
+
 fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
@@ -139,6 +221,8 @@ fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
             }
             let oct = v4.octets();
             let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            let is_benchmarking = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19);
+            let is_reserved = oct[0] >= 240;
             v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
@@ -147,6 +231,8 @@ fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
                 || v4.is_multicast()
                 || oct[0] == 0
                 || is_cgnat
+                || is_benchmarking
+                || is_reserved
         }
         IpAddr::V6(v6) => {
             if v6.is_loopback() {
@@ -158,15 +244,24 @@ fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
             let segs = v6.segments();
             let is_ula = (segs[0] & 0xfe00) == 0xfc00;
             let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            v6.is_unspecified() || v6.is_multicast() || is_ula || is_link_local
+            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_docs = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || is_ula
+                || is_link_local
+                || is_nat64
+                || is_6to4
+                || is_docs
         }
     }
 }
 
 /// Strictly validates a user-configured AI/Whisper base URL:
-/// - Must parse cleanly as `http://` (loopback only) or `https://`
+/// - Must parse cleanly as `http://` (strict loopback only) or `https://`
 /// - Must NOT include userinfo (`user:pass@`), query string (`?`), or fragment (`#`)
-/// - Must NOT target private, link-local, or cloud metadata IP literals (e.g. `169.254.169.254`)
+/// - Must NOT target private, link-local, non-canonical loopback (`127.0.0.2`), or cloud metadata IP literals
 pub fn validate_outbound_api_base_url(raw: &str, label: &str) -> Result<url::Url> {
     let trimmed = raw.trim();
     let parsed = url::Url::parse(trimmed).map_err(|_| {
@@ -191,19 +286,77 @@ pub fn validate_outbound_api_base_url(raw: &str, label: &str) -> Result<url::Url
     let host = parsed.host_str().ok_or_else(|| {
         KanalCastError::Config(format!("{label} must include a valid host."))
     })?;
-    let host_lower = host.to_ascii_lowercase();
-    let is_loopback_host = matches!(host_lower.as_str(), "127.0.0.1" | "localhost" | "[::1]");
+    let is_loopback_host = is_explicit_loopback_host(host);
     if scheme == "http" && !is_loopback_host {
         return Err(KanalCastError::Config(format!(
             "Non-local {label} must use https:// to protect your API key."
         )));
     }
-    let bare_host = host_lower.trim_start_matches('[').trim_end_matches(']');
+    let bare_host = host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
     if let Ok(ip) = bare_host.parse::<IpAddr>() {
-        if is_forbidden_non_public_ip(ip) {
+        if is_loopback_ip(ip) {
+            if !is_loopback_host {
+                return Err(KanalCastError::Config(format!(
+                    "{label} must use canonical localhost, 127.0.0.1, or [::1] for local endpoints."
+                )));
+            }
+        } else if is_forbidden_non_public_ip(ip) {
             return Err(KanalCastError::Config(format!(
                 "{label} cannot target private, link-local, or cloud metadata IP addresses."
             )));
+        }
+    }
+    Ok(parsed)
+}
+
+/// Strictly validates a user-registered OAuth HTTPS Redirect URI (Meta, Threads, TikTok).
+pub fn validate_https_redirect_uri(raw: &str) -> Result<url::Url> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        KanalCastError::Validation("Invalid HTTPS Redirect URI: malformed URL.".into())
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(KanalCastError::Validation(
+            "HTTPS Redirect URI must start with https://.".into(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(KanalCastError::Validation(
+            "HTTPS Redirect URI cannot contain embedded credentials.".into(),
+        ));
+    }
+    if parsed.fragment().is_some() {
+        return Err(KanalCastError::Validation(
+            "HTTPS Redirect URI cannot contain URL fragments (#).".into(),
+        ));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        KanalCastError::Validation("HTTPS Redirect URI must include a valid domain host.".into())
+    })?;
+    let bare = host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if bare == "localhost" {
+        return Err(KanalCastError::Validation(
+            "HTTPS Redirect URI cannot use localhost; use your registered public HTTPS domain."
+                .into(),
+        ));
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_loopback_ip(ip) || is_forbidden_non_public_ip(ip) {
+            return Err(KanalCastError::Validation(
+                "HTTPS Redirect URI cannot target loopback or private IP addresses.".into(),
+            ));
         }
     }
     Ok(parsed)
@@ -273,7 +426,7 @@ fn secret_query_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier)=[^&\s"'<>]+"#,
+            r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier|key|code)=[^&\s"'<>]+"#,
         )
         .unwrap()
     })
@@ -281,15 +434,40 @@ fn secret_query_re() -> &'static Regex {
 
 fn auth_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"(?i)\b(Bearer|OAuth)\s+[A-Za-z0-9._\-~+/=]{8,}"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(Bearer|OAuth|x-api-key|x-goog-api-key|AWS4-HMAC-SHA256)\s*[:=]?\s*[A-Za-z0-9._\-~+/=,*]{8,}"#,
+        )
+        .unwrap()
+    })
 }
 
-/// Redacts sensitive query params, R2 SigV4 signatures, and Bearer/OAuth tokens from arbitrary
-/// error bodies before storing in SQLite, showing in UI toasts, or printing to CI logs.
+fn json_secret_field_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|app_secret|secret_access_key)"\s*:\s*")[^"]+(")"#,
+        )
+        .unwrap()
+    })
+}
+
+fn provider_key_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|EAA[A-Za-z0-9]{16,})\b"#)
+            .unwrap()
+    })
+}
+
+/// Redacts sensitive query params, R2 SigV4 signatures, auth headers, JSON secret fields,
+/// and echoed provider key prefixes before storing in SQLite, showing in UI toasts, or printing to CI logs.
 pub fn sanitize_error_text(body: &str, max_chars: usize) -> String {
     let step1 = secret_query_re().replace_all(body.trim(), "$1=[redacted]");
     let step2 = auth_header_re().replace_all(&step1, "$1 [redacted]");
-    step2.chars().take(max_chars).collect()
+    let step3 = json_secret_field_re().replace_all(&step2, "${1}[redacted]${2}");
+    let step4 = provider_key_prefix_re().replace_all(&step3, "[redacted-key]");
+    step4.chars().take(max_chars).collect()
 }
 
 /// Builds a compact, redacted preview snippet from an HTTP error response body.
@@ -345,14 +523,17 @@ mod tests {
 
     #[test]
     fn sanitize_error_text_redacts_presigned_urls_and_tokens() {
-        let raw = "Failed fetching https://acc.r2.cloudflarestorage.com/b/_media/a.mp4?X-Amz-Credential=AKIA123%2F2026&X-Amz-Signature=deadbeef123456&access_token=EAAGsecret Authorization: Bearer sk-1234567890abcdef";
-        let clean = sanitize_error_text(raw, 400);
+        let raw = r#"Failed fetching https://acc.r2.cloudflarestorage.com/b/_media/a.mp4?X-Amz-Credential=AKIA123%2F2026&X-Amz-Signature=deadbeef123456&access_token=EAAGsecret Authorization: Bearer sk-1234567890abcdef {"error":{"message":"Incorrect API key provided: sk-airo-1234567890Ikfr","client_secret":"supersecret99"}}"#;
+        let clean = sanitize_error_text(raw, 500);
         assert!(!clean.contains("deadbeef123456"));
         assert!(!clean.contains("AKIA123"));
         assert!(!clean.contains("EAAGsecret"));
         assert!(!clean.contains("sk-1234567890abcdef"));
+        assert!(!clean.contains("sk-airo-1234567890Ikfr"));
+        assert!(!clean.contains("supersecret99"));
         assert!(clean.contains("X-Amz-Signature=[redacted]"));
         assert!(clean.contains("Bearer [redacted]"));
+        assert!(clean.contains("[redacted-key]"));
     }
 
     #[test]
@@ -361,9 +542,18 @@ mod tests {
         assert!(validate_outbound_api_base_url("http://127.0.0.1:11434/v1", "LLM").is_ok());
         assert!(validate_outbound_api_base_url("https://169.254.169.254/latest", "LLM").is_err());
         assert!(validate_outbound_api_base_url("https://10.0.0.5/v1", "LLM").is_err());
+        assert!(validate_outbound_api_base_url("https://127.0.0.2/v1", "LLM").is_err());
+        assert!(validate_outbound_api_base_url("https://[::ffff:127.0.0.1]/v1", "LLM").is_err());
+        assert!(validate_outbound_api_base_url("https://198.18.0.1/v1", "LLM").is_err());
         assert!(validate_outbound_api_base_url("https://user:pass@api.openai.com/v1", "LLM").is_err());
         assert!(validate_outbound_api_base_url("https://evil.com/v1#frag", "LLM").is_err());
         assert!(validate_outbound_api_base_url("http://evil.com/v1", "LLM").is_err());
+        assert!(is_localhost_url("http://localhost.:11434/v1"));
+        assert!(is_localhost_url("https://127.0.0.2/v1"));
+        assert!(validate_https_redirect_uri("https://example.com/callback.html").is_ok());
+        assert!(validate_https_redirect_uri("http://example.com/callback.html").is_err());
+        assert!(validate_https_redirect_uri("https://localhost/callback.html").is_err());
+        assert!(validate_https_redirect_uri("https://user:pass@example.com/callback.html").is_err());
     }
 
     #[test]

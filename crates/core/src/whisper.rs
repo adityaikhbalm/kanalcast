@@ -221,14 +221,12 @@ pub fn whisper_status(cfg: &AppConfig) -> WhisperStatus {
 }
 
 /// Resolves the online OpenAI-compatible `/audio/transcriptions` URL.
-/// Uses dedicated `whisper_base_url` first, falling back to `llm_base_url` only when sharing an
-/// OpenAI or OpenAI-compatible endpoint.
+/// Uses dedicated `whisper_base_url` first, inheriting `llm_base_url` ONLY when the active
+/// `llm_provider` is `openai_compatible` (never leaking a hidden stale `llm_base_url` when `openai` is selected).
 pub fn resolve_online_whisper_url(cfg: &AppConfig) -> Result<String> {
     let raw = if !cfg.whisper_base_url.trim().is_empty() {
         cfg.whisper_base_url.trim()
-    } else if cfg.llm_provider.eq_ignore_ascii_case("openai")
-        || cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
-    {
+    } else if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible") {
         cfg.llm_base_url.trim()
     } else {
         ""
