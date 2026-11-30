@@ -1,7 +1,19 @@
 <script lang="ts">
   import { openExternalUrl } from '../api';
   import { i18n } from '../i18n/index.svelte';
-  import { formatTimezoneCompact } from '../timezones';
+  import {
+    formatHourDelta,
+    formatTimezoneCompact,
+    formatTimezoneShort,
+    getAudienceToLocalHourDelta,
+    getWorldTimezones,
+    INDONESIA_TIMEZONES,
+    INDONESIA_TZ_IDS,
+    POPULAR_AUDIENCE_MARKETS,
+    POPULAR_MARKET_IDS,
+    shiftHeatmapMatrix,
+    shiftWeekdayHour,
+  } from '../timezones';
   import Icon from './Icon.svelte';
   import TimezoneQuickSelect from './TimezoneQuickSelect.svelte';
 
@@ -15,6 +27,8 @@
     industrySources?: Record<string, string>;
     mode?: TimingMode;
     onChangeMode?: (next: TimingMode) => void;
+    audienceTimezone?: string;
+    onChangeAudienceTimezone?: (nextTz: string) => void;
     igRealtimeUpdatedAt?: string | null;
     timezone: string;
     savingTimezone?: boolean;
@@ -30,6 +44,8 @@
     industrySources,
     mode = 'account',
     onChangeMode,
+    audienceTimezone = '',
+    onChangeAudienceTimezone,
     igRealtimeUpdatedAt = null,
     timezone,
     savingTimezone = false,
@@ -39,12 +55,23 @@
 
   const hours = Array.from({ length: 24 }, (_, i) => i);
   const filterTabs = ['all', 'youtube', 'instagram', 'tiktok', 'facebook', 'threads'] as const;
+  const otherWorldTimezones = getWorldTimezones().filter((z) => !POPULAR_MARKET_IDS.has(z));
   let selectedPlatform = $state<(typeof filterTabs)[number]>('all');
   let inspected = $state<{ day: number; hour: number; score: number } | null>(null);
 
+  let effectiveAudienceTz = $derived(audienceTimezone.trim() || timezone);
+  let audienceShiftHours = $derived(
+    mode === 'industry' ? getAudienceToLocalHourDelta(effectiveAudienceTz, timezone) : 0,
+  );
+  let isConvertedFromForeignAudience = $derived(
+    mode === 'industry' && effectiveAudienceTz !== timezone,
+  );
+
   let activeMatrix = $derived.by(() => {
     if (mode === 'industry') {
-      return industryHeatmaps?.[selectedPlatform] ?? null;
+      const raw = industryHeatmaps?.[selectedPlatform] ?? null;
+      if (!raw) return null;
+      return audienceShiftHours !== 0 ? shiftHeatmapMatrix(raw, audienceShiftHours) : raw;
     }
     if (selectedPlatform === 'all') {
       return heatmap;
@@ -106,6 +133,27 @@
 
   let activeInspector = $derived(inspected ?? topSlot);
 
+  let activeInspectorAudienceEquiv = $derived.by(() => {
+    if (!activeInspector || !isConvertedFromForeignAudience) return null;
+    return shiftWeekdayHour(activeInspector.day, activeInspector.hour, -audienceShiftHours);
+  });
+
+  function handleAudienceSelect(e: Event) {
+    const next = (e.currentTarget as HTMLSelectElement).value;
+    inspected = null;
+    onChangeAudienceTimezone?.(next);
+  }
+
+  function cellTooltip(dayIdx: number, hr: number, score: number): string {
+    const localStr = `${i18n.weekdayLabel(dayIdx)} ${String(hr).padStart(2, '0')}:00 ${formatTimezoneShort(timezone)}`;
+    if (isConvertedFromForeignAudience) {
+      const aud = shiftWeekdayHour(dayIdx, hr, -audienceShiftHours);
+      const audStr = `${i18n.weekdayLabel(aud.weekday)} ${String(aud.hour).padStart(2, '0')}:00 ${formatTimezoneShort(effectiveAudienceTz)}`;
+      return `${localStr} (= ${audStr}) · ${i18n.t.heatmap.scoreOf100} ${score}/100`;
+    }
+    return `${localStr} (${i18n.t.heatmap.scoreOf100} ${score}/100)`;
+  }
+
   function cellLevel(val: number): number {
     const clamped = Math.max(0, Math.min(1, val));
     if (clamped >= 0.86) return 4;
@@ -153,24 +201,88 @@
   </div>
 
   {#if hasIndustryData}
-    <div class="hm-mode-row" role="group" aria-label={i18n.t.heatmap.modeSwitchAria}>
-      <button
-        type="button"
-        class="hm-mode-btn {mode === 'account' ? 'active' : ''}"
-        aria-pressed={mode === 'account'}
-        onclick={() => switchMode('account')}
-      >
-        {i18n.t.heatmap.modeAccountBtn}
-      </button>
-      <button
-        type="button"
-        class="hm-mode-btn {mode === 'industry' ? 'active' : ''}"
-        aria-pressed={mode === 'industry'}
-        onclick={() => switchMode('industry')}
-      >
-        {i18n.t.heatmap.modeIndustryBtn}
-      </button>
+    <div class="hm-mode-bar">
+      <div class="hm-mode-row" role="group" aria-label={i18n.t.heatmap.modeSwitchAria}>
+        <button
+          type="button"
+          class="hm-mode-btn {mode === 'account' ? 'active' : ''}"
+          aria-pressed={mode === 'account'}
+          onclick={() => switchMode('account')}
+        >
+          {i18n.t.heatmap.modeAccountBtn}
+        </button>
+        <button
+          type="button"
+          class="hm-mode-btn {mode === 'industry' ? 'active' : ''}"
+          aria-pressed={mode === 'industry'}
+          onclick={() => switchMode('industry')}
+        >
+          {i18n.t.heatmap.modeIndustryBtn}
+        </button>
+      </div>
+
+      {#if mode === 'industry' && onChangeAudienceTimezone}
+        <div class="hm-audience-box">
+          <label class="hm-audience-label" for="hm-audience-tz">
+            <Icon name="globe" size={13} />
+            <span>{i18n.t.heatmap.audienceTargetLabel}:</span>
+          </label>
+          <select
+            id="hm-audience-tz"
+            class="hm-audience-select mono"
+            value={effectiveAudienceTz}
+            aria-label={i18n.t.heatmap.audienceTargetAria}
+            onchange={handleAudienceSelect}
+          >
+            <optgroup label={i18n.t.settings.tzGroupIndonesia}>
+              {#each INDONESIA_TIMEZONES as tz}
+                <option value={tz.id}>{tz.label}</option>
+              {/each}
+            </optgroup>
+            <optgroup label={i18n.t.heatmap.audienceGroupPopular}>
+              {#each POPULAR_AUDIENCE_MARKETS as m}
+                <option value={m.id}>
+                  {i18n.locale === 'en' ? m.enLabel : m.idLabel} ({m.id})
+                </option>
+              {/each}
+            </optgroup>
+            {#if effectiveAudienceTz && !INDONESIA_TZ_IDS.has(effectiveAudienceTz) && !POPULAR_MARKET_IDS.has(effectiveAudienceTz) && !otherWorldTimezones.includes(effectiveAudienceTz)}
+              <option value={effectiveAudienceTz}>{effectiveAudienceTz}</option>
+            {/if}
+            <optgroup label={i18n.t.settings.tzGroupAll}>
+              {#each otherWorldTimezones as tz}
+                <option value={tz}>{tz}</option>
+              {/each}
+            </optgroup>
+          </select>
+          {#if isConvertedFromForeignAudience}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => {
+                inspected = null;
+                onChangeAudienceTimezone?.(timezone);
+              }}
+            >
+              {i18n.t.heatmap.audienceMatchPcBtn}
+            </button>
+          {/if}
+        </div>
+      {/if}
     </div>
+
+    {#if isConvertedFromForeignAudience}
+      <div class="hm-conversion-pill" role="status">
+        <Icon name="clock" size={13} />
+        <span>
+          {i18n.t.heatmap.audienceConvertedPrefix}
+          <strong class="mono">{formatTimezoneShort(timezone)}</strong>
+          (<span class="mono">{formatHourDelta(audienceShiftHours, i18n.locale)}</span>
+          {i18n.locale === 'en' ? 'from' : 'dari'}
+          <span class="mono">{formatTimezoneShort(effectiveAudienceTz)}</span>)
+        </span>
+      </div>
+    {/if}
   {/if}
 
   <div class="hm-toolbar">
@@ -222,14 +334,14 @@
             <button
               type="button"
               class="cell lv-{cellLevel(val)} {isSelected ? 'selected' : ''}"
-              title={`${i18n.weekdayLabel(dayIdx)} ${String(hr).padStart(2, '0')}:00 (${i18n.t.heatmap.scoreOf100} ${score}/100)`}
+              title={cellTooltip(dayIdx, hr, score)}
               onmouseenter={() => inspectCell(dayIdx, hr, val)}
               onfocus={() => inspectCell(dayIdx, hr, val)}
               onclick={() => {
                 inspectCell(dayIdx, hr, val);
                 onSelectSlot?.(dayIdx, hr);
               }}
-              aria-label={`${i18n.weekdayLabel(dayIdx)} ${String(hr).padStart(2, '0')}:00, ${i18n.t.heatmap.scoreOf100} ${score}/100`}
+              aria-label={cellTooltip(dayIdx, hr, score)}
             ></button>
           {/each}
         {/each}
@@ -243,7 +355,13 @@
           <span class="inspector-label">{i18n.t.heatmap.selectedSlotLabel}:</span>
           <strong>
             {i18n.weekdayLabel(activeInspector.day)}, {String(activeInspector.hour).padStart(2, '0')}:00
+            <span class="inspector-tz mono">{formatTimezoneShort(timezone)}</span>
           </strong>
+          {#if activeInspectorAudienceEquiv}
+            <span class="inspector-equiv mono">
+              (= {i18n.weekdayLabel(activeInspectorAudienceEquiv.weekday)}, {String(activeInspectorAudienceEquiv.hour).padStart(2, '0')}:00 {formatTimezoneShort(effectiveAudienceTz)})
+            </span>
+          {/if}
           <span class="tag tag-accent mono">{activeInspector.score}/100</span>
         </div>
         {#if onSelectSlot}
@@ -327,6 +445,14 @@
     font-weight: 600;
   }
 
+  .hm-mode-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
   .hm-mode-row {
     display: inline-flex;
     align-items: center;
@@ -338,6 +464,72 @@
     background: var(--bg-inset);
     max-width: 100%;
     flex-wrap: wrap;
+  }
+
+  .hm-audience-box {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  .hm-audience-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .hm-audience-select {
+    min-height: 32px;
+    max-width: 240px;
+    min-width: 0;
+    padding: 4px 26px 4px 9px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-inset);
+    color: var(--text);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .hm-audience-select:hover {
+    border-color: var(--accent);
+  }
+
+  .hm-conversion-pill {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding: 6px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-border);
+    color: var(--text);
+    font-size: 11.5px;
+    line-height: 1.4;
+  }
+
+  .hm-conversion-pill :global(svg) {
+    color: var(--amber);
+    flex-shrink: 0;
+  }
+
+  .inspector-tz {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .inspector-equiv {
+    font-size: 11.5px;
+    color: var(--text-secondary);
   }
 
   .hm-mode-btn {

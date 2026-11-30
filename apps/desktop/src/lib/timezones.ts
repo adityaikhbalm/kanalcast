@@ -59,3 +59,104 @@ export function formatTimezoneCompact(tz: string): string {
   }
   return tz || 'Asia/Jakarta';
 }
+
+export function formatTimezoneShort(tz: string): string {
+  const idMatch = INDONESIA_TIMEZONES.find((item) => item.id === tz);
+  if (idMatch) return idMatch.shortTag;
+  const clean = (tz || 'Asia/Jakarta').trim();
+  const slash = clean.lastIndexOf('/');
+  if (slash >= 0 && slash < clean.length - 1) {
+    return clean.slice(slash + 1).replace(/_/g, ' ');
+  }
+  return clean;
+}
+
+export const POPULAR_AUDIENCE_MARKETS: readonly { id: string; idLabel: string; enLabel: string }[] =
+  [
+    { id: 'America/New_York', idLabel: 'AS Timur (New York)', enLabel: 'US East (New York)' },
+    { id: 'America/Los_Angeles', idLabel: 'AS Barat (Los Angeles)', enLabel: 'US West (Los Angeles)' },
+    { id: 'Europe/London', idLabel: 'Inggris (London)', enLabel: 'UK (London)' },
+    { id: 'Europe/Berlin', idLabel: 'Eropa Tengah (Berlin)', enLabel: 'Central Europe (Berlin)' },
+    { id: 'Asia/Singapore', idLabel: 'Singapura (SGT)', enLabel: 'Singapore (SGT)' },
+    { id: 'Asia/Kuala_Lumpur', idLabel: 'Malaysia (MYT)', enLabel: 'Malaysia (MYT)' },
+    { id: 'Asia/Tokyo', idLabel: 'Jepang (Tokyo)', enLabel: 'Japan (Tokyo)' },
+    { id: 'Asia/Seoul', idLabel: 'Korea Selatan (Seoul)', enLabel: 'South Korea (Seoul)' },
+    { id: 'Australia/Sydney', idLabel: 'Australia (Sydney)', enLabel: 'Australia (Sydney)' },
+    { id: 'Asia/Kolkata', idLabel: 'India (IST)', enLabel: 'India (IST)' },
+    { id: 'Asia/Dubai', idLabel: 'Timur Tengah (Dubai)', enLabel: 'Middle East (Dubai)' },
+    { id: 'America/Sao_Paulo', idLabel: 'Brasil (Sao Paulo)', enLabel: 'Brazil (Sao Paulo)' },
+  ];
+
+export const POPULAR_MARKET_IDS = new Set(POPULAR_AUDIENCE_MARKETS.map((m) => m.id));
+
+/** Returns the current UTC offset in minutes for an IANA timezone (DST-aware). */
+export function getTimezoneOffsetMinutes(tz: string, refDate = new Date()): number {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: tz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(refDate);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    const asUtc = Date.UTC(
+      get('year'),
+      get('month') - 1,
+      get('day'),
+      get('hour'),
+      get('minute'),
+      get('second'),
+    );
+    return Math.round((asUtc - refDate.getTime()) / 60000);
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Returns the hour shift (`localOffset - audienceOffset`, rounded to nearest hour) needed to
+ * convert a clock hour in `audienceTz` into the user's display/PC timezone `localTz`.
+ * Example: audience `America/New_York` (UTC-5) -> local `Asia/Jakarta` (UTC+7) yields `+12`.
+ */
+export function getAudienceToLocalHourDelta(
+  audienceTz: string,
+  localTz: string,
+  refDate = new Date(),
+): number {
+  if (!audienceTz || !localTz || audienceTz === localTz) return 0;
+  const localMin = getTimezoneOffsetMinutes(localTz, refDate);
+  const audienceMin = getTimezoneOffsetMinutes(audienceTz, refDate);
+  return Math.round((localMin - audienceMin) / 60);
+}
+
+export function formatHourDelta(deltaHours: number, locale: 'id' | 'en'): string {
+  const sign = deltaHours >= 0 ? '+' : '';
+  return locale === 'en' ? `${sign}${deltaHours}h` : `${sign}${deltaHours} jam`;
+}
+
+export function shiftWeekdayHour(
+  weekdayMon0: number,
+  hour: number,
+  deltaHours: number,
+): { weekday: number; hour: number } {
+  const total = weekdayMon0 * 24 + hour + deltaHours;
+  const weekday = ((Math.floor(total / 24) % 7) + 7) % 7;
+  const nextHour = ((total % 24) + 24) % 24;
+  return { weekday, hour: nextHour };
+}
+
+export function shiftHeatmapMatrix(matrix: number[][], deltaHours: number): number[][] {
+  if (matrix.length !== 7 || deltaHours === 0) return matrix;
+  const out: number[][] = Array.from({ length: 7 }, () => Array.from({ length: 24 }, () => 0));
+  for (let d = 0; d < 7; d++) {
+    for (let h = 0; h < 24; h++) {
+      const { weekday, hour } = shiftWeekdayHour(d, h, deltaHours);
+      out[weekday][hour] = matrix[d]?.[h] ?? 0;
+    }
+  }
+  return out;
+}

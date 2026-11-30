@@ -5,7 +5,12 @@
   import RetentionChart from '../components/RetentionChart.svelte';
   import TimezoneQuickSelect from '../components/TimezoneQuickSelect.svelte';
   import { i18n } from '../i18n/index.svelte';
-  import { formatTimezoneCompact } from '../timezones';
+  import {
+    formatTimezoneCompact,
+    formatTimezoneShort,
+    getAudienceToLocalHourDelta,
+    shiftWeekdayHour,
+  } from '../timezones';
   import type {
     AlgorithmReport,
     AnalyticsSyncSummary,
@@ -87,11 +92,69 @@
           : 'account',
   );
 
-  let displayedBestSlots = $derived(
-    activeTimingMode === 'industry'
-      ? (report?.industry_best_slots ?? [])
-      : (report?.best_slots ?? []),
+  const AUDIENCE_TZ_STORAGE_KEY = 'kanalcast.industry_audience_tz';
+
+  function readSavedAudienceTz(): string {
+    if (typeof window === 'undefined') return '';
+    return window.localStorage.getItem(AUDIENCE_TZ_STORAGE_KEY)?.trim() ?? '';
+  }
+
+  let audienceTzOverride = $state<string>(readSavedAudienceTz());
+
+  let effectiveAudienceTz = $derived(
+    audienceTzOverride || report?.timezone || 'Asia/Jakarta',
   );
+
+  let industryShiftHours = $derived(
+    report ? getAudienceToLocalHourDelta(effectiveAudienceTz, report.timezone) : 0,
+  );
+
+  let isConvertedAudience = $derived(
+    activeTimingMode === 'industry' &&
+      Boolean(report) &&
+      effectiveAudienceTz !== (report?.timezone ?? 'Asia/Jakarta'),
+  );
+
+  function handleAudienceTimezoneChange(nextTz: string) {
+    const clean = nextTz.trim();
+    const localTz = report?.timezone ?? 'Asia/Jakarta';
+    audienceTzOverride = !clean || clean === localTz ? '' : clean;
+    if (typeof window !== 'undefined') {
+      if (audienceTzOverride) {
+        window.localStorage.setItem(AUDIENCE_TZ_STORAGE_KEY, audienceTzOverride);
+      } else {
+        window.localStorage.removeItem(AUDIENCE_TZ_STORAGE_KEY);
+      }
+    }
+  }
+
+  let displayedBestSlots = $derived.by(() => {
+    if (activeTimingMode !== 'industry') {
+      return (report?.best_slots ?? []).map((s) => ({
+        ...s,
+        audienceWeekday: null as number | null,
+        audienceHour: null as number | null,
+      }));
+    }
+    const base = report?.industry_best_slots ?? [];
+    if (!isConvertedAudience || industryShiftHours === 0) {
+      return base.map((s) => ({
+        ...s,
+        audienceWeekday: null as number | null,
+        audienceHour: null as number | null,
+      }));
+    }
+    return base.map((s) => {
+      const shifted = shiftWeekdayHour(s.weekday, s.hour_local, industryShiftHours);
+      return {
+        ...s,
+        weekday: shifted.weekday,
+        hour_local: shifted.hour,
+        audienceWeekday: s.weekday,
+        audienceHour: s.hour_local,
+      };
+    });
+  });
 
   function setTimingMode(next: 'account' | 'industry') {
     userPickedTimingMode = true;
@@ -390,6 +453,8 @@
           industrySources={report.industry_heatmap_sources}
           mode={activeTimingMode}
           onChangeMode={setTimingMode}
+          audienceTimezone={effectiveAudienceTz}
+          onChangeAudienceTimezone={handleAudienceTimezoneChange}
           igRealtimeUpdatedAt={report.instagram_online_updated_at}
           timezone={report.timezone}
           {savingTimezone}
@@ -454,6 +519,11 @@
                     <strong class="slot-time">
                       {i18n.weekdayLabel(s.weekday)}, {String(s.hour_local).padStart(2, '0')}:00
                     </strong>
+                    {#if s.audienceWeekday !== null && s.audienceHour !== null}
+                      <span class="slot-aud-equiv mono">
+                        (= {i18n.weekdayLabel(s.audienceWeekday, true)} {String(s.audienceHour).padStart(2, '0')}:00 {formatTimezoneShort(effectiveAudienceTz)})
+                      </span>
+                    {/if}
                   </div>
                   <div class="slot-src">{i18n.slotSourceLabel(s.source)}</div>
                 </div>
@@ -990,6 +1060,12 @@
 
   .slot-time {
     font-size: 13.5px;
+  }
+
+  .slot-aud-equiv {
+    font-size: 11px;
+    color: var(--amber);
+    font-weight: 600;
   }
 
   .slot-src {
