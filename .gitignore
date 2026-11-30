@@ -1,0 +1,57 @@
+# Build artifacts
+/target/
+**/target/
+**/node_modules/
+**/dist/
+**/.svelte-kit/
+apps/desktop/src-tauri/gen/
+
+# Secrets & local runtime data (NEVER commit!)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*secret*
+*token*.json
+*credentials*.json
+client_secret*.json
+secrets/
+vault/
+
+# Databases & local queues
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+queues/
+local_data/
+
+# Media files (videos, renders, thumbnails, audio)
+*.mp4
+*.mov
+*.mkv
+*.webm
+*.mp3
+*.wav
+*.aac
+*.srt
+*.vtt
+clips/
+exports/
+tmp/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+.vscode/*
+!.vscode/extensions.json
+
+# Local AI agent skills & workspace rules
+.agents/
+AGENTS.md

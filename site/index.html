@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline';" />
+    <title>KanalCast - Local-First Multi-Platform Creator Studio</title>
+    <style>
+      :root {
+        --bg: #0c0e12;
+        --surface: #141820;
+        --inset: #10141b;
+        --border: #252c38;
+        --text: #eef1f5;
+        --muted: #9aa5b4;
+        --accent: #26c6b2;
+        --accent-ink: #071916;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f4ef;
+          --surface: #ffffff;
+          --inset: #f0ede6;
+          --border: #dcd6ca;
+          --text: #161a20;
+          --muted: #586270;
+          --accent: #138a7c;
+          --accent-ink: #ffffff;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+      .wrap {
+        max-width: 820px;
+        margin: 0 auto;
+        padding: 48px 20px 64px;
+      }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+        padding-bottom: 24px;
+        border-bottom: 1px solid var(--border);
+      }
+      .brand {
+        font-weight: 800;
+        font-size: 20px;
+        letter-spacing: -0.02em;
+      }
+      .brand span { color: var(--accent); }
+      nav { display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      .hero { padding: 36px 0 28px; }
+      h1 {
+        margin: 0 0 12px;
+        font-size: clamp(28px, 4vw, 38px);
+        line-height: 1.18;
+        letter-spacing: -0.02em;
+      }
+      .lead { color: var(--muted); font-size: 16px; max-width: 64ch; margin: 0 0 24px; }
+      .cta-row { display: flex; gap: 10px; flex-wrap: wrap; }
+      .btn {
+        display: inline-block;
+        padding: 10px 16px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font-weight: 600;
+        font-size: 14px;
+      }
+      .btn-primary {
+        background: var(--accent);
+        color: var(--accent-ink);
+        border-color: var(--accent);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 14px;
+        margin-top: 24px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 18px;
+      }
+      .card h2 { margin: 0 0 8px; font-size: 15px; }
+      .card p { margin: 0; font-size: 13.5px; color: var(--muted); }
+      footer {
+        margin-top: 48px;
+        padding-top: 20px;
+        border-top: 1px solid var(--border);
+        font-size: 13px;
+        color: var(--muted);
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <div class="brand">Kanal<span>Cast</span></div>
+        <nav>
+          <a href="./privacy.html">Privacy Policy</a>
+          <a href="./terms.html">Terms of Service</a>
+          <a href="https://github.com/adityaikhbalm/kanalcast">GitHub</a>
+        </nav>
+      </header>
+
+      <main>
+        <section class="hero">
+          <h1>Local-first creator studio for multi-platform publishing.</h1>
+          <p class="lead">
+            KanalCast is an open-source Rust, Tauri v2, and Svelte 5 desktop application and headless CLI
+            for publishing videos and posts across YouTube, Instagram Reels, Facebook Page, Threads, and
+            TikTok, paired with an FFmpeg 9:16 clipper, SEO chapter tooling, and retention analytics.
+          </p>
+          <div class="cta-row">
+            <a class="btn btn-primary" href="https://github.com/adityaikhbalm/kanalcast/releases">
+              Download Latest Release
+            </a>
+            <a class="btn" href="https://github.com/adityaikhbalm/kanalcast/blob/main/docs/API_SETUP.md">
+              API Setup Guide
+            </a>
+          </div>
+        </section>
+
+        <section class="grid">
+          <article class="card">
+            <h2>5 Official Platform APIs</h2>
+            <p>
+              Publishes directly via YouTube Data v3, Meta Graph v25.0 (Instagram Reels &amp; Facebook Page),
+              Threads API v1.0, and TikTok Content Posting v2 using user-owned credentials.
+            </p>
+          </article>
+          <article class="card">
+            <h2>Zero Central Server</h2>
+            <p>
+              All tokens stay inside your local OS Credential Manager (Windows Credential Manager) or your
+              own GitHub Repository Secrets. KanalCast runs zero hosted tracking or telemetry servers.
+            </p>
+          </article>
+          <article class="card">
+            <h2>FFmpeg 9:16 &amp; Analytics</h2>
+            <p>
+              Safe-zone vertical framing (Pad Blur, Pad Solid, Crop), -14 LUFS audio normalization, auto
+              00:00 chapters, .srt subtitles, retention curves, and local WIB best-time heatmaps.
+            </p>
+          </article>
+        </section>
+      </main>
+
+      <footer>
+        <span>MIT Open Source &middot; KanalCast</span>
+        <span>
+          <a href="./privacy.html">Privacy Policy</a> &middot;
+          <a href="./terms.html">Terms of Service</a>
+        </span>
+      </footer>
+    </div>
+  </body>
+</html>

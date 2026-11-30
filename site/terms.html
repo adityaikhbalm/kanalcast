@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline';" />
+    <title>Terms of Service - KanalCast</title>
+    <style>
+      :root {
+        --bg: #0c0e12;
+        --surface: #141820;
+        --border: #252c38;
+        --text: #eef1f5;
+        --muted: #9aa5b4;
+        --accent: #26c6b2;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f4ef;
+          --surface: #ffffff;
+          --border: #dcd6ca;
+          --text: #161a20;
+          --muted: #586270;
+          --accent: #138a7c;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap { max-width: 780px; margin: 0 auto; padding: 44px 20px 64px; }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+        padding-bottom: 18px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 28px;
+      }
+      .brand { font-weight: 800; font-size: 18px; color: var(--text); text-decoration: none; }
+      .brand span { color: var(--accent); }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      h1 { margin: 0 0 6px; font-size: 28px; }
+      .meta { color: var(--muted); font-size: 13.5px; margin: 0 0 24px; }
+      h2 { margin: 28px 0 8px; font-size: 17px; }
+      p, li { color: var(--muted); font-size: 14.5px; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="./index.html">Kanal<span>Cast</span></a>
+        <nav><a href="./index.html">Home</a> &middot; <a href="./privacy.html">Privacy</a></nav>
+      </header>
+
+      <h1>Terms of Service</h1>
+      <p class="meta">Effective date: November 29, 2026 &middot; License: MIT</p>
+
+      <h2>1. Open-Source Software</h2>
+      <p>
+        KanalCast is provided as free, open-source software under the MIT License. You run the software
+        directly on your own hardware or your own GitHub Actions environment using your own platform API
+        credentials.
+      </p>
+
+      <h2>2. Platform Compliance</h2>
+      <p>
+        When using KanalCast to publish content or fetch analytics, you are solely responsible for
+        complying with the terms of service, developer policies, rate limits, and community guidelines of
+        YouTube (<a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>), Meta (Instagram,
+        Facebook, and Threads), TikTok, and Cloudflare.
+      </p>
+
+      <h2>3. Disclaimer of Warranty</h2>
+      <p>
+        KanalCast is provided "as is", without warranty of any kind, express or implied. The authors and
+        contributors are not liable for any claim, damages, API quota changes, account actions, or service
+        interruptions resulting from use of the software.
+      </p>
+
+      <h2>4. Source Code &amp; Support</h2>
+      <p>
+        Full source code and issue tracking are available at
+        <a href="https://github.com/adityaikhbalm/kanalcast">github.com/adityaikhbalm/kanalcast</a>.
+      </p>
+    </div>
+  </body>
+</html>

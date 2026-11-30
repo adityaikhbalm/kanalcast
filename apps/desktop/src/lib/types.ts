@@ -1,0 +1,437 @@
+export type Platform = 'youtube' | 'instagram' | 'tiktok' | 'facebook' | 'threads';
+
+export type VerticalCropMode = 'crop' | 'pad_blur' | 'pad_solid';
+
+export type JobStatus =
+  | 'draft'
+  | 'scheduled_native'
+  | 'scheduled_queue'
+  | 'publishing'
+  | 'published'
+  | 'failed'
+  | 'cancelled';
+
+export interface AppConfig {
+  ffmpeg_bin: string;
+  ffprobe_bin: string;
+  timezone: string;
+  default_language: string;
+  ui_language?: string;
+  youtube_default_category_id: string;
+  youtube_audit_locked_private: boolean;
+  youtube_advanced_features_enabled?: boolean;
+  trend_default_region?: string;
+  tiktok_post_mode: string;
+  r2_account_id: string;
+  r2_bucket: string;
+  meta_page_id: string;
+  meta_ig_user_id: string;
+  threads_user_id: string;
+  tiktok_open_id: string;
+  oauth_https_redirect_uri?: string;
+  llm_provider: string;
+  llm_model: string;
+  llm_base_url?: string;
+  whisper_mode?: string;
+  whisper_base_url?: string;
+  whisper_model?: string;
+  whisper_offline_model?: string;
+  brand_youtube_footer?: string;
+  brand_default_tags?: string;
+  brand_short_cta?: string;
+  brand_ai_instructions?: string;
+  youtube_token_mode?: string;
+  youtube_token_expires_at?: string | null;
+  meta_token_expires_at?: string | null;
+  threads_token_expires_at?: string | null;
+  tiktok_token_expires_at?: string | null;
+  auto_update_enabled?: boolean;
+}
+
+export interface PlatformCredentialStatus {
+  platform: string;
+  configured: boolean;
+  has_token: boolean;
+  mode: string;
+  details: string;
+  expires_at?: string | null;
+  token_lifecycle?: string | null;
+}
+
+export interface WhisperOfflineModelInfo {
+  id: string;
+  label: string;
+  filename: string;
+  size_mb: number;
+  installed: boolean;
+}
+
+export interface WhisperStatus {
+  mode: 'offline' | 'online' | string;
+  ready: boolean;
+  engine_installed: boolean;
+  engine_path: string;
+  active_model_id: string;
+  active_model_installed: boolean;
+  online_configured: boolean;
+  models: WhisperOfflineModelInfo[];
+}
+
+export interface WhisperDownloadProgress {
+  stage: string;
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+}
+
+export interface SystemStatus {
+  version: string;
+  ffmpeg_version: string | null;
+  ffmpeg_error: string | null;
+  config: AppConfig;
+  credentials: PlatformCredentialStatus[];
+  whisper_status?: WhisperStatus;
+  saved_secret_keys?: string[];
+}
+
+export interface ChapterMarker {
+  index: number;
+  start_sec: number;
+  end_sec: number;
+  title: string;
+  narration_excerpt: string | null;
+}
+
+export interface VideoProbe {
+  path: string;
+  width: number;
+  height: number;
+  duration_sec: number;
+  fps: number;
+  video_codec: string;
+  audio_codec: string | null;
+  size_bytes: number;
+  bitrate_kbps: number;
+}
+
+export interface ClipPreset {
+  id: string;
+  label: string;
+  start_sec: number;
+  end_sec: number;
+  crop_mode: VerticalCropMode;
+  crop_x_offset: number;
+  burn_subtitles: boolean;
+  target_lufs: number;
+  reason: string;
+  auto_track_face?: boolean;
+  karaoke_subtitles?: boolean;
+  subtitle_style?: 'karaoke' | 'amber' | 'classic' | string;
+  score?: number | null;
+}
+
+export interface FaceTrackKeyframe {
+  time_sec: number;
+  center_x_norm: number;
+  confidence: number;
+  scene_cut: boolean;
+}
+
+export interface FaceTrackResult {
+  keyframes: FaceTrackKeyframe[];
+  frames_analyzed: number;
+  face_frames: number;
+  scene_cuts: number;
+}
+
+export interface ClipResult {
+  output_path: string;
+  thumbnail_path: string | null;
+  duration_sec: number;
+  width: number;
+  height: number;
+  size_bytes: number;
+  face_tracked?: boolean;
+  karaoke_burned?: boolean;
+}
+
+export interface ProjectImport {
+  id: string;
+  name: string;
+  root_dir: string;
+  master_video_path: string | null;
+  share_video_path: string | null;
+  narration_text: string;
+  chapters: ChapterMarker[];
+  recommended_clips: ClipPreset[];
+  probe: VideoProbe | null;
+  created_at: string;
+}
+
+export interface TitleScore {
+  title: string;
+  score: number;
+  char_count: number;
+  mobile_truncated: boolean;
+  strengths: string[];
+  warnings: string[];
+}
+
+export interface SeoPackage {
+  primary_title: string;
+  title_variants: TitleScore[];
+  youtube_description: string;
+  youtube_tags: string[];
+  youtube_tags_char_count: number;
+  youtube_category_id: string;
+  default_language: string;
+  instagram_caption: string;
+  tiktok_caption: string;
+  facebook_caption: string;
+  threads_post?: string;
+  hashtags: string[];
+  srt_subtitles: string;
+}
+
+export interface YoutubePayload {
+  kind: 'youtube';
+  title: string;
+  description: string;
+  tags: string[];
+  category_id: string;
+  default_language: string;
+  privacy_status: string;
+  made_for_kids: boolean;
+  contains_synthetic_media: boolean;
+  thumbnail_path: string | null;
+  caption_srt_path: string | null;
+  playlist_id: string | null;
+  publish_at: string | null;
+  is_short?: boolean;
+  related_video_id?: string | null;
+  first_comment?: string | null;
+}
+
+export interface InstagramPayload {
+  kind: 'instagram';
+  caption: string;
+  share_to_feed: boolean;
+  cover_url: string | null;
+  thumb_offset_ms: number | null;
+  is_trial_reel: boolean;
+  is_ai_generated: boolean;
+  first_comment?: string | null;
+}
+
+export interface TiktokPayload {
+  kind: 'tiktok';
+  caption: string;
+  post_mode: string;
+  privacy_level: string;
+  disable_duet: boolean;
+  disable_comment: boolean;
+  disable_stitch: boolean;
+  is_aigc: boolean;
+  cover_timestamp_ms: number | null;
+}
+
+export interface FacebookPayload {
+  kind: 'facebook';
+  title: string;
+  description: string;
+  as_reel: boolean;
+  scheduled_publish_time: string | null;
+  first_comment?: string | null;
+}
+
+export interface ThreadsPayload {
+  kind: 'threads';
+  text: string;
+  attach_video: boolean;
+  topic_tag: string | null;
+  reply_control: string;
+  extra_posts?: string[];
+}
+
+export type PlatformPayload =
+  | YoutubePayload
+  | InstagramPayload
+  | TiktokPayload
+  | FacebookPayload
+  | ThreadsPayload;
+
+export interface ScheduleRequest {
+  project_id: string | null;
+  local_video_path: string;
+  scheduled_for: string;
+  payload: PlatformPayload;
+  force_queue: boolean;
+}
+
+export interface ScheduledJob {
+  id: string;
+  project_id: string | null;
+  platform: Platform;
+  status: JobStatus;
+  scheduled_for: string;
+  local_video_path: string | null;
+  r2_object_key: string | null;
+  remote_video_url: string | null;
+  payload: PlatformPayload;
+  remote_post_id: string | null;
+  release_url: string | null;
+  error_message: string | null;
+  attempts: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RetentionPoint {
+  elapsed_pct: number;
+  watch_pct: number;
+}
+
+export interface VideoMetricSnapshot {
+  id: string;
+  platform: Platform;
+  remote_post_id: string;
+  title: string;
+  published_at: string;
+  captured_at: string;
+  views: number;
+  likes: number;
+  comments: number;
+  shares: number;
+  saves: number;
+  reach: number;
+  watch_time_minutes: number;
+  avg_view_duration_sec: number;
+  avg_view_percentage: number;
+  duration_sec: number;
+  subs_gained: number;
+  traffic_sources: Record<string, number>;
+  retention_curve: RetentionPoint[];
+}
+
+export interface BestTimeSlot {
+  platform: Platform;
+  weekday: number;
+  weekday_label: string;
+  hour_local: number;
+  score: number;
+  source: string;
+}
+
+export interface DiagnosticFinding {
+  severity: string;
+  platform: Platform | null;
+  metric: string;
+  summary: string;
+  action: string;
+}
+
+export interface PlatformSummary {
+  platform: Platform;
+  tracked_posts: number;
+  total_views: number;
+  avg_engagement_rate: number;
+  avg_view_percentage: number;
+  total_watch_hours: number;
+}
+
+export interface AlgorithmReport {
+  generated_at: string;
+  timezone: string;
+  overall_health_score: number;
+  platform_summaries: PlatformSummary[];
+  best_slots: BestTimeSlot[];
+  heatmap_wib: number[][];
+  platform_heatmaps?: Record<string, number[][]>;
+  platform_heatmap_sources?: Record<string, string>;
+  instagram_online_followers?: number[] | null;
+  instagram_online_updated_at?: string | null;
+  youtube_trending_updated_at?: string | null;
+  diagnostics: DiagnosticFinding[];
+  top_performing: VideoMetricSnapshot[];
+  data_mode: string;
+}
+
+export interface TrendingVideo {
+  video_id: string;
+  title: string;
+  channel_title: string;
+  published_at: string;
+  duration_sec: number;
+  is_short: boolean;
+  views: number;
+  likes: number;
+  comments: number;
+  views_per_hour: number;
+  engagement_rate: number;
+  category_id: string;
+  thumbnail_url: string;
+  tags: string[];
+}
+
+export interface TrendFormatBreakdown {
+  total_videos: number;
+  shorts_count: number;
+  longform_count: number;
+  shorts_share_pct: number;
+  avg_short_duration_sec: number;
+  avg_long_duration_sec: number;
+  avg_views_per_hour: number;
+  top_keywords: [string, number][];
+  peak_publish_hours: [number, number][];
+}
+
+export interface TrendRadarReport {
+  region_code: string;
+  category_id: string;
+  fetched_at: string;
+  source: string;
+  breakdown: TrendFormatBreakdown;
+  videos: TrendingVideo[];
+  ai_insight?: string | null;
+}
+
+export interface ContentTemplate {
+  id: string;
+  name: string;
+  category: string;
+  hook_template: string;
+  caption_template: string;
+  hashtags: string;
+  first_comment_template: string;
+  crop_mode: VerticalCropMode;
+  auto_track_face: boolean;
+  karaoke_subtitles: boolean;
+  subtitle_style: string;
+  created_at: string;
+}
+
+export interface QueueRunSummary {
+  checked: number;
+  published: number;
+  failed: number;
+  notes: string[];
+}
+
+export interface AnalyticsSyncSummary {
+  synced_count: number;
+  per_platform: [string, number, string | null][];
+}
+
+export interface OAuthManualStart {
+  provider: string;
+  auth_url: string;
+  state: string;
+  verifier: string | null;
+}
+
+export interface OAuthCompleteResult {
+  provider: string;
+  message: string;
+  config: AppConfig;
+  credentials: PlatformCredentialStatus[];
+}

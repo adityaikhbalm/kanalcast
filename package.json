@@ -1,0 +1,12 @@
+{
+  "name": "kanalcast-workspace",
+  "private": true,
+  "version": "0.2.2",
+  "scripts": {
+    "dev:ui": "pnpm --filter @kanalcast/desktop dev",
+    "build:ui": "pnpm --filter @kanalcast/desktop build",
+    "check:ui": "pnpm --filter @kanalcast/desktop check",
+    "tauri:dev": "pnpm --filter @kanalcast/desktop tauri dev",
+    "tauri:build": "pnpm --filter @kanalcast/desktop tauri build"
+  }
+}

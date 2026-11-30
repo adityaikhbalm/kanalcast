@@ -1,0 +1,569 @@
+use crate::config::{AppConfig, SecretKey, SecretStore};
+use crate::error::{KanalCastError, Result};
+use crate::http::{
+    api_client, error_snippet, extract_safe_json_error, validate_https_url_hosts,
+    validate_numeric_id,
+};
+use crate::models::{Platform, PublishOutcome, ThreadsOptions, VideoMetricSnapshot};
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+use std::time::Duration;
+
+pub const THREADS_API_BASE: &str = "https://graph.threads.net/v1.0";
+const THREADS_SCOPES: &str = "threads_basic,threads_content_publish,threads_manage_insights";
+
+pub struct ThreadsClient {
+    http: reqwest::Client,
+    app_id: String,
+    app_secret: String,
+    user_id: String,
+}
+
+impl ThreadsClient {
+    pub fn from_config(cfg: &AppConfig) -> Result<Self> {
+        let app_id =
+            SecretStore::get(SecretKey::ThreadsAppId).ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: "Missing THREADS_APP_ID secret.".into(),
+            })?;
+        let app_secret =
+            SecretStore::get(SecretKey::ThreadsAppSecret).ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: "Missing THREADS_APP_SECRET secret.".into(),
+            })?;
+        Ok(Self {
+            http: api_client(),
+            app_id,
+            app_secret,
+            user_id: cfg.threads_user_id.clone(),
+        })
+    }
+
+    /// Threads OAuth requires a registered HTTPS redirect URI.
+    pub fn build_auth_url(&self, https_redirect_uri: &str, state: &str) -> String {
+        let mut url = url::Url::parse("https://threads.net/oauth/authorize").unwrap();
+        url.query_pairs_mut()
+            .append_pair("client_id", &self.app_id)
+            .append_pair("redirect_uri", https_redirect_uri)
+            .append_pair("scope", THREADS_SCOPES)
+            .append_pair("response_type", "code")
+            .append_pair("state", state);
+        url.to_string()
+    }
+
+    /// Exchanges OAuth code -> short-lived token -> 60-day long-lived Threads access token + user_id.
+    pub async fn exchange_code_for_long_lived_with_meta(
+        &self,
+        code: &str,
+        https_redirect_uri: &str,
+    ) -> Result<(String, String, Option<u64>)> {
+        let short_http = self
+            .http
+            .post("https://graph.threads.net/oauth/access_token")
+            .form(&[
+                ("client_id", self.app_id.as_str()),
+                ("client_secret", self.app_secret.as_str()),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", https_redirect_uri),
+                ("code", code),
+            ])
+            .send()
+            .await?;
+        let short_status = short_http.status();
+        let short_text = short_http.text().await?;
+        let short_resp: serde_json::Value = serde_json::from_str(&short_text).unwrap_or_default();
+
+        if !short_status.is_success() {
+            return Err(KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads code exchange failed ({short_status}): {}",
+                    error_snippet(&short_text, 400)
+                ),
+            });
+        }
+
+        let short_token = short_resp["access_token"]
+            .as_str()
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads code exchange failed: {}",
+                    extract_safe_json_error(&short_resp)
+                ),
+            })?;
+        let user_id = short_resp["user_id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| short_resp["user_id"].as_str().map(String::from))
+            .unwrap_or_default();
+
+        // Pass short_token in Authorization Bearer header instead of query string.
+        let long_http = self
+            .http
+            .get("https://graph.threads.net/access_token")
+            .bearer_auth(short_token)
+            .query(&[
+                ("grant_type", "th_exchange_token"),
+                ("client_secret", self.app_secret.as_str()),
+            ])
+            .send()
+            .await?;
+        let long_status = long_http.status();
+        let long_text = long_http.text().await?;
+        let long_resp: serde_json::Value = serde_json::from_str(&long_text).unwrap_or_default();
+
+        if !long_status.is_success() {
+            return Err(KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads long-lived token exchange failed ({long_status}): {}",
+                    error_snippet(&long_text, 400)
+                ),
+            });
+        }
+
+        let long_token = long_resp["access_token"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads long-lived token exchange failed: {}",
+                    extract_safe_json_error(&long_resp)
+                ),
+            })?;
+        let expires_in = long_resp["expires_in"].as_u64().or(Some(60 * 86_400));
+
+        Ok((long_token, user_id, expires_in))
+    }
+
+    /// Extends an unexpired Threads long-lived token (must be >= 24h old) by another 60 days.
+    pub async fn refresh_long_lived_token(&self) -> Result<(String, Option<u64>)> {
+        let current = self.access_token()?;
+        let resp_http = self
+            .http
+            .get("https://graph.threads.net/refresh_access_token")
+            .bearer_auth(&current)
+            .query(&[("grant_type", "th_refresh_token")])
+            .send()
+            .await?;
+        let status = resp_http.status();
+        let text = resp_http.text().await?;
+        let resp: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+
+        if !status.is_success() {
+            return Err(KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads token refresh failed ({status}, token must be >=24h old and unexpired): {}",
+                    error_snippet(&text, 400)
+                ),
+            });
+        }
+
+        let refreshed = resp["access_token"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads token refresh failed (token must be >=24h old and unexpired): {}",
+                    extract_safe_json_error(&resp)
+                ),
+            })?;
+        let expires_in = resp["expires_in"].as_u64().or(Some(60 * 86_400));
+        Ok((refreshed, expires_in))
+    }
+
+    fn access_token(&self) -> Result<String> {
+        SecretStore::get(SecretKey::ThreadsAccessToken).ok_or_else(|| KanalCastError::Auth {
+            platform: "threads".into(),
+            message: "Missing THREADS_ACCESS_TOKEN. Run `kanalcast auth threads` first.".into(),
+        })
+    }
+
+    /// Publishes either a text-only Threads post (`public_video_url = None`, zero R2 needed)
+    /// or a video Threads post (`public_video_url = Some(url)`, up to 5 min / 1 GB via R2 HTTPS URL).
+    pub async fn publish_post(
+        &self,
+        public_video_url: Option<&str>,
+        opts: &ThreadsOptions,
+    ) -> Result<PublishOutcome> {
+        if self.user_id.is_empty() {
+            return Err(KanalCastError::Config(
+                "THREADS_USER_ID is not configured.".into(),
+            ));
+        }
+        let user_id = validate_numeric_id(&self.user_id, "THREADS_USER_ID")?;
+        let token = self.access_token()?;
+        let trimmed_text: String = opts.text.trim().chars().take(500).collect();
+
+        if opts.attach_video && public_video_url.is_none() {
+            return Err(KanalCastError::Validation(
+                "Threads video post requires a public HTTPS video URL (configure Cloudflare R2 or uncheck video attachment for text-only post).".into(),
+            ));
+        }
+
+        let is_video = opts.attach_video && public_video_url.is_some();
+        if !is_video && trimmed_text.is_empty() {
+            return Err(KanalCastError::Validation(
+                "Threads text post cannot be empty.".into(),
+            ));
+        }
+        let mut params = vec![
+            (
+                "media_type".to_string(),
+                if is_video { "VIDEO" } else { "TEXT" }.to_string(),
+            ),
+            ("text".to_string(), trimmed_text),
+        ];
+
+        if let Some(url) = public_video_url.filter(|_| opts.attach_video) {
+            params.push(("video_url".into(), url.to_string()));
+        }
+        if let Some(ref tag) = opts.topic_tag {
+            let clean = tag.trim().trim_start_matches('#');
+            if !clean.is_empty() {
+                params.push(("topic_tag".into(), clean.chars().take(50).collect()));
+            }
+        }
+        if !opts.reply_control.is_empty() {
+            params.push(("reply_control".into(), opts.reply_control.clone()));
+        }
+
+        // Step 1: Create Threads media container
+        let create_resp: serde_json::Value = self
+            .http
+            .post(format!("{THREADS_API_BASE}/{user_id}/threads"))
+            .bearer_auth(&token)
+            .form(&params)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let creation_id_raw = create_resp["id"]
+            .as_str()
+            .ok_or_else(|| KanalCastError::PlatformApi {
+                platform: "threads".into(),
+                message: format!(
+                    "Failed to create Threads container: {}",
+                    extract_safe_json_error(&create_resp)
+                ),
+            })?;
+        let creation_id = validate_numeric_id(creation_id_raw, "Threads container ID")?.to_string();
+
+        // Step 2: Wait for container readiness (fast for TEXT, poll up to ~3 min for VIDEO)
+        if is_video {
+            let mut finished = false;
+            for _ in 0..36 {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let st_http = self
+                    .http
+                    .get(format!("{THREADS_API_BASE}/{creation_id}"))
+                    .bearer_auth(&token)
+                    .query(&[("fields", "status,error_message")])
+                    .send()
+                    .await?;
+                let st_resp: serde_json::Value = st_http.json().await.unwrap_or_default();
+                match st_resp["status"].as_str().unwrap_or("IN_PROGRESS") {
+                    "FINISHED" | "PUBLISHED" => {
+                        finished = true;
+                        break;
+                    }
+                    "ERROR" | "EXPIRED" => {
+                        let msg = st_resp["error_message"]
+                            .as_str()
+                            .map(|s| error_snippet(s, 300))
+                            .unwrap_or_else(|| extract_safe_json_error(&st_resp));
+                        return Err(KanalCastError::PlatformApi {
+                            platform: "threads".into(),
+                            message: format!("Threads video container failed: {msg}"),
+                        });
+                    }
+                    _ => continue,
+                }
+            }
+            if !finished {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "threads".into(),
+                    message: format!(
+                        "Timed out waiting for Threads video container '{creation_id}' to finish processing."
+                    ),
+                });
+            }
+        } else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+
+        // Step 3: Publish container
+        let pub_resp: serde_json::Value = self
+            .http
+            .post(format!("{THREADS_API_BASE}/{user_id}/threads_publish"))
+            .bearer_auth(&token)
+            .form(&[("creation_id", creation_id.as_str())])
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let post_id_raw = pub_resp["id"]
+            .as_str()
+            .ok_or_else(|| KanalCastError::PlatformApi {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads publish failed: {}",
+                    extract_safe_json_error(&pub_resp)
+                ),
+            })?;
+        let post_id = validate_numeric_id(post_id_raw, "Threads post ID")?.to_string();
+
+        let perm: serde_json::Value = self
+            .http
+            .get(format!("{THREADS_API_BASE}/{post_id}"))
+            .bearer_auth(&token)
+            .query(&[("fields", "permalink")])
+            .send()
+            .await?
+            .json()
+            .await
+            .unwrap_or_default();
+
+        let release_url = perm["permalink"]
+            .as_str()
+            .and_then(|u| validate_https_url_hosts(u, &["threads.net", "threads.com"], "Threads permalink").ok())
+            .map(|u| u.to_string())
+            .unwrap_or_else(|| format!("https://www.threads.net/t/{post_id}"));
+
+        // Publish sequential follow-up replies when multi-post thread chain items are present.
+        let mut notes = Vec::new();
+        let mut parent_id = post_id.clone();
+        let mut published_replies = 0usize;
+        for raw_reply in &opts.extra_posts {
+            let reply_text: String = raw_reply.trim().chars().take(500).collect();
+            if reply_text.is_empty() {
+                continue;
+            }
+            let reply_create: serde_json::Value = self
+                .http
+                .post(format!("{THREADS_API_BASE}/{user_id}/threads"))
+                .bearer_auth(&token)
+                .form(&[
+                    ("media_type", "TEXT"),
+                    ("text", reply_text.as_str()),
+                    ("reply_to_id", parent_id.as_str()),
+                ])
+                .send()
+                .await?
+                .json()
+                .await?;
+            let Some(reply_creation_id) = reply_create["id"]
+                .as_str()
+                .and_then(|id| validate_numeric_id(id, "Threads reply container").ok())
+            else {
+                notes.push(format!(
+                    "Reply #{} container failed: {}",
+                    published_replies + 2,
+                    extract_safe_json_error(&reply_create)
+                ));
+                break;
+            };
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let reply_pub: serde_json::Value = self
+                .http
+                .post(format!("{THREADS_API_BASE}/{user_id}/threads_publish"))
+                .bearer_auth(&token)
+                .form(&[("creation_id", reply_creation_id)])
+                .send()
+                .await?
+                .json()
+                .await?;
+            if let Some(next_id) = reply_pub["id"]
+                .as_str()
+                .and_then(|id| validate_numeric_id(id, "Threads reply post").ok())
+            {
+                parent_id = next_id.to_string();
+                published_replies += 1;
+            } else {
+                notes.push(format!(
+                    "Reply #{} publish failed: {}",
+                    published_replies + 2,
+                    extract_safe_json_error(&reply_pub)
+                ));
+                break;
+            }
+        }
+        if published_replies > 0 {
+            notes.push(format!(
+                "Published {}-post Threads chain.",
+                published_replies + 1
+            ));
+        }
+
+        Ok(PublishOutcome {
+            platform: Platform::Threads,
+            remote_post_id: post_id,
+            release_url,
+            native_scheduled: false,
+            notes,
+        })
+    }
+
+    pub async fn sync_analytics(&self, limit: usize) -> Result<Vec<VideoMetricSnapshot>> {
+        if self.user_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let user_id = validate_numeric_id(&self.user_id, "THREADS_USER_ID")?;
+        let token = self.access_token()?;
+        let limit_str = limit.clamp(1, 25).to_string();
+        let list_http = self
+            .http
+            .get(format!("{THREADS_API_BASE}/{user_id}/threads"))
+            .bearer_auth(&token)
+            .query(&[
+                ("fields", "id,text,timestamp,media_type"),
+                ("limit", limit_str.as_str()),
+            ])
+            .send()
+            .await?;
+        let list_status = list_http.status();
+        let list_text = list_http.text().await?;
+        let list: serde_json::Value = serde_json::from_str(&list_text).unwrap_or_default();
+        if !list_status.is_success() || list["error"].is_object() {
+            return Err(KanalCastError::PlatformApi {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads list failed ({list_status}): {}",
+                    error_snippet(&list_text, 400)
+                ),
+            });
+        }
+
+        let mut out = Vec::new();
+        for item in list["data"].as_array().cloned().unwrap_or_default() {
+            let id = item["id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let title: String = item["text"]
+                .as_str()
+                .unwrap_or("Threads Post")
+                .lines()
+                .next()
+                .unwrap_or("Threads Post")
+                .chars()
+                .take(80)
+                .collect();
+            let published_at = item["timestamp"]
+                .as_str()
+                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(Utc::now);
+
+            let insights: serde_json::Value = self
+                .http
+                .get(format!("{THREADS_API_BASE}/{id}/insights"))
+                .bearer_auth(&token)
+                .query(&[("metric", "views,likes,replies,reposts,quotes")])
+                .send()
+                .await?
+                .json()
+                .await
+                .unwrap_or_default();
+
+            let mut views = 0u64;
+            let mut likes = 0u64;
+            let mut replies = 0u64;
+            let mut shares = 0u64;
+            for m in insights["data"].as_array().cloned().unwrap_or_default() {
+                let val = m["values"][0]["value"].as_u64().unwrap_or(0);
+                match m["name"].as_str().unwrap_or("") {
+                    "views" => views = val,
+                    "likes" => likes = val,
+                    "replies" => replies = val,
+                    "reposts" | "quotes" => shares += val,
+                    _ => {}
+                }
+            }
+
+            out.push(VideoMetricSnapshot {
+                id: format!("th_{}_{}", id, Utc::now().format("%Y%m%d")),
+                platform: Platform::Threads,
+                remote_post_id: id,
+                title,
+                published_at,
+                captured_at: Utc::now(),
+                views,
+                likes,
+                comments: replies,
+                shares,
+                saves: 0,
+                reach: views,
+                watch_time_minutes: 0.0,
+                avg_view_duration_sec: 0.0,
+                avg_view_percentage: 0.0,
+                duration_sec: 0.0,
+                subs_gained: 0,
+                traffic_sources: HashMap::new(),
+                retention_curve: Vec::new(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Splits a Threads draft separated by lines containing only `---` into `(root_post, reply_posts)`.
+pub fn split_thread_posts(raw: &str) -> (String, Vec<String>) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut buf: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        if line.trim() == "---" {
+            let chunk = buf.join("\n").trim().to_string();
+            if !chunk.is_empty() {
+                parts.push(chunk);
+            }
+            buf.clear();
+        } else {
+            buf.push(line);
+        }
+    }
+    let tail = buf.join("\n").trim().to_string();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    if parts.is_empty() {
+        (String::new(), Vec::new())
+    } else {
+        let first = parts.remove(0);
+        (first, parts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn threads_auth_url_contains_required_scopes_and_https_redirect() {
+        let client = ThreadsClient {
+            http: reqwest::Client::new(),
+            app_id: "123456789".into(),
+            app_secret: "secret".into(),
+            user_id: "987654321".into(),
+        };
+        let url = client.build_auth_url("https://example.com/callback", "state-xyz");
+        assert!(url.starts_with("https://threads.net/oauth/authorize?"));
+        assert!(url.contains("client_id=123456789"));
+        assert!(url.contains("threads_content_publish"));
+        assert!(url.contains("threads_manage_insights"));
+        assert!(url.contains("state=state-xyz"));
+    }
+
+    #[test]
+    fn split_thread_posts_handles_chain_separator() {
+        let (root, extra) = split_thread_posts("Post satu.\n---\nPost dua.\n---\nPost tiga.");
+        assert_eq!(root, "Post satu.");
+        assert_eq!(extra, vec!["Post dua.", "Post tiga."]);
+    }
+}

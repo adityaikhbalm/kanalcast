@@ -1,0 +1,497 @@
+use crate::config::{SecretKey, SecretStore};
+use crate::error::{KanalCastError, Result};
+use crate::http::{
+    api_client, error_snippet, extract_safe_json_error, upload_client, validate_https_url_hosts,
+};
+use crate::models::{Platform, PublishOutcome, TiktokOptions, VideoMetricSnapshot};
+use chrono::{TimeZone, Utc};
+use regex::Regex;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+const MAX_SINGLE_CHUNK: usize = 64 * 1024 * 1024; // 64 MiB
+const CHUNK_SIZE: usize = 10 * 1024 * 1024; // 10 MiB (must be 5..=64 MiB)
+const TIKTOK_SCOPES: &str = "user.info.basic,user.info.stats,video.list,video.upload,video.publish";
+
+fn public_post_id_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#""publicaly_available_post_id"\s*:\s*\[\s*"?(\d+)"#).unwrap())
+}
+
+#[derive(Debug, Clone)]
+pub struct TiktokTokenMeta {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub open_id: String,
+    pub refresh_expires_in: Option<u64>,
+}
+
+pub struct TiktokClient {
+    http: reqwest::Client,
+    upload_http: reqwest::Client,
+    client_key: String,
+    client_secret: String,
+}
+
+impl TiktokClient {
+    pub fn from_env_or_store() -> Result<Self> {
+        let client_key =
+            SecretStore::get(SecretKey::TiktokClientKey).ok_or_else(|| KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: "Missing TIKTOK_CLIENT_KEY secret.".into(),
+            })?;
+        let client_secret = SecretStore::get(SecretKey::TiktokClientSecret).ok_or_else(|| {
+            KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: "Missing TIKTOK_CLIENT_SECRET secret.".into(),
+            }
+        })?;
+        Ok(Self {
+            http: api_client(),
+            upload_http: upload_client(),
+            client_key,
+            client_secret,
+        })
+    }
+
+    /// TikTok strictly requires an HTTPS redirect URI registered in TikTok for Developers.
+    pub fn build_auth_url(&self, https_redirect_uri: &str, state: &str, challenge: &str) -> String {
+        let mut url = url::Url::parse("https://www.tiktok.com/v2/auth/authorize/").unwrap();
+        url.query_pairs_mut()
+            .append_pair("client_key", &self.client_key)
+            .append_pair("scope", TIKTOK_SCOPES)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", https_redirect_uri)
+            .append_pair("state", state)
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256");
+        url.to_string()
+    }
+
+    pub async fn exchange_code_with_meta(
+        &self,
+        code: &str,
+        https_redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<TiktokTokenMeta> {
+        let resp: serde_json::Value = self
+            .http
+            .post("https://open.tiktokapis.com/v2/oauth/token/")
+            .form(&[
+                ("client_key", self.client_key.as_str()),
+                ("client_secret", self.client_secret.as_str()),
+                ("code", code),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", https_redirect_uri),
+                ("code_verifier", code_verifier),
+            ])
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let access_token = resp["access_token"]
+            .as_str()
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok token exchange failed: {}",
+                    extract_safe_json_error(&resp)
+                ),
+            })?
+            .to_string();
+        let refresh_token = resp["refresh_token"].as_str().unwrap_or_default().to_string();
+        let open_id = resp["open_id"].as_str().unwrap_or_default().to_string();
+        let refresh_expires_in = resp["refresh_expires_in"]
+            .as_u64()
+            .or(Some(365 * 86_400));
+        Ok(TiktokTokenMeta {
+            access_token,
+            refresh_token,
+            open_id,
+            refresh_expires_in,
+        })
+    }
+
+    pub async fn refresh_access_token(&self) -> Result<String> {
+        let refresh = SecretStore::get(SecretKey::TiktokRefreshToken).ok_or_else(|| {
+            KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: "Missing TIKTOK_REFRESH_TOKEN. Run `kanalcast auth tiktok` first.".into(),
+            }
+        })?;
+        let resp: serde_json::Value = self
+            .http
+            .post("https://open.tiktokapis.com/v2/oauth/token/")
+            .form(&[
+                ("client_key", self.client_key.as_str()),
+                ("client_secret", self.client_secret.as_str()),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+            ])
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        // Persist rotated refresh_token if TikTok issues a new one.
+        if let Some(rotated) = resp["refresh_token"].as_str() {
+            if !rotated.is_empty() && rotated != refresh {
+                let _ = SecretStore::set(SecretKey::TiktokRefreshToken, rotated);
+            }
+        }
+
+        resp["access_token"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: format!("TikTok refresh failed: {}", extract_safe_json_error(&resp)),
+            })
+    }
+
+    async fn init_upload_session(
+        &self,
+        access_token: &str,
+        video_size: usize,
+        opts: &TiktokOptions,
+    ) -> Result<(String, String, usize, usize)> {
+        if video_size == 0 {
+            return Err(KanalCastError::Validation("Video file is empty.".into()));
+        }
+        let (chunk_size, total_chunk_count) = chunk_plan(video_size);
+        let is_inbox = opts.post_mode.eq_ignore_ascii_case("UPLOAD");
+
+        let endpoint = if is_inbox {
+            "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/"
+        } else {
+            "https://open.tiktokapis.com/v2/post/publish/video/init/"
+        };
+
+        let body = if is_inbox {
+            serde_json::json!({
+                "source_info": {
+                    "source": "FILE_UPLOAD",
+                    "video_size": video_size,
+                    "chunk_size": chunk_size,
+                    "total_chunk_count": total_chunk_count
+                }
+            })
+        } else {
+            let mut post_info = serde_json::json!({
+                "title": opts.caption.chars().take(2000).collect::<String>(),
+                "privacy_level": opts.privacy_level,
+                "disable_duet": opts.disable_duet,
+                "disable_comment": opts.disable_comment,
+                "disable_stitch": opts.disable_stitch,
+                "is_aigc": opts.is_aigc,
+            });
+            if let Some(ts) = opts.cover_timestamp_ms {
+                post_info["video_cover_timestamp_ms"] = serde_json::json!(ts);
+            }
+            serde_json::json!({
+                "post_info": post_info,
+                "source_info": {
+                    "source": "FILE_UPLOAD",
+                    "video_size": video_size,
+                    "chunk_size": chunk_size,
+                    "total_chunk_count": total_chunk_count
+                }
+            })
+        };
+
+        let init: serde_json::Value = self
+            .http
+            .post(endpoint)
+            .bearer_auth(access_token)
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .json(&body)
+            .send()
+            .await?
+            .json()
+            .await?;
+
+        let publish_id = init["data"]["publish_id"]
+            .as_str()
+            .ok_or_else(|| KanalCastError::PlatformApi {
+                platform: "tiktok".into(),
+                message: format!("TikTok init failed: {}", extract_safe_json_error(&init)),
+            })?
+            .to_string();
+        let upload_url_raw = init["data"]["upload_url"]
+            .as_str()
+            .ok_or_else(|| KanalCastError::PlatformApi {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok init returned no upload_url: {}",
+                    extract_safe_json_error(&init)
+                ),
+            })?;
+        let upload_url = validate_https_url_hosts(
+            upload_url_raw,
+            &["tiktokapis.com", "tiktokv.com", "tiktokcdn.com", "tiktok.com"],
+            "TikTok upload URL",
+        )?
+        .to_string();
+
+        Ok((publish_id, upload_url, chunk_size, total_chunk_count))
+    }
+
+    async fn poll_publish_outcome(
+        &self,
+        access_token: &str,
+        publish_id: &str,
+    ) -> Result<PublishOutcome> {
+        let mut notes = Vec::new();
+        let mut release_url = "https://www.tiktok.com/".to_string();
+        let mut post_id = publish_id.to_string();
+        let mut completed = false;
+
+        for _ in 0..24 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let raw = self
+                .http
+                .post("https://open.tiktokapis.com/v2/post/publish/status/fetch/")
+                .bearer_auth(access_token)
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .json(&serde_json::json!({ "publish_id": publish_id }))
+                .send()
+                .await?
+                .text()
+                .await?;
+
+            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            let status = parsed["data"]["status"].as_str().unwrap_or("PROCESSING_UPLOAD");
+
+            if status == "SEND_TO_USER_INBOX" {
+                release_url = "https://www.tiktok.com/".to_string();
+                notes.push(
+                    "Sent to TikTok Inbox Draft (UPLOAD mode). Open the TikTok mobile app within 24h to tap Publish."
+                        .into(),
+                );
+                completed = true;
+                break;
+            }
+            if status == "PUBLISH_COMPLETE" {
+                if let Some(pid) = extract_public_post_id_safe(&raw) {
+                    post_id = pid.clone();
+                    release_url = format!("https://www.tiktok.com/video/{pid}");
+                }
+                completed = true;
+                break;
+            }
+            if status == "FAILED" {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "tiktok".into(),
+                    message: format!("TikTok publish failed: {}", error_snippet(&raw, 300)),
+                });
+            }
+        }
+
+        if !completed {
+            return Err(KanalCastError::PlatformApi {
+                platform: "tiktok".into(),
+                message: format!(
+                    "Timed out waiting for TikTok publish '{publish_id}' to finish processing."
+                ),
+            });
+        }
+
+        Ok(PublishOutcome {
+            platform: Platform::Tiktok,
+            remote_post_id: post_id,
+            release_url,
+            native_scheduled: false,
+            notes,
+        })
+    }
+
+    /// Uploads video bytes to TikTok via chunked `FILE_UPLOAD` (<=64 MiB single chunk, else 10 MiB).
+    /// Supports both `UPLOAD` (Inbox Draft for pre-audit apps) and `DIRECT_POST` (audited apps).
+    pub async fn upload_video_bytes(
+        &self,
+        video_bytes: &[u8],
+        opts: &TiktokOptions,
+    ) -> Result<PublishOutcome> {
+        let access_token = self.refresh_access_token().await?;
+        let video_size = video_bytes.len();
+        let (publish_id, upload_url, chunk_size, total_chunk_count) =
+            self.init_upload_session(&access_token, video_size, opts).await?;
+
+        for i in 0..total_chunk_count {
+            let start = i * chunk_size;
+            let end = if i + 1 == total_chunk_count {
+                video_size - 1
+            } else {
+                start + chunk_size - 1
+            };
+            let slice = video_bytes[start..=end].to_vec();
+            let put = self
+                .upload_http
+                .put(&upload_url)
+                .header("Content-Type", "video/mp4")
+                .header("Content-Length", slice.len().to_string())
+                .header("Content-Range", format!("bytes {start}-{end}/{video_size}"))
+                .body(slice)
+                .send()
+                .await?;
+            if !put.status().is_success() && put.status().as_u16() != 206 {
+                let st = put.status();
+                let txt = put.text().await.unwrap_or_default();
+                return Err(KanalCastError::PlatformApi {
+                    platform: "tiktok".into(),
+                    message: format!(
+                        "TikTok chunk {i} upload failed ({st}): {}",
+                        error_snippet(&txt, 300)
+                    ),
+                });
+            }
+        }
+
+        self.poll_publish_outcome(&access_token, &publish_id).await
+    }
+
+    /// Streams local video files directly from disk in chunks instead of loading entire videos into RAM.
+    pub async fn upload_video_file(
+        &self,
+        video_path: &Path,
+        opts: &TiktokOptions,
+    ) -> Result<PublishOutcome> {
+        let access_token = self.refresh_access_token().await?;
+        let file_size = tokio::fs::metadata(video_path).await?.len() as usize;
+        let (publish_id, upload_url, chunk_size, total_chunk_count) =
+            self.init_upload_session(&access_token, file_size, opts).await?;
+
+        let mut file = tokio::fs::File::open(video_path).await?;
+        for i in 0..total_chunk_count {
+            let start = i * chunk_size;
+            let end = if i + 1 == total_chunk_count {
+                file_size - 1
+            } else {
+                start + chunk_size - 1
+            };
+            let len = end - start + 1;
+            let mut buf = vec![0u8; len];
+            file.seek(std::io::SeekFrom::Start(start as u64)).await?;
+            file.read_exact(&mut buf).await?;
+
+            let put = self
+                .upload_http
+                .put(&upload_url)
+                .header("Content-Type", "video/mp4")
+                .header("Content-Length", len.to_string())
+                .header("Content-Range", format!("bytes {start}-{end}/{file_size}"))
+                .body(buf)
+                .send()
+                .await?;
+            if !put.status().is_success() && put.status().as_u16() != 206 {
+                let st = put.status();
+                let txt = put.text().await.unwrap_or_default();
+                return Err(KanalCastError::PlatformApi {
+                    platform: "tiktok".into(),
+                    message: format!(
+                        "TikTok chunk {i} upload failed ({st}): {}",
+                        error_snippet(&txt, 300)
+                    ),
+                });
+            }
+        }
+
+        self.poll_publish_outcome(&access_token, &publish_id).await
+    }
+
+    pub async fn sync_analytics(&self, max_count: usize) -> Result<Vec<VideoMetricSnapshot>> {
+        let token = self.refresh_access_token().await?;
+        let http_resp = self
+            .http
+            .post("https://open.tiktokapis.com/v2/video/list/?fields=id,title,create_time,duration,view_count,like_count,comment_count,share_count")
+            .bearer_auth(&token)
+            .json(&serde_json::json!({ "max_count": max_count.clamp(1, 20) }))
+            .send()
+            .await?;
+        let status = http_resp.status();
+        let text = http_resp.text().await?;
+        let resp: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let err_code = resp["error"]["code"].as_str().unwrap_or("ok");
+        if !status.is_success() || (err_code != "ok" && !err_code.is_empty()) {
+            return Err(KanalCastError::PlatformApi {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok video list failed ({status}): {}",
+                    error_snippet(&text, 400)
+                ),
+            });
+        }
+
+        let mut out = Vec::new();
+        for v in resp["data"]["videos"].as_array().cloned().unwrap_or_default() {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            if id.is_empty() {
+                continue;
+            }
+            let title = v["title"].as_str().unwrap_or("TikTok Video").to_string();
+            let ts = v["create_time"].as_i64().unwrap_or(0);
+            let published_at = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now);
+
+            out.push(VideoMetricSnapshot {
+                id: format!("tt_{}_{}", id, Utc::now().format("%Y%m%d")),
+                platform: Platform::Tiktok,
+                remote_post_id: id,
+                title,
+                published_at,
+                captured_at: Utc::now(),
+                views: v["view_count"].as_u64().unwrap_or(0),
+                likes: v["like_count"].as_u64().unwrap_or(0),
+                comments: v["comment_count"].as_u64().unwrap_or(0),
+                shares: v["share_count"].as_u64().unwrap_or(0),
+                saves: 0,
+                reach: v["view_count"].as_u64().unwrap_or(0),
+                watch_time_minutes: 0.0,
+                avg_view_duration_sec: 0.0,
+                avg_view_percentage: 0.0,
+                duration_sec: v["duration"].as_f64().unwrap_or(0.0),
+                subs_gained: 0,
+                traffic_sources: HashMap::new(),
+                retention_curve: Vec::new(),
+            });
+        }
+        Ok(out)
+    }
+}
+
+pub fn chunk_plan(video_size: usize) -> (usize, usize) {
+    if video_size <= MAX_SINGLE_CHUNK {
+        (video_size, 1)
+    } else {
+        (CHUNK_SIZE, video_size / CHUNK_SIZE)
+    }
+}
+
+/// Extracts TikTok's int64 `publicaly_available_post_id` directly from raw JSON so it is never
+/// rounded by IEEE-754 f64 parsers past 2^53.
+pub fn extract_public_post_id_safe(raw: &str) -> Option<String> {
+    public_post_id_re().captures(raw).map(|c| c[1].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_plan_matches_tiktok_limits() {
+        assert_eq!(chunk_plan(25 * 1024 * 1024), (25 * 1024 * 1024, 1));
+        assert_eq!(chunk_plan(75 * 1024 * 1024), (10 * 1024 * 1024, 7));
+    }
+
+    #[test]
+    fn int64_post_id_extraction_does_not_round() {
+        let raw = r#"{"data":{"status":"PUBLISH_COMPLETE","publicaly_available_post_id":[7412345678901234567]}}"#;
+        assert_eq!(
+            extract_public_post_id_safe(raw).as_deref(),
+            Some("7412345678901234567")
+        );
+    }
+}

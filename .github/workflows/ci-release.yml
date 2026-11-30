@@ -1,0 +1,251 @@
+name: CI & Release Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish GitHub Release with compiled installers & CLI binaries (main branch only)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-release-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  test-core-and-ui:
+    name: Test Rust Core, CLI & Svelte UI
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run Rust clippy lints
+        run: cargo clippy --locked -p kanalcast-core -p kanalcast-cli --all-targets -- -D warnings
+
+      - name: Run Rust unit tests
+        run: cargo test --locked -p kanalcast-core -p kanalcast-cli
+
+      - name: Build Linux headless CLI
+        run: cargo build --locked --release -p kanalcast-cli
+
+      - name: Upload Linux CLI artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kanalcast-cli-linux-x86_64
+          path: target/release/kanalcast
+          retention-days: 7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install UI dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check Svelte 5 UI
+        run: pnpm check:ui
+
+      - name: Build Svelte 5 UI bundle
+        run: pnpm build:ui
+
+  build-windows:
+    name: Build Windows Desktop Installer (Tauri v2) & CLI
+    needs: test-core-and-ui
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install UI dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Windows headless CLI
+        run: cargo build --locked --release -p kanalcast-cli
+
+      - name: Build Tauri v2 Desktop App (.msi, .exe & signed updater .sig)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret available (fork/PR build); building unsigned bundle."
+            pnpm --filter @kanalcast/desktop tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+          } else {
+            pnpm tauri:build
+          }
+
+      - name: Upload Windows CLI artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kanalcast-cli-windows-x86_64
+          path: target/release/kanalcast.exe
+          retention-days: 7
+
+      - name: Upload Windows Desktop installers & signatures
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kanalcast-desktop-windows-installers
+          path: |
+            target/release/bundle/nsis/*.exe
+            target/release/bundle/nsis/*.sig
+            target/release/bundle/msi/*.msi
+            target/release/bundle/msi/*.sig
+          retention-days: 7
+
+  release:
+    name: Publish Signed GitHub Release
+    needs: [test-core-and-ui, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
+            echo "tag=v${VER}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Generate Tauri updater latest.json & SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime, glob, hashlib, json, os, pathlib, shutil
+
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["REPO"]
+          ver = tag.lstrip("v")
+          pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          out_dir = pathlib.Path("dist-release")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          for p in sorted(pathlib.Path("dist-artifacts").rglob("*")):
+              if p.is_file():
+                  shutil.copy2(p, out_dir / p.name)
+
+          platforms = {}
+          nsis_sigs = sorted(glob.glob("dist-release/*-setup.exe.sig"))
+          msi_sigs = sorted(glob.glob("dist-release/*.msi.sig"))
+
+          if nsis_sigs:
+              sig_path = pathlib.Path(nsis_sigs[0])
+              exe_name = sig_path.name[:-4]
+              entry = {
+                  "signature": sig_path.read_text(encoding="utf-8").strip(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{exe_name}",
+              }
+              platforms["windows-x86_64"] = entry
+              platforms["windows-x86_64-nsis"] = entry
+
+          if msi_sigs:
+              sig_path = pathlib.Path(msi_sigs[0])
+              msi_name = sig_path.name[:-4]
+              entry = {
+                  "signature": sig_path.read_text(encoding="utf-8").strip(),
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{msi_name}",
+              }
+              platforms["windows-x86_64-msi"] = entry
+              platforms.setdefault("windows-x86_64", entry)
+
+          if platforms:
+              manifest = {
+                  "version": ver,
+                  "notes": f"KanalCast {tag} - see full changelog on GitHub Releases.",
+                  "pub_date": pub_date,
+                  "platforms": platforms,
+              }
+              (out_dir / "latest.json").write_text(
+                  json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+              )
+              print(f"Generated latest.json for {list(platforms.keys())} ({ver})")
+          else:
+              raise SystemExit("ERROR: No signed updater .sig files found under dist-release/!")
+
+          checksum_lines = []
+          for p in sorted(out_dir.iterdir()):
+              if not p.is_file():
+                  continue
+              if p.name in ("kanalcast", "kanalcast.exe") or p.suffix in (".exe", ".msi"):
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  checksum_lines.append((p.name, f"{h}  {p.name}"))
+          checksum_lines.sort(key=lambda item: item[0])
+          (out_dir / "SHA256SUMS.txt").write_text(
+              "\n".join(line for _, line in checksum_lines) + "\n", encoding="utf-8"
+          )
+          print("Release assets staged in dist-release/:")
+          for p in sorted(out_dir.iterdir()):
+              print(f"  {p.name} ({p.stat().st_size} bytes)")
+          print("Generated SHA256SUMS.txt:")
+          for _, line in checksum_lines:
+              print(" ", line)
+          PY
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: dist-release/*

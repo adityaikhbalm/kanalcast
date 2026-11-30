@@ -1,0 +1,504 @@
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import type {
+  AlgorithmReport,
+  AnalyticsSyncSummary,
+  AppConfig,
+  ClipPreset,
+  ClipResult,
+  ContentTemplate,
+  FaceTrackResult,
+  OAuthCompleteResult,
+  OAuthManualStart,
+  Platform,
+  PlatformCredentialStatus,
+  ProjectImport,
+  QueueRunSummary,
+  ScheduledJob,
+  ScheduleRequest,
+  SeoPackage,
+  SystemStatus,
+  TitleScore,
+  TrendRadarReport,
+  WhisperDownloadProgress,
+  WhisperStatus,
+} from './types';
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function mediaUrlFromPath(localPath: string | null): string | null {
+  if (!localPath) return null;
+  if (isTauriRuntime()) {
+    return convertFileSrc(localPath);
+  }
+  return null;
+}
+
+export async function pickPath(directory: boolean): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory,
+    multiple: false,
+    filters: directory
+      ? undefined
+      : [{ name: 'Video / Subtitle', extensions: ['mp4', 'mov', 'mkv', 'srt', 'jpg', 'png'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickImage(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'Image Thumbnail', extensions: ['jpg', 'jpeg', 'png', 'webp'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickTextFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'Script / Subtitle', extensions: ['txt', 'srt', 'md'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickSrtFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'Subtitle (.srt / .vtt)', extensions: ['srt', 'vtt'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickExecutable(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'Executable Binary', extensions: ['exe', 'bin', ''] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export function srtToPlainText(raw: string): string {
+  const lines: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const t = line.trim();
+    if (!t) continue;
+    if (/^\d+$/.test(t)) continue;
+    if (t.includes('-->')) continue;
+    lines.push(t);
+  }
+  return lines.join(' ');
+}
+
+export async function onWhisperDownloadProgress(
+  handler: (progress: WhisperDownloadProgress) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<WhisperDownloadProgress>('whisper-download-progress', (ev) => {
+    handler(ev.payload);
+  });
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!url) return;
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    throw new Error('Blocked invalid external URL.');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Blocked non-HTTPS external URL protocol: ${parsed.protocol}`);
+  }
+  const safeHref = parsed.toString();
+  if (isTauriRuntime()) {
+    await openUrl(safeHref);
+    return;
+  }
+  window.open(safeHref, '_blank', 'noopener,noreferrer');
+}
+
+export const api = {
+  allowMediaPreview: (path: string) => invoke<void>('allow_media_preview_cmd', { path }),
+  getSystemStatus: () => invoke<SystemStatus>('get_system_status'),
+  saveConfig: (config: AppConfig) => invoke<AppConfig>('save_app_config', { config }),
+  saveSecret: (key: string, value: string) =>
+    invoke<PlatformCredentialStatus[]>('save_secret_cmd', { key, value }),
+  oauthLoginLocalhost: (provider: 'youtube' | 'meta') =>
+    invoke<OAuthCompleteResult>('oauth_login_localhost_cmd', { provider }),
+  oauthCancelLocalhost: () => invoke<void>('oauth_cancel_localhost_cmd'),
+  oauthStartManual: (provider: 'meta' | 'threads' | 'tiktok', redirectUri: string) =>
+    invoke<OAuthManualStart>('oauth_start_manual_cmd', { provider, redirectUri }),
+  oauthCompleteManual: (
+    provider: 'meta' | 'threads' | 'tiktok',
+    redirectUri: string,
+    codeOrUrl: string,
+    verifier: string | null,
+  ) =>
+    invoke<OAuthCompleteResult>('oauth_complete_manual_cmd', {
+      provider,
+      redirectUri,
+      codeOrUrl,
+      verifier,
+    }),
+  oauthRefreshThreads: () => invoke<OAuthCompleteResult>('oauth_refresh_threads_cmd'),
+  testLlm: () => invoke<string>('test_llm_cmd'),
+  fetchLlmModels: (provider: string, baseUrl: string | null, useWhisperKey = false) =>
+    invoke<string[]>('fetch_llm_models_cmd', {
+      provider,
+      baseUrl,
+      useWhisperKey,
+    }),
+  getWhisperStatus: () => invoke<WhisperStatus>('get_whisper_status_cmd'),
+  downloadWhisperOffline: (modelId: string) =>
+    invoke<WhisperStatus>('download_whisper_offline_cmd', { modelId }),
+  deleteWhisperModel: (modelId: string) =>
+    invoke<WhisperStatus>('delete_whisper_model_cmd', { modelId }),
+  readTextFile: (path: string) => invoke<string>('read_text_file_cmd', { path }),
+  transcribeVideoSrt: (videoPath: string) =>
+    invoke<string>('transcribe_video_srt_cmd', { videoPath }),
+  captureThumbnail: (videoPath: string, outputPath: string, timestampSec: number) =>
+    invoke<string>('capture_thumbnail_cmd', { videoPath, outputPath, timestampSec }),
+  importProject: (path: string) => invoke<ProjectImport>('import_project_cmd', { path }),
+  listProjects: () => invoke<ProjectImport[]>('list_projects_cmd'),
+  deleteProject: (projectId: string) => invoke<void>('delete_project_cmd', { projectId }),
+  generateSeo: (project: ProjectImport) => invoke<SeoPackage>('generate_seo_cmd', { project }),
+  enhanceSeoAi: (project: ProjectImport, base: SeoPackage) =>
+    invoke<SeoPackage>('enhance_seo_ai_cmd', { project, base }),
+  detectAiViralClips: (project: ProjectImport, srtContent: string) =>
+    invoke<ClipPreset[]>('detect_ai_viral_clips_cmd', { project, srtContent }),
+  analyzeFaceTrack: (videoPath: string, startSec: number, endSec: number) =>
+    invoke<FaceTrackResult>('analyze_face_track_cmd', { videoPath, startSec, endSec }),
+  lintTitle: (title: string) => invoke<TitleScore>('lint_title_cmd', { title }),
+  writeSrt: (outputPath: string, srtContent: string) =>
+    invoke<string>('write_srt_file_cmd', { outputPath, srtContent }),
+  renderClip: (
+    inputPath: string,
+    outputPath: string,
+    preset: ClipPreset,
+    srtPath: string | null,
+  ) =>
+    invoke<ClipResult>('render_vertical_clip_cmd', {
+      inputPath,
+      outputPath,
+      preset,
+      srtPath,
+    }),
+  validateVideo: (videoPath: string, platform: Platform, isShort = false) =>
+    invoke<string[]>('validate_video_cmd', { videoPath, platform, isShort }),
+  scheduleJob: (request: ScheduleRequest) => invoke<ScheduledJob>('schedule_job_cmd', { request }),
+  listJobs: () => invoke<ScheduledJob[]>('list_jobs_cmd'),
+  cancelJob: (jobId: string) => invoke<ScheduledJob>('cancel_job_cmd', { jobId }),
+  retryJob: (jobId: string) => invoke<ScheduledJob>('retry_job_cmd', { jobId }),
+  rescheduleJob: (jobId: string, scheduledFor: string) =>
+    invoke<ScheduledJob>('reschedule_job_cmd', { jobId, scheduledFor }),
+  deleteJob: (jobId: string) => invoke<void>('delete_job_cmd', { jobId }),
+  runQueueNow: () => invoke<QueueRunSummary>('run_queue_now_cmd'),
+  syncAnalytics: () => invoke<AnalyticsSyncSummary>('sync_analytics_cmd'),
+  getAlgorithmReport: () => invoke<AlgorithmReport>('get_algorithm_report_cmd'),
+  fetchTrendRadar: (regionCode?: string, categoryId?: string, maxResults = 30) =>
+    invoke<TrendRadarReport>('fetch_trend_radar_cmd', {
+      regionCode: regionCode ?? null,
+      categoryId: categoryId ?? null,
+      maxResults,
+    }),
+  analyzeTrendsAi: (report: TrendRadarReport) =>
+    invoke<string>('analyze_trends_ai_cmd', { report }),
+  listTemplates: () => invoke<ContentTemplate[]>('list_templates_cmd'),
+  saveTemplate: (template: ContentTemplate) =>
+    invoke<ContentTemplate>('save_template_cmd', { template }),
+  deleteTemplate: (templateId: string) => invoke<void>('delete_template_cmd', { templateId }),
+};
+
+export function formatDuration(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+/**
+ * Browser-only fallback state so developers and reviewers can inspect the full layout
+ * without the Tauri backend. Clearly labeled as preview mode in the UI.
+ */
+export function buildBrowserPreviewState(): {
+  status: SystemStatus;
+  report: AlgorithmReport;
+  jobs: ScheduledJob[];
+} {
+  const emptyHeatmap: number[][] = Array.from({ length: 7 }, () =>
+    Array.from({ length: 24 }, () => 0),
+  );
+
+  const status: SystemStatus = {
+    version: '0.2.2',
+    ffmpeg_version: null,
+    ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
+    config: {
+      ffmpeg_bin: 'ffmpeg',
+      ffprobe_bin: 'ffprobe',
+      timezone: 'Asia/Jakarta',
+      default_language: 'id',
+      ui_language: 'id',
+      youtube_default_category_id: '27',
+      youtube_audit_locked_private: true,
+      youtube_advanced_features_enabled: false,
+      trend_default_region: 'ID',
+      tiktok_post_mode: 'UPLOAD',
+      r2_account_id: '',
+      r2_bucket: 'kanalcast-staging',
+      meta_page_id: '',
+      meta_ig_user_id: '',
+      threads_user_id: '',
+      tiktok_open_id: '',
+      oauth_https_redirect_uri: '',
+      llm_provider: 'gemini',
+      llm_model: 'gemini-2.5-flash',
+      llm_base_url: '',
+      whisper_mode: 'offline',
+      whisper_base_url: '',
+      whisper_model: '',
+      whisper_offline_model: 'large-v3-turbo-q5_0',
+      brand_youtube_footer: '',
+      brand_default_tags: '',
+      brand_short_cta: '',
+      brand_ai_instructions: '',
+      youtube_token_mode: '',
+      youtube_token_expires_at: null,
+      meta_token_expires_at: null,
+      threads_token_expires_at: null,
+      tiktok_token_expires_at: null,
+      auto_update_enabled: true,
+    },
+    whisper_status: {
+      mode: 'offline',
+      ready: false,
+      engine_installed: false,
+      engine_path: '',
+      active_model_id: 'large-v3-turbo-q5_0',
+      active_model_installed: false,
+      online_configured: false,
+      models: [
+        {
+          id: 'large-v3-turbo-q5_0',
+          label: 'Large v3 Turbo Q5 (~547 MB) - Best Multilingual & Indonesian',
+          filename: 'ggml-large-v3-turbo-q5_0.bin',
+          size_mb: 547,
+          installed: false,
+        },
+        {
+          id: 'small-q5_1',
+          label: 'Small Q5 (~190 MB) - Lightweight & Fast',
+          filename: 'ggml-small-q5_1.bin',
+          size_mb: 190,
+          installed: false,
+        },
+        {
+          id: 'base',
+          label: 'Base (~142 MB) - Ultra-Light Draft',
+          filename: 'ggml-base.bin',
+          size_mb: 142,
+          installed: false,
+        },
+      ],
+    },
+    saved_secret_keys: [],
+    credentials: [
+      {
+        platform: 'youtube',
+        configured: false,
+        has_token: false,
+        mode: 'Pre-Audit (Private Lock)',
+        details: "Category 27, Lang 'id'",
+      },
+      {
+        platform: 'instagram',
+        configured: false,
+        has_token: false,
+        mode: 'Graph v25.0 Reels (Direct Binary + R2 Cron)',
+        details: 'Set META_IG_USER_ID (R2 optional, cron only)',
+      },
+      {
+        platform: 'facebook',
+        configured: false,
+        has_token: false,
+        mode: 'Graph v25.0 Direct Upload + Native Schedule',
+        details: 'Set META_PAGE_ID (no R2 needed)',
+      },
+      {
+        platform: 'threads',
+        configured: false,
+        has_token: false,
+        mode: 'Threads API v1.0 (Text Direct / Video via R2)',
+        details: 'Set THREADS_USER_ID (separate Meta Threads App)',
+      },
+      {
+        platform: 'tiktok',
+        configured: false,
+        has_token: false,
+        mode: 'Content Posting v2 (UPLOAD)',
+        details: 'Chunked FILE_UPLOAD (10 MB chunks)',
+      },
+      {
+        platform: 'cloudflare_r2',
+        configured: false,
+        has_token: false,
+        mode: 'Private Bucket Queue + Temp Media',
+        details: 'Bucket: kanalcast-staging',
+      },
+      {
+        platform: 'llm_assistant',
+        configured: false,
+        has_token: false,
+        mode: 'gemini (gemini-2.5-flash)',
+        details: 'Optional AI title/hook/tag enhancer',
+      },
+    ],
+  };
+
+  const report: AlgorithmReport = {
+    generated_at: new Date().toISOString(),
+    timezone: 'Asia/Jakarta',
+    overall_health_score: 0,
+    platform_summaries: [
+      { platform: 'youtube', tracked_posts: 0, total_views: 0, avg_engagement_rate: 0, avg_view_percentage: 0, total_watch_hours: 0 },
+      { platform: 'instagram', tracked_posts: 0, total_views: 0, avg_engagement_rate: 0, avg_view_percentage: 0, total_watch_hours: 0 },
+      { platform: 'tiktok', tracked_posts: 0, total_views: 0, avg_engagement_rate: 0, avg_view_percentage: 0, total_watch_hours: 0 },
+      { platform: 'facebook', tracked_posts: 0, total_views: 0, avg_engagement_rate: 0, avg_view_percentage: 0, total_watch_hours: 0 },
+      { platform: 'threads', tracked_posts: 0, total_views: 0, avg_engagement_rate: 0, avg_view_percentage: 0, total_watch_hours: 0 },
+    ],
+    best_slots: [],
+    heatmap_wib: emptyHeatmap,
+    platform_heatmaps: {},
+    platform_heatmap_sources: {},
+    instagram_online_followers: null,
+    instagram_online_updated_at: null,
+    youtube_trending_updated_at: null,
+    diagnostics: [
+      {
+        severity: 'info',
+        platform: null,
+        metric: 'Cold Start Mode',
+        summary: 'Belum ada data analitik tersinkronisasi dari 5 platform.',
+        action:
+          "Hubungkan API YouTube/Meta/Threads/TikTok di menu Pengaturan lalu klik 'Sync Analytics' untuk menarik metrik asli akunmu.",
+      },
+    ],
+    top_performing: [],
+    data_mode: 'no_data',
+  };
+
+  return { status, report, jobs: [] };
+}
+
+/**
+ * Browser-only sample structure for Trend Radar UI preview when Tauri backend is absent.
+ */
+export function buildBrowserPreviewTrendRadar(
+  regionCode = 'ID',
+  categoryId = '0',
+): TrendRadarReport {
+  const now = Date.now();
+  const sampleVideos = [
+    {
+      video_id: 'preview-1',
+      title: 'Mengapa Kapal Selam Tidak Hancur di Palung Mariana? #Shorts',
+      channel_title: 'Preview Science Channel',
+      published_at: new Date(now - 6 * 3600_000).toISOString(),
+      duration_sec: 54,
+      is_short: true,
+      views: 184_200,
+      likes: 12_900,
+      comments: 420,
+      views_per_hour: 30_700,
+      engagement_rate: 7.2,
+      category_id: '28',
+      thumbnail_url: '',
+      tags: ['sains', 'edukasi', 'shorts'],
+    },
+    {
+      video_id: 'preview-2',
+      title: 'Simulasi 3D: Apa yang Terjadi Jika Bumi Berhenti Berputar 5 Detik',
+      channel_title: 'Preview Visual Explainer',
+      published_at: new Date(now - 14 * 3600_000).toISOString(),
+      duration_sec: 612,
+      is_short: false,
+      views: 312_500,
+      likes: 19_400,
+      comments: 1_120,
+      views_per_hour: 22_321,
+      engagement_rate: 6.6,
+      category_id: '27',
+      thumbnail_url: '',
+      tags: ['simulasi', 'edukasi', 'sains'],
+    },
+    {
+      video_id: 'preview-3',
+      title: 'Cara Kerja Mesin Jet dalam 90 Detik #Shorts',
+      channel_title: 'Preview Engineering Studio',
+      published_at: new Date(now - 9 * 3600_000).toISOString(),
+      duration_sec: 88,
+      is_short: true,
+      views: 141_000,
+      likes: 9_800,
+      comments: 310,
+      views_per_hour: 15_667,
+      engagement_rate: 7.2,
+      category_id: '28',
+      thumbnail_url: '',
+      tags: ['teknologi', 'mesin', 'shorts'],
+    },
+  ];
+  const filtered =
+    categoryId && categoryId !== '0'
+      ? sampleVideos.filter((v) => v.category_id === categoryId)
+      : sampleVideos;
+  const list = filtered.length > 0 ? filtered : sampleVideos;
+  const shorts = list.filter((v) => v.is_short);
+  const longs = list.filter((v) => !v.is_short);
+  return {
+    region_code: regionCode,
+    category_id: categoryId,
+    fetched_at: new Date().toISOString(),
+    source: 'browser_preview_sample',
+    breakdown: {
+      total_videos: list.length,
+      shorts_count: shorts.length,
+      longform_count: longs.length,
+      shorts_share_pct: Math.round((shorts.length / Math.max(1, list.length)) * 1000) / 10,
+      avg_short_duration_sec: shorts.length
+        ? Math.round(shorts.reduce((a, b) => a + b.duration_sec, 0) / shorts.length)
+        : 0,
+      avg_long_duration_sec: longs.length
+        ? Math.round(longs.reduce((a, b) => a + b.duration_sec, 0) / longs.length)
+        : 0,
+      avg_views_per_hour: Math.round(
+        list.reduce((a, b) => a + b.views_per_hour, 0) / Math.max(1, list.length),
+      ),
+      top_keywords: [
+        ['simulasi', 2],
+        ['sains', 2],
+        ['mesin', 1],
+        ['bumi', 1],
+      ],
+      peak_publish_hours: [
+        [19, 2],
+        [12, 1],
+      ],
+    },
+    videos: list,
+    ai_insight: null,
+  };
+}

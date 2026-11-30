@@ -1,0 +1,1736 @@
+use crate::config::{AppConfig, SecretKey, SecretStore};
+use crate::error::{KanalCastError, Result};
+use crate::http::{api_client, error_snippet, validate_outbound_api_base_url};
+use crate::media::MediaEngine;
+use crate::models::{
+    ChapterMarker, ClipPreset, ProjectImport, SeoPackage, TitleScore, VerticalCropMode,
+};
+use chrono::Utc;
+use regex::Regex;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use uuid::Uuid;
+
+pub const YOUTUBE_TAGS_MAX_CHARS: usize = 500;
+
+fn intro_pad_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"INTRO_HEAD_PAD_F\s*=\s*(\d+)").unwrap())
+}
+
+fn transition_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#""(\d+_\d+)"\s*:\s*\{[^}]*"tail_pad_f"\s*:\s*(\d+)[^}]*"hold_dark_f"\s*:\s*(\d+)[^}]*"head_pad_f"\s*:\s*(\d+)"#,
+        )
+        .unwrap()
+    })
+}
+
+fn part_prefix_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)^part\s+\d+\s*[-–:]\s*").unwrap())
+}
+
+fn explainer_parens_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\s*\(3D Explainer\)").unwrap())
+}
+
+fn keyword_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[A-Za-zÀ-ÿ]{4,}").unwrap())
+}
+
+/// Imports either a structured episode project (such as Raea `parts_manifest.json` + `content/` +
+/// `out_final/*MASTER.mp4`) or any generic folder/video file into a unified `ProjectImport`.
+pub fn import_project(path: &Path, cfg: &AppConfig) -> Result<ProjectImport> {
+    if !path.exists() {
+        return Err(KanalCastError::Validation(format!(
+            "Path does not exist: {}",
+            path.display()
+        )));
+    }
+
+    let media = MediaEngine::from_config(cfg);
+
+    if path.is_file() {
+        let probe = media.probe(path).ok();
+        let dur = probe.as_ref().map(|p| p.duration_sec).unwrap_or(60.0);
+        let name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled Video")
+            .replace('_', " ");
+        let root_dir = path
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+
+        let chapters = vec![ChapterMarker {
+            index: 1,
+            start_sec: 0.0,
+            end_sec: dur,
+            title: "Pembukaan".into(),
+            narration_excerpt: None,
+        }];
+        let recommended_clips = suggest_clips(&chapters, dur);
+
+        return Ok(ProjectImport {
+            id: Uuid::new_v4().to_string(),
+            name,
+            root_dir,
+            master_video_path: Some(path.to_string_lossy().into_owned()),
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters,
+            recommended_clips,
+            probe,
+            created_at: Utc::now(),
+        });
+    }
+
+    // Directory mode: inspect for structured manifest, narration files, and rendered MP4s.
+    let canon_root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let manifest_path = find_first_existing_safe(
+        &canon_root,
+        &[
+            path.join("raea_work").join("parts_manifest.json"),
+            path.join("parts_manifest.json"),
+        ],
+    );
+
+    let timeline_path = find_first_existing_safe(
+        &canon_root,
+        &[
+            path.join("raea_work").join("final_timeline.py"),
+            path.join("final_timeline.py"),
+        ],
+    );
+
+    let master_video = find_video_by_hint(
+        &canon_root,
+        &[
+            path.join("raea_work").join("out_final"),
+            path.join("out_final"),
+            path.to_path_buf(),
+        ],
+        "MASTER",
+    );
+    let share_video = find_video_by_hint(
+        &canon_root,
+        &[
+            path.join("raea_work").join("out_final"),
+            path.join("out_final"),
+            path.to_path_buf(),
+        ],
+        "SHARE",
+    );
+
+    let (narration_text, detected_episode_name) = find_narration_text(path, &canon_root);
+    let mut chapters = if let Some(ref mp) = manifest_path {
+        parse_manifest_chapters(&canon_root, mp, timeline_path.as_deref())?
+    } else {
+        Vec::new()
+    };
+
+    // Attach narration paragraph excerpts to chapters when available.
+    if !narration_text.is_empty() && !chapters.is_empty() {
+        let blocks = split_narration_blocks(&narration_text, chapters.len());
+        for (chap, excerpt) in chapters.iter_mut().zip(blocks) {
+            chap.narration_excerpt = Some(excerpt);
+        }
+    }
+
+    let primary_video = master_video.as_ref().or(share_video.as_ref());
+    let probe = primary_video.and_then(|p| media.probe(p).ok());
+    let total_dur = probe
+        .as_ref()
+        .map(|p| p.duration_sec)
+        .or_else(|| chapters.last().map(|c| c.end_sec))
+        .unwrap_or(60.0);
+
+    if chapters.is_empty() {
+        chapters.push(ChapterMarker {
+            index: 1,
+            start_sec: 0.0,
+            end_sec: total_dur,
+            title: "Pembukaan".into(),
+            narration_excerpt: if narration_text.is_empty() {
+                None
+            } else {
+                Some(narration_text.chars().take(240).collect())
+            },
+        });
+    }
+
+    let name = detected_episode_name.unwrap_or_else(|| {
+        master_video
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .map(|s| s.replace("_MASTER", "").replace('_', " "))
+            .unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Episode")
+                    .replace('_', " ")
+            })
+    });
+
+    let recommended_clips = suggest_clips(&chapters, total_dur);
+
+    Ok(ProjectImport {
+        id: Uuid::new_v4().to_string(),
+        name,
+        root_dir: path.to_string_lossy().into_owned(),
+        master_video_path: master_video.map(|p| p.to_string_lossy().into_owned()),
+        share_video_path: share_video.map(|p| p.to_string_lossy().into_owned()),
+        narration_text,
+        chapters,
+        recommended_clips,
+        probe,
+        created_at: Utc::now(),
+    })
+}
+
+const MAX_PROJECT_TEXT_BYTES: u64 = 2 * 1024 * 1024;
+
+fn is_safe_project_file(canon_root: &Path, candidate: &Path) -> bool {
+    let Ok(sym) = std::fs::symlink_metadata(candidate) else {
+        return false;
+    };
+    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+        return false;
+    }
+    let Ok(canon_file) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    canon_file.starts_with(canon_root)
+}
+
+fn read_bounded_project_text(canon_root: &Path, candidate: &Path) -> Option<String> {
+    if !is_safe_project_file(canon_root, candidate) {
+        return None;
+    }
+    let meta = std::fs::metadata(candidate).ok()?;
+    if meta.len() > MAX_PROJECT_TEXT_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(candidate).ok()
+}
+
+fn find_first_existing_safe(canon_root: &Path, paths: &[PathBuf]) -> Option<PathBuf> {
+    paths
+        .iter()
+        .find(|p| is_safe_project_file(canon_root, p))
+        .cloned()
+}
+
+fn find_video_by_hint(canon_root: &Path, dirs: &[PathBuf], hint: &str) -> Option<PathBuf> {
+    let hint_upper = hint.to_ascii_uppercase();
+    let mut fallback: Option<PathBuf> = None;
+    for dir in dirs {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !is_safe_project_file(canon_root, &p) {
+                    continue;
+                }
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("mp4"))
+                    .unwrap_or(false)
+                {
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    if fname.contains(&hint_upper) {
+                        return Some(p);
+                    }
+                    if fallback.is_none() && hint_upper == "MASTER" {
+                        fallback = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    fallback
+}
+
+fn find_narration_text(root: &Path, canon_root: &Path) -> (String, Option<String>) {
+    let content_dir = root.join("content");
+    let content_is_real_dir = std::fs::symlink_metadata(&content_dir)
+        .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+        .unwrap_or(false);
+    let search_dirs: Vec<PathBuf> = if content_is_real_dir {
+        let mut dirs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&content_dir) {
+            for e in entries.flatten() {
+                let ep = e.path();
+                let is_real_dir = std::fs::symlink_metadata(&ep)
+                    .map(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false);
+                if is_real_dir {
+                    dirs.push(ep);
+                }
+            }
+        }
+        dirs.push(content_dir);
+        dirs
+    } else {
+        vec![root.to_path_buf()]
+    };
+
+    for dir in search_dirs {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("txt"))
+                    .unwrap_or(false)
+                {
+                    if let Some(text) = read_bounded_project_text(canon_root, &p) {
+                        let ep_name = dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| *s != "content")
+                            .map(|s| s.replace('_', " "));
+                        return (text, ep_name);
+                    }
+                }
+            }
+        }
+    }
+    (String::new(), None)
+}
+
+fn parse_manifest_chapters(
+    canon_root: &Path,
+    manifest_path: &Path,
+    timeline_py: Option<&Path>,
+) -> Result<Vec<ChapterMarker>> {
+    let raw = read_bounded_project_text(canon_root, manifest_path).ok_or_else(|| {
+        KanalCastError::Validation("Manifest file is unreadable, too large (>2 MB), or outside project root.".into())
+    })?;
+    let json: serde_json::Value = serde_json::from_str(&raw)?;
+    let fps = json["fps"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(30.0);
+
+    let parts_obj = match json["parts"].as_object() {
+        Some(obj) => obj,
+        None => return Ok(Vec::new()),
+    };
+
+    // Parse optional transition padding frames from final_timeline.py so timestamps stay frame-exact.
+    let (intro_pad, transitions) = timeline_py
+        .and_then(|p| read_bounded_project_text(canon_root, p))
+        .map(|src| parse_timeline_gaps(&src))
+        .unwrap_or((0, std::collections::HashMap::new()));
+
+    let mut part_ids: Vec<usize> = parts_obj
+        .keys()
+        .filter_map(|k| k.parse::<usize>().ok())
+        .collect();
+    part_ids.sort();
+
+    let mut cursor_f: u64 = 0;
+    let mut chapters = Vec::new();
+
+    for (idx, pid) in part_ids.iter().enumerate() {
+        let pid_str = pid.to_string();
+        let part = &parts_obj[&pid_str];
+        let live_frames: u64 = part["shots"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|s| s["frames"].as_u64().unwrap_or(0))
+                    .sum()
+            })
+            .unwrap_or(0);
+
+        let head_pad = if idx == 0 {
+            intro_pad
+        } else {
+            let prev_key = format!("{}_{}", part_ids[idx - 1], pid);
+            transitions.get(&prev_key).map(|t| t.2).unwrap_or(0)
+        };
+        let (tail_pad, hold_dark) = if idx + 1 < part_ids.len() {
+            let next_key = format!("{}_{}", pid, part_ids[idx + 1]);
+            transitions
+                .get(&next_key)
+                .map(|t| (t.0, t.1))
+                .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+
+        let start_sec = if idx == 0 {
+            0.0
+        } else {
+            (cursor_f + head_pad) as f64 / fps
+        };
+        let end_f = cursor_f + head_pad + live_frames + tail_pad;
+        let end_sec = end_f as f64 / fps;
+
+        let raw_title = part["title"]
+            .as_str()
+            .unwrap_or("Bagian")
+            .to_string();
+        let clean_title = clean_chapter_title(&raw_title);
+
+        chapters.push(ChapterMarker {
+            index: idx + 1,
+            start_sec,
+            end_sec,
+            title: clean_title,
+            narration_excerpt: None,
+        });
+
+        cursor_f = end_f + hold_dark;
+    }
+
+    Ok(chapters)
+}
+
+/// Parses `(tail_pad_f, hold_dark_f, head_pad_f)` from `final_timeline.py`.
+fn parse_timeline_gaps(src: &str) -> (u64, std::collections::HashMap<String, (u64, u64, u64)>) {
+    let intro = intro_pad_re()
+        .captures(src)
+        .and_then(|c| c[1].parse::<u64>().ok())
+        .unwrap_or(0);
+
+    let mut map = std::collections::HashMap::new();
+    for cap in transition_re().captures_iter(src) {
+        let key = cap[1].to_string();
+        let tail = cap[2].parse::<u64>().unwrap_or(0);
+        let hold = cap[3].parse::<u64>().unwrap_or(0);
+        let head = cap[4].parse::<u64>().unwrap_or(0);
+        map.insert(key, (tail, hold, head));
+    }
+    (intro, map)
+}
+
+fn clean_chapter_title(raw: &str) -> String {
+    let stripped = part_prefix_re().replace(raw.trim(), "").to_string();
+    explainer_parens_re()
+        .replace_all(&stripped, "")
+        .trim()
+        .to_string()
+}
+
+fn split_narration_blocks(text: &str, count: usize) -> Vec<String> {
+    let paragraphs: Vec<String> = text
+        .split("\n\n")
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if paragraphs.len() >= count {
+        return paragraphs.into_iter().take(count).collect();
+    }
+    if paragraphs.is_empty() || count == 0 {
+        return Vec::new();
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let chunk = (words.len() / count).max(1);
+    (0..count)
+        .map(|i| {
+            let start = i * chunk;
+            let end = if i + 1 == count {
+                words.len()
+            } else {
+                ((i + 1) * chunk).min(words.len())
+            };
+            if start < words.len() {
+                words[start..end].join(" ")
+            } else {
+                String::new()
+            }
+        })
+        .collect()
+}
+
+pub fn suggest_clips(chapters: &[ChapterMarker], total_dur: f64) -> Vec<ClipPreset> {
+    let mut clips = Vec::new();
+
+    // 1. Opening Hook clip (<= 45s, ideal for Reels/TikTok/Shorts completion rate)
+    let hook_end = chapters
+        .first()
+        .map(|c| c.end_sec.clamp(18.0, 48.0))
+        .unwrap_or(35.0)
+        .min(total_dur);
+    if hook_end >= 5.0 {
+        clips.push(ClipPreset {
+            id: "clip-hook".into(),
+            label: "Clip 1: Opening Hook".into(),
+            start_sec: 0.0,
+            end_sec: hook_end,
+            crop_mode: VerticalCropMode::PadBlur,
+            crop_x_offset: 0.0,
+            burn_subtitles: true,
+            target_lufs: -14.0,
+            reason: "Opening premise & visual hook; high 3-second retention potential.".into(),
+            auto_track_face: false,
+            karaoke_subtitles: true,
+            subtitle_style: "karaoke".into(),
+            score: Some(82),
+        });
+    }
+
+    // 2. Mid-episode high-curiosity peak (typically ~35%-65% through the video)
+    if let Some(mid) = chapters
+        .iter()
+        .find(|c| c.start_sec >= total_dur * 0.30 && c.end_sec - c.start_sec <= 65.0)
+    {
+        let end = (mid.start_sec + 45.0).min(mid.end_sec).min(total_dur);
+        if end - mid.start_sec >= 12.0 {
+            clips.push(ClipPreset {
+                id: "clip-peak".into(),
+                label: format!("Clip 2: {}", mid.title),
+                start_sec: mid.start_sec,
+                end_sec: end,
+                crop_mode: VerticalCropMode::PadBlur,
+                crop_x_offset: 0.0,
+                burn_subtitles: true,
+                target_lufs: -14.0,
+                reason: "Core educational insight standalone enough to drive saves & shares."
+                    .into(),
+                auto_track_face: false,
+                karaoke_subtitles: true,
+                subtitle_style: "karaoke".into(),
+                score: Some(78),
+            });
+        }
+    }
+
+    // 3. Climax / Warning / Takeaway clip (~70%+ through the video)
+    if let Some(late) = chapters
+        .iter()
+        .rev()
+        .find(|c| c.start_sec >= total_dur * 0.65 && c.end_sec - c.start_sec >= 15.0)
+    {
+        let end = (late.start_sec + 45.0).min(late.end_sec).min(total_dur);
+        if end - late.start_sec >= 12.0 {
+            clips.push(ClipPreset {
+                id: "clip-takeaway".into(),
+                label: format!("Clip 3: {}", late.title),
+                start_sec: late.start_sec,
+                end_sec: end,
+                crop_mode: VerticalCropMode::PadSolid,
+                crop_x_offset: 0.0,
+                burn_subtitles: true,
+                target_lufs: -14.0,
+                reason: "High-impact climax & takeaway; converts short-form viewers to full YouTube video.".into(),
+                auto_track_face: false,
+                karaoke_subtitles: true,
+                subtitle_style: "karaoke".into(),
+                score: Some(76),
+            });
+        }
+    }
+
+    clips
+}
+
+/// Formats `MM:SS` or `H:MM:SS` chapter timestamp according to YouTube's official rules
+/// (first timestamp strictly `00:00`, monotonically increasing, >= 10 seconds apart).
+pub fn format_youtube_timestamp(sec: f64) -> String {
+    let total = sec.max(0.0).round() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+pub fn build_chapters_block(chapters: &[ChapterMarker]) -> String {
+    let mut lines = Vec::new();
+    let mut last_sec: i64 = -100;
+    for (idx, chap) in chapters.iter().enumerate() {
+        let s = if idx == 0 {
+            0
+        } else {
+            chap.start_sec.round() as i64
+        };
+        if idx > 0 && s - last_sec < 10 {
+            continue;
+        }
+        lines.push(format!(
+            "{} {}",
+            format_youtube_timestamp(s as f64),
+            chap.title
+        ));
+        last_sec = s;
+    }
+    lines.join("\n")
+}
+
+/// Generates clean `.srt` captions by pacing narration sentences across each chapter window.
+pub fn build_srt_from_chapters(chapters: &[ChapterMarker]) -> String {
+    let mut entries = Vec::new();
+    let mut counter = 1usize;
+
+    for chap in chapters {
+        let Some(ref text) = chap.narration_excerpt else {
+            continue;
+        };
+        let sentences: Vec<&str> = text
+            .split(['.', '?', '!'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sentences.is_empty() {
+            continue;
+        }
+
+        let total_chars: usize = sentences.iter().map(|s| s.chars().count().max(1)).sum();
+        let span = (chap.end_sec - chap.start_sec).max(0.5);
+        let chap_end = chap.start_sec + span;
+        let min_cue = (span / sentences.len() as f64).clamp(0.2, 1.2);
+        let mut cursor = chap.start_sec;
+
+        for (idx, sentence) in sentences.iter().enumerate() {
+            if cursor >= chap_end - 0.05 {
+                break;
+            }
+            let remaining_sentences = (sentences.len() - idx) as f64;
+            let remaining_span = (chap_end - cursor).max(0.1);
+            let weight = sentence.chars().count().max(1) as f64 / total_chars as f64;
+            let target_dur = (span * weight).max(min_cue);
+            let end = if idx + 1 == sentences.len() {
+                chap_end
+            } else {
+                let max_end = chap_end - (remaining_sentences - 1.0) * 0.15;
+                (cursor + target_dur)
+                    .min(max_end.max(cursor + remaining_span / remaining_sentences))
+                    .min(chap_end)
+            };
+            entries.push(format!(
+                "{counter}\n{} --> {}\n{}\n",
+                format_srt_time(cursor),
+                format_srt_time(end),
+                wrap_caption_line(sentence, 42)
+            ));
+            counter += 1;
+            cursor = end;
+        }
+    }
+
+    entries.join("\n")
+}
+
+fn format_srt_time(sec: f64) -> String {
+    let ms_total = (sec.max(0.0) * 1000.0).round() as u64;
+    let h = ms_total / 3_600_000;
+    let m = (ms_total % 3_600_000) / 60_000;
+    let s = (ms_total % 60_000) / 1_000;
+    let ms = ms_total % 1_000;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
+}
+
+fn wrap_caption_line(sentence: &str, max_width: usize) -> String {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in sentence.split_whitespace() {
+        if !current.is_empty() && current.chars().count() + 1 + word.chars().count() > max_width {
+            lines.push(current);
+            current = word.to_string();
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines.join("\n")
+}
+
+/// Evaluates YouTube title packaging quality (CTR readability, length, hook strength, anti-clickbait).
+pub fn score_title(title: &str) -> TitleScore {
+    let trimmed = title.trim();
+    let char_count = trimmed.chars().count();
+    let mut score: i32 = 68;
+    let mut strengths = Vec::new();
+    let mut warnings = Vec::new();
+
+    // 1. Optimal length for YouTube mobile + desktop (42-65 chars)
+    let mobile_truncated = char_count > 65;
+    if (38..=62).contains(&char_count) {
+        score += 14;
+        strengths.push("Panjang ideal (38-62 karakter), terbaca utuh di layar HP.".into());
+    } else if char_count < 28 {
+        score -= 10;
+        warnings.push("Judul terlalu pendek; tambahkan konteks spesifik agar rasa ingin tahu naik.".into());
+    } else if char_count > 75 {
+        score -= 15;
+        warnings.push("Terlalu panjang (>75 karakter); bagian akhir akan terpotong di beranda HP.".into());
+    } else if mobile_truncated {
+        score -= 5;
+        warnings.push("Sedikit di atas 65 karakter; taruh kata kunci terkuat di 50 karakter pertama.".into());
+    }
+
+    // 2. Concrete number / specificity
+    if trimmed.chars().any(|c| c.is_ascii_digit()) {
+        score += 8;
+        strengths.push("Memiliki angka konkret yang menaikkan klik di Browse/Suggested.".into());
+    }
+
+    // 3. Curiosity / explainer framing (Indonesian & English)
+    let lower = trimmed.to_ascii_lowercase();
+    let curiosity_markers = [
+        "apa yang terjadi",
+        "kenapa",
+        "mengapa",
+        "fakta",
+        "ternyata",
+        "di balik",
+        "begini",
+        "selama",
+        "jam",
+        "otak",
+        "tubuh",
+        "rahasia",
+        "what happens",
+        "why ",
+        "how ",
+    ];
+    if curiosity_markers.iter().any(|m| lower.contains(m)) {
+        score += 10;
+        strengths.push("Mengandung pemicu rasa ingin tahu / framing edukatif yang jelas.".into());
+    }
+
+    // 4. Anti-slop / anti-ALL-CAPS spam check
+    let alpha_chars: Vec<char> = trimmed.chars().filter(|c| c.is_alphabetic()).collect();
+    let upper_ratio = if alpha_chars.is_empty() {
+        0.0
+    } else {
+        alpha_chars.iter().filter(|c| c.is_uppercase()).count() as f64 / alpha_chars.len() as f64
+    };
+    if upper_ratio > 0.65 && alpha_chars.len() > 10 {
+        score -= 12;
+        warnings.push("Terlalu banyak HURUF KAPITAL; turunkan agar terlihat kredibel dan bukan spam.".into());
+    }
+
+    if trimmed.contains("!!!") || trimmed.contains("???") {
+        score -= 8;
+        warnings.push("Hindari tanda seru/tanya berulang (!!!/???).".into());
+    }
+
+    if char_count > 100 {
+        score -= 25;
+        warnings.push("Melebihi batas resmi YouTube (maks 100 karakter).".into());
+    }
+
+    TitleScore {
+        title: trimmed.to_string(),
+        score: score.clamp(10, 100) as u8,
+        char_count,
+        mobile_truncated,
+        strengths,
+        warnings,
+    }
+}
+
+/// Computes YouTube's official tag budget (tags with spaces are wrapped in quotes, adding +2 chars).
+pub fn youtube_tags_char_count(tags: &[String]) -> usize {
+    tags.iter()
+        .map(|t| {
+            let trimmed = t.trim();
+            trimmed.chars().count() + if trimmed.contains(' ') { 2 } else { 0 }
+        })
+        .sum::<usize>()
+        + tags.len().saturating_sub(1)
+}
+
+pub fn trim_youtube_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tag in tags {
+        let clean = tag.trim().to_string();
+        if clean.is_empty() {
+            continue;
+        }
+        let key = clean.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let mut candidate = out.clone();
+        candidate.push(clean.clone());
+        if youtube_tags_char_count(&candidate) <= YOUTUBE_TAGS_MAX_CHARS {
+            out.push(clean);
+        }
+    }
+    out
+}
+
+/// Generates a complete, algorithm-aligned metadata package for YouTube, Instagram Reels,
+/// TikTok, Facebook, and Threads directly from a `ProjectImport` without requiring any external API.
+pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPackage {
+    let topic = project.name.trim();
+    let candidates = [
+        format!("Apa yang Terjadi pada Tubuh Jika {topic}?"),
+        format!("{topic}: Proses di Otak & Tubuh Jam demi Jam"),
+        format!("Efek {topic} Menurut Sains (Penjelasan Visual 3D)"),
+    ];
+    let mut title_variants: Vec<TitleScore> = candidates.iter().map(|t| score_title(t)).collect();
+    title_variants.sort_by_key(|t| std::cmp::Reverse(t.score));
+
+    let primary_title = title_variants
+        .first()
+        .map(|t| t.title.clone())
+        .unwrap_or_else(|| topic.to_string());
+
+    let chapters_text = build_chapters_block(&project.chapters);
+    let hook_summary = project
+        .narration_text
+        .split("\n\n")
+        .next()
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!("Penjelasan visual berbasis sains tentang {topic} secara runtut dari awal hingga akhir.")
+        });
+
+    let mut keywords = extract_keywords(topic, &project.narration_text, &project.chapters);
+    for raw_tag in cfg.brand_default_tags.split(',') {
+        let tag = raw_tag.trim();
+        if !tag.is_empty() {
+            keywords.push(tag.to_string());
+        }
+    }
+    let youtube_tags = trim_youtube_tags(keywords.clone());
+    let youtube_tags_char_count = youtube_tags_char_count(&youtube_tags);
+
+    let hashtags: Vec<String> = keywords
+        .iter()
+        .take(5)
+        .map(|k| format!("#{}", k.replace([' ', '-'], "")))
+        .collect();
+
+    let footer_block = if cfg.brand_youtube_footer.trim().is_empty() {
+        "Catatan: Konten ini bersifat edukasi umum, bukan pengganti nasihat medis profesional."
+            .to_string()
+    } else {
+        cfg.brand_youtube_footer.trim().to_string()
+    };
+
+    let youtube_description = format!(
+        "{hook_summary}\n\n\
+        Di video ini kita membedah {topic} secara jernih dan runtut.\n\n\
+        Daftar Bab:\n\
+        {chapters_text}\n\n\
+        {footer_block}\n\n\
+        {}",
+        hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+    );
+
+    let short_cta = if cfg.brand_short_cta.trim().is_empty() {
+        "Simpan (Save) biar tidak lupa, dan kirim ke teman yang butuh bahasan ini. Versi lengkap ada di YouTube."
+            .to_string()
+    } else {
+        cfg.brand_short_cta.trim().to_string()
+    };
+
+    let instagram_caption = format!(
+        "{primary_title}\n\n\
+        {hook_summary}\n\n\
+        {short_cta}\n\n\
+        {}",
+        hashtags.join(" ")
+    );
+
+    let tiktok_caption = format!(
+        "{primary_title} | versi lengkap di YouTube. {}",
+        hashtags.join(" ")
+    );
+
+    let facebook_caption = format!(
+        "{primary_title}\n\n\
+        {hook_summary}\n\n\
+        Bagian mana yang paling sering kamu alami? Tulis di komentar.\n\n\
+        {}",
+        hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+    );
+
+    let threads_hook = truncate_on_word_boundary(&hook_summary, 240);
+    let threads_post: String = format!(
+        "{primary_title}\n\n\
+        {threads_hook}\n\n\
+        Pernah mengalami ini juga? Cerita singkat di balasan."
+    )
+    .chars()
+    .take(480)
+    .collect();
+
+    let srt_subtitles = build_srt_from_chapters(&project.chapters);
+
+    SeoPackage {
+        primary_title,
+        title_variants,
+        youtube_description,
+        youtube_tags,
+        youtube_tags_char_count,
+        youtube_category_id: cfg.youtube_default_category_id.clone(),
+        default_language: cfg.default_language.clone(),
+        instagram_caption,
+        tiktok_caption,
+        facebook_caption,
+        threads_post,
+        hashtags,
+        srt_subtitles,
+    }
+}
+
+fn truncate_on_word_boundary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for word in text.split_whitespace() {
+        let next_len = out.chars().count() + if out.is_empty() { 0 } else { 1 } + word.chars().count();
+        if next_len > max_chars.saturating_sub(3) {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    if out.is_empty() {
+        text.chars().take(max_chars).collect()
+    } else {
+        format!("{out}...")
+    }
+}
+
+fn extract_keywords(topic: &str, narration: &str, chapters: &[ChapterMarker]) -> Vec<String> {
+    let stopwords: HashSet<&str> = [
+        "yang", "dan", "di", "ke", "dari", "pada", "untuk", "dengan", "atau", "ini", "itu",
+        "adalah", "tidak", "bisa", "akan", "saat", "jika", "kamu", "kita", "mereka", "dalam",
+        "lebih", "juga", "tapi", "karena", "bukan", "hanya", "jadi", "oleh", "sebagai", "sudah",
+        "belum", "masih", "sangat", "cukup", "seperti", "antara", "setelah", "sebelum", "tetap",
+        "tanpa", "ketika", "membuat", "terjadi", "bagian", "jam", "dapat", "mungkin", "orang",
+        "tetapi", "jangan", "hati", "malam", "pagi", "siang", "sampai", "mulai", "hampir",
+        "sendiri", "sama", "lain", "bahkan", "sering", "sebenarnya", "sedikit", "merasa",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut tags = Vec::new();
+    let topic_lower = topic.to_ascii_lowercase();
+    if !topic_lower.is_empty() {
+        tags.push(topic_lower.clone());
+        tags.push(format!("efek {topic_lower}"));
+        tags.push(format!("fakta {topic_lower}"));
+    }
+
+    // Score frequent domain words from narration + chapter titles.
+    let mut freq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let combined = format!(
+        "{} {}",
+        chapters
+            .iter()
+            .map(|c| c.title.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        narration
+    );
+    for m in keyword_word_re().find_iter(&combined) {
+        let w = m.as_str().to_ascii_lowercase();
+        if !stopwords.contains(w.as_str()) {
+            *freq.entry(w).or_insert(0) += 1;
+        }
+    }
+    let mut ranked: Vec<(String, usize)> = freq.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for (w, _) in ranked.into_iter().take(12) {
+        tags.push(w);
+    }
+
+    tags.push("sains populer".into());
+    tags.push("edukasi kesehatan".into());
+    tags.push("animasi 3d edukasi".into());
+    tags
+}
+
+pub fn is_localhost_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+        Some("127.0.0.1" | "localhost" | "[::1]")
+    )
+}
+
+fn validate_safe_gemini_model_id(model: &str) -> Result<&str> {
+    let clean = model.trim();
+    if clean.is_empty()
+        || clean.len() > 128
+        || clean.contains("..")
+        || !clean
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(KanalCastError::Config(
+            "Invalid Gemini model ID. Use only alphanumeric characters and - _ . (no path traversal).".into(),
+        ));
+    }
+    Ok(clean)
+}
+
+/// Resolves an OpenAI or OpenAI-compatible chat completions endpoint from a base URL.
+pub fn resolve_openai_chat_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok("https://api.openai.com/v1/chat/completions".to_string());
+    }
+    let _validated = validate_outbound_api_base_url(trimmed, "LLM Base URL")?;
+    if trimmed.ends_with("/chat/completions") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}/chat/completions"))
+    }
+}
+
+/// Resolves an OpenAI or OpenAI-compatible `/models` endpoint from a base URL.
+pub fn resolve_openai_models_url(base_url: &str) -> Result<String> {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok("https://api.openai.com/v1/models".to_string());
+    }
+    let _validated = validate_outbound_api_base_url(trimmed, "Base URL")?;
+    if trimmed.ends_with("/models") {
+        Ok(trimmed.to_string())
+    } else {
+        let root = trimmed
+            .strip_suffix("/chat/completions")
+            .or_else(|| trimmed.strip_suffix("/audio/transcriptions"))
+            .unwrap_or(trimmed)
+            .trim_end_matches('/');
+        Ok(format!("{root}/models"))
+    }
+}
+
+/// Fetches available model IDs directly from Gemini, Anthropic, OpenAI, or any OpenAI-compatible `/models` API.
+pub async fn fetch_available_models(
+    provider: &str,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+) -> Result<Vec<String>> {
+    let prov = provider.trim().to_ascii_lowercase();
+    let client = api_client();
+    let key = api_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut models: Vec<String> = match prov.as_str() {
+        "gemini" => {
+            let k = key.ok_or_else(|| {
+                KanalCastError::Config(
+                    "LLM_API_KEY is required to list Google Gemini models.".into(),
+                )
+            })?;
+            let resp = client
+                .get("https://generativelanguage.googleapis.com/v1beta/models")
+                .header("x-goog-api-key", &k)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "gemini".into(),
+                    message: format!("Gemini models returned {status}: {}", text.chars().take(300).collect::<String>()),
+                });
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            val["models"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|m| {
+                            m["supportedGenerationMethods"]
+                                .as_array()
+                                .map(|methods| {
+                                    methods
+                                        .iter()
+                                        .any(|x| x.as_str() == Some("generateContent"))
+                                })
+                                .unwrap_or(true)
+                        })
+                        .filter_map(|m| m["name"].as_str())
+                        .map(|n| n.strip_prefix("models/").unwrap_or(n).to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        "anthropic" => {
+            let k = key.ok_or_else(|| {
+                KanalCastError::Config(
+                    "LLM_API_KEY is required to list Anthropic models.".into(),
+                )
+            })?;
+            let resp = client
+                .get("https://api.anthropic.com/v1/models")
+                .header("x-api-key", &k)
+                .header("anthropic-version", "2023-06-01")
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "anthropic".into(),
+                    message: format!("Anthropic models returned {status}: {}", text.chars().take(300).collect::<String>()),
+                });
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            val["data"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m["id"].as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        "openai" | "openai_compatible" => {
+            let base = if prov == "openai" {
+                ""
+            } else {
+                base_url.unwrap_or("")
+            };
+            if prov == "openai_compatible" && base.trim().is_empty() {
+                return Err(KanalCastError::Config(
+                    "Enter an AI Base URL first (e.g., https://openrouter.ai/api/v1 or http://127.0.0.1:11434/v1).".into(),
+                ));
+            }
+            let endpoint = resolve_openai_models_url(base)?;
+            if key.is_none() && !is_localhost_url(&endpoint) {
+                return Err(KanalCastError::Config(
+                    "API key is required to list models for non-local endpoints.".into(),
+                ));
+            }
+            let mut req = client.get(&endpoint);
+            // Never transmit cloud API keys over plaintext localhost HTTP endpoints.
+            if !is_localhost_url(&endpoint) {
+                if let Some(k) = key.as_deref() {
+                    req = req.bearer_auth(k);
+                }
+            }
+            let resp = req.send().await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "llm".into(),
+                    message: format!("Models endpoint returned {status}: {}", error_snippet(&text, 300)),
+                });
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            if let Some(arr) = val["data"].as_array() {
+                arr.iter()
+                    .filter_map(|m| m["id"].as_str().map(String::from))
+                    .collect()
+            } else if let Some(arr) = val["models"].as_array() {
+                arr.iter()
+                    .filter_map(|m| m["name"].as_str().or_else(|| m["id"].as_str()).map(String::from))
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        }
+        other => {
+            return Err(KanalCastError::Config(format!(
+                "Unsupported AI provider '{other}'. Expected gemini, openai, openai_compatible, or anthropic."
+            )));
+        }
+    };
+
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
+/// Extracts the outermost JSON object from LLM text that may include markdown fences or wrapper prose.
+pub fn extract_json_object(raw: &str) -> &str {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if start < end {
+            return &cleaned[start..=end];
+        }
+    }
+    cleaned
+}
+
+async fn call_openai_compatible(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    prompt: &str,
+    expect_json: bool,
+) -> Result<String> {
+    let build_req = |with_json_fmt: bool| {
+        let mut body = serde_json::json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": prompt }]
+        });
+        if with_json_fmt {
+            body["response_format"] = serde_json::json!({ "type": "json_object" });
+        }
+        let mut req = client.post(endpoint).json(&body);
+        if !is_localhost_url(endpoint) {
+            if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+        }
+        req
+    };
+
+    let resp = build_req(expect_json).send().await?;
+    let resp = if expect_json && (resp.status().as_u16() == 400 || resp.status().as_u16() == 422) {
+        // Some OpenAI-compatible proxies and local models reject `response_format: json_object`.
+        build_req(false).send().await?
+    } else {
+        resp
+    };
+
+    let status = resp.status();
+    let body_text = resp.text().await?;
+    if !status.is_success() {
+        return Err(KanalCastError::PlatformApi {
+            platform: "llm".into(),
+            message: format!("AI endpoint returned {status}: {}", error_snippet(&body_text, 400)),
+        });
+    }
+    let val: serde_json::Value = serde_json::from_str(&body_text)?;
+    Ok(val["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap_or("{}")
+        .to_string())
+}
+
+async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_json: bool) -> Result<String> {
+    let provider = cfg.llm_provider.trim().to_ascii_lowercase();
+    let api_key = SecretStore::get(SecretKey::LlmApiKey);
+    let client = api_client();
+
+    match provider.as_str() {
+        "openai" | "openai_compatible" => {
+            let endpoint = if provider == "openai_compatible" {
+                if cfg.llm_base_url.trim().is_empty() {
+                    return Err(KanalCastError::Config(
+                        "LLM_BASE_URL is required when Provider AI is set to OpenAI-Compatible.".into(),
+                    ));
+                }
+                resolve_openai_chat_url(&cfg.llm_base_url)?
+            } else {
+                resolve_openai_chat_url("")?
+            };
+            if api_key.is_none() && !is_localhost_url(&endpoint) {
+                return Err(KanalCastError::Config(
+                    "LLM_API_KEY is not configured. Save your API key in Settings first.".into(),
+                ));
+            }
+            call_openai_compatible(
+                &client,
+                &endpoint,
+                api_key.as_deref(),
+                &cfg.llm_model,
+                prompt,
+                expect_json,
+            )
+            .await
+        }
+        "anthropic" => {
+            let key = api_key.ok_or_else(|| {
+                KanalCastError::Config(
+                    "LLM_API_KEY is not configured. Save your Anthropic API key in Settings first.".into(),
+                )
+            })?;
+            let resp = client
+                .post("https://api.anthropic.com/v1/messages")
+                .header("x-api-key", &key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&serde_json::json!({
+                    "model": cfg.llm_model,
+                    "max_tokens": if expect_json { 1800 } else { 1024 },
+                    "messages": [{ "role": "user", "content": prompt }]
+                }))
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "anthropic".into(),
+                    message: format!("Anthropic returned {status}: {}", text.chars().take(400).collect::<String>()),
+                });
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            Ok(val["content"][0]["text"]
+                .as_str()
+                .unwrap_or("{}")
+                .to_string())
+        }
+        "gemini" => {
+            let key = api_key.ok_or_else(|| {
+                KanalCastError::Config(
+                    "LLM_API_KEY is not configured. Save your Gemini API key in Settings first.".into(),
+                )
+            })?;
+            let model = validate_safe_gemini_model_id(&cfg.llm_model)?;
+            let url = format!(
+                "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            );
+            let mut body = serde_json::json!({
+                "contents": [{ "parts": [{ "text": prompt }] }]
+            });
+            if expect_json {
+                body["generationConfig"] = serde_json::json!({ "responseMimeType": "application/json" });
+            }
+            let resp = client
+                .post(&url)
+                .header("x-goog-api-key", &key)
+                .json(&body)
+                .send()
+                .await?;
+            let status = resp.status();
+            let text = resp.text().await?;
+            if !status.is_success() {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "gemini".into(),
+                    message: format!("Gemini returned {status}: {}", text.chars().take(400).collect::<String>()),
+                });
+            }
+            let val: serde_json::Value = serde_json::from_str(&text)?;
+            Ok(val["candidates"][0]["content"]["parts"][0]["text"]
+                .as_str()
+                .unwrap_or("{}")
+                .to_string())
+        }
+        other => Err(KanalCastError::Config(format!(
+            "Unsupported AI provider '{other}'. Expected gemini, openai, openai_compatible, or anthropic."
+        ))),
+    }
+}
+
+/// Sends a general-purpose text prompt to the user's configured LLM provider.
+pub async fn call_llm_text(cfg: &AppConfig, system: &str, prompt: &str) -> Result<String> {
+    let combined = format!("{system}\n\n{prompt}");
+    let reply = call_configured_llm(cfg, &combined, false).await?;
+    Ok(reply.trim().to_string())
+}
+
+/// AI Viral Auto-Clipper: inspects timestamped `.SRT` transcript cues (or chapter excerpts)
+/// and selects 3-5 standalone high-retention short-form moments (20s-65s) snapped to sentence
+/// boundaries, complete with virality score (`0..=100`) and hook rationale.
+/// Falls back to a transcript hook-density heuristic when no LLM API key is configured.
+pub async fn detect_ai_viral_clips(
+    project: &ProjectImport,
+    srt_content: &str,
+    cfg: &AppConfig,
+) -> Result<Vec<ClipPreset>> {
+    let total_dur = project
+        .probe
+        .as_ref()
+        .map(|p| p.duration_sec)
+        .or_else(|| project.chapters.last().map(|c| c.end_sec))
+        .unwrap_or(60.0)
+        .max(5.0);
+
+    let cues = crate::captions::parse_srt(srt_content);
+
+    // Build compact timestamped transcript lines for the LLM (capped at ~11,000 chars).
+    let mut transcript_lines = Vec::new();
+    let mut chars_used = 0usize;
+    if !cues.is_empty() {
+        for cue in &cues {
+            let line = format!("[{:.1}s-{:.1}s] {}", cue.start_sec, cue.end_sec, cue.text);
+            if chars_used + line.len() > 11_000 {
+                break;
+            }
+            chars_used += line.len() + 1;
+            transcript_lines.push(line);
+        }
+    } else {
+        for ch in &project.chapters {
+            let line = format!(
+                "[{:.1}s-{:.1}s] {}: {}",
+                ch.start_sec,
+                ch.end_sec,
+                ch.title,
+                ch.narration_excerpt.as_deref().unwrap_or("")
+            );
+            if chars_used + line.len() > 11_000 {
+                break;
+            }
+            chars_used += line.len() + 1;
+            transcript_lines.push(line);
+        }
+    }
+
+    if transcript_lines.is_empty() {
+        return Ok(suggest_clips(&project.chapters, total_dur));
+    }
+
+    let lang_hint = if cfg.ui_language.eq_ignore_ascii_case("en") {
+        "Write clip labels and reasons in concise English."
+    } else {
+        "Tulis label klip dan alasan dalam Bahasa Indonesia singkat tanpa em dash."
+    };
+
+    let prompt = format!(
+        "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
+         Video title: {}\n\
+         Total video duration: {:.1} seconds.\n\
+         {lang_hint}\n\n\
+         Timestamped transcript:\n{}\n\n\
+         Select 3 to 5 standalone high-retention moments (each 18 to 65 seconds long, never exceeding {:.1}s) \
+         that open with a strong curiosity hook or dramatic claim and end on a complete thought.\n\
+         Return STRICT JSON ONLY with this exact schema:\n\
+         {{\"clips\": [{{\"label\": \"Short hook title\", \"start_sec\": 12.5, \"end_sec\": 48.0, \"score\": 91, \"reason\": \"Why viewers stay until the end\"}}]}}",
+        project.name,
+        total_dur,
+        transcript_lines.join("\n"),
+        total_dur
+    );
+
+    if let Ok(raw) = call_configured_llm(cfg, &prompt, true).await {
+        let json_str = extract_json_object(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(arr) = val["clips"].as_array() {
+                let mut out = Vec::new();
+                for (idx, item) in arr.iter().enumerate().take(6) {
+                    let s = item["start_sec"].as_f64().unwrap_or(-1.0);
+                    let e = item["end_sec"].as_f64().unwrap_or(-1.0);
+                    if !s.is_finite() || !e.is_finite() || s < 0.0 || e <= s + 5.0 {
+                        continue;
+                    }
+                    let start_clamped = s.clamp(0.0, (total_dur - 5.0).max(0.0));
+                    let end_clamped = e.clamp(start_clamped + 5.0, total_dur);
+                    let label = item["label"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| format!("AI Highlight {}", idx + 1));
+                    let reason = item["reason"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(String::from)
+                        .unwrap_or_else(|| "High-retention standalone moment.".into());
+                    let score = item["score"].as_u64().map(|v| v.clamp(50, 99) as u8).unwrap_or(85);
+                    out.push(ClipPreset {
+                        id: format!("ai-clip-{}", idx + 1),
+                        label,
+                        start_sec: (start_clamped * 10.0).round() / 10.0,
+                        end_sec: (end_clamped * 10.0).round() / 10.0,
+                        crop_mode: VerticalCropMode::PadBlur,
+                        crop_x_offset: 0.0,
+                        burn_subtitles: true,
+                        target_lufs: -14.0,
+                        reason,
+                        auto_track_face: false,
+                        karaoke_subtitles: true,
+                        subtitle_style: "karaoke".into(),
+                        score: Some(score),
+                    });
+                }
+                if !out.is_empty() {
+                    out.sort_by_key(|a| std::cmp::Reverse(a.score));
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    // Smart offline fallback when no LLM API key is configured: score 30-45s cue windows by hook density.
+    if !cues.is_empty() {
+        let mut windows: Vec<(f64, f64, u8, String)> = Vec::new();
+        let hook_terms = [
+            "?", "ternyata", "rahasia", "kenapa", "mengapa", "bahaya", "fakta", "jangan",
+            "kesalahan", "caranya", "why", "secret", "mistake", "never", "actually", "truth",
+        ];
+        for i in 0..cues.len() {
+            let start = cues[i].start_sec;
+            let mut end = cues[i].end_sec;
+            let mut combined = cues[i].text.clone();
+            let mut j = i + 1;
+            while j < cues.len() && (cues[j].end_sec - start) <= 44.0 {
+                end = cues[j].end_sec;
+                combined.push(' ');
+                combined.push_str(&cues[j].text);
+                j += 1;
+            }
+            let span = end - start;
+            if span < 15.0 {
+                continue;
+            }
+            let lower = combined.to_ascii_lowercase();
+            let hits = hook_terms.iter().filter(|t| lower.contains(**t)).count();
+            let word_rate = combined.split_whitespace().count() as f64 / span.max(1.0);
+            let score = (68.0 + (hits as f64 * 6.0) + (word_rate * 4.0).min(12.0))
+                .round()
+                .clamp(65.0, 94.0) as u8;
+            let preview: String = cues[i].text.chars().take(46).collect();
+            windows.push((start, end.min(total_dur), score, preview));
+        }
+        windows.sort_by_key(|a| std::cmp::Reverse(a.2));
+        let mut picked: Vec<ClipPreset> = Vec::new();
+        for (start, end, score, preview) in windows {
+            if picked
+                .iter()
+                .any(|p| (start < p.end_sec && end > p.start_sec) && (start - p.start_sec).abs() < 20.0)
+            {
+                continue;
+            }
+            let n = picked.len() + 1;
+            picked.push(ClipPreset {
+                id: format!("transcript-clip-{n}"),
+                label: format!("Clip {n}: {preview}"),
+                start_sec: (start * 10.0).round() / 10.0,
+                end_sec: (end * 10.0).round() / 10.0,
+                crop_mode: VerticalCropMode::PadBlur,
+                crop_x_offset: 0.0,
+                burn_subtitles: true,
+                target_lufs: -14.0,
+                reason: "Selected from transcript hook density & complete sentence boundaries.".into(),
+                auto_track_face: false,
+                karaoke_subtitles: true,
+                subtitle_style: "karaoke".into(),
+                score: Some(score),
+            });
+            if picked.len() >= 4 {
+                break;
+            }
+        }
+        if !picked.is_empty() {
+            return Ok(picked);
+        }
+    }
+
+    Ok(suggest_clips(&project.chapters, total_dur))
+}
+
+/// Sends a lightweight probe request to verify the configured AI provider, model, base URL, and key.
+pub async fn test_llm_connection(cfg: &AppConfig) -> Result<String> {
+    let started = std::time::Instant::now();
+    let reply = call_configured_llm(cfg, "Reply with the single word OK.", false).await?;
+    let ms = started.elapsed().as_millis();
+    let snippet: String = reply.trim().chars().take(40).collect();
+    Ok(format!(
+        "Connected to {} ({}) in {ms} ms. Reply: {}",
+        cfg.llm_provider, cfg.llm_model, snippet
+    ))
+}
+
+/// Extracts audio with FFmpeg and transcribes it to timed `.srt` via offline `whisper.cpp`
+/// or an online OpenAI-compatible Whisper endpoint.
+pub async fn transcribe_video_to_srt(video_path: &Path, cfg: &AppConfig) -> Result<String> {
+    crate::whisper::transcribe_video_to_srt(video_path, cfg).await
+}
+
+/// Optional LLM packaging enhancer (Gemini / OpenAI / OpenAI-Compatible / Anthropic).
+pub async fn enhance_seo_with_llm(
+    project: &ProjectImport,
+    base: &SeoPackage,
+    cfg: &AppConfig,
+) -> Result<SeoPackage> {
+    let style_block = if cfg.brand_ai_instructions.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nBrand tone instructions: {}\n",
+            cfg.brand_ai_instructions.trim()
+        )
+    };
+
+    let prompt = format!(
+        "You are an expert Indonesian YouTube & short-form content strategist.\n\
+        Topic: {}\n\
+        Narration excerpt: {}\n\
+        Chapters:\n{}{}\n\
+        Return ONLY valid JSON (never use em-dash '—') with keys:\n\
+        - primary_title (string, 42-62 chars Indonesian, high curiosity without clickbait)\n\
+        - alt_titles (array of 3 strings)\n\
+        - youtube_description (string preserving the exact chapter timestamps)\n\
+        - youtube_tags (array of 12-18 Indonesian/English search tags, total <= 480 chars)\n\
+        - instagram_caption (string <= 1500 chars with 4-5 niche hashtags)\n\
+        - tiktok_caption (string <= 300 chars with strong SEO hook + 4 hashtags)\n\
+        - facebook_caption (string with discussion question)\n\
+        - threads_post (string <= 480 chars conversational Indonesian insight + 1 open question, no em-dash)",
+        project.name,
+        project.narration_text.chars().take(1800).collect::<String>(),
+        build_chapters_block(&project.chapters),
+        style_block,
+    );
+
+    let raw_text = call_configured_llm(cfg, &prompt, true).await?;
+    let cleaned = extract_json_object(&raw_text);
+    let parsed: serde_json::Value = serde_json::from_str(cleaned)?;
+
+    let sanitize = |s: &str| s.trim().replace(" — ", ", ").replace('—', ", ");
+
+    let mut out = base.clone();
+    if let Some(t) = parsed["primary_title"].as_str() {
+        out.primary_title = sanitize(t);
+    }
+    let mut titles = vec![out.primary_title.clone()];
+    if let Some(arr) = parsed["alt_titles"].as_array() {
+        for v in arr {
+            if let Some(s) = v.as_str() {
+                let clean = sanitize(s);
+                if !clean.is_empty() && !titles.iter().any(|x| x == &clean) {
+                    titles.push(clean);
+                }
+            }
+        }
+    }
+    out.title_variants = titles.iter().map(|t| score_title(t)).collect();
+    out.title_variants.sort_by_key(|t| std::cmp::Reverse(t.score));
+
+    if let Some(d) = parsed["youtube_description"].as_str() {
+        let mut desc = sanitize(d);
+        let footer = cfg.brand_youtube_footer.trim();
+        if !footer.is_empty() && !desc.contains(footer) {
+            desc.push_str("\n\n");
+            desc.push_str(footer);
+        }
+        out.youtube_description = desc;
+    }
+    if let Some(arr) = parsed["youtube_tags"].as_array() {
+        let mut tags: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        for raw_tag in cfg.brand_default_tags.split(',') {
+            let tag = raw_tag.trim();
+            if !tag.is_empty() {
+                tags.push(tag.to_string());
+            }
+        }
+        if !tags.is_empty() {
+            out.youtube_tags = trim_youtube_tags(tags);
+            out.youtube_tags_char_count = youtube_tags_char_count(&out.youtube_tags);
+        }
+    }
+    if let Some(c) = parsed["instagram_caption"].as_str() {
+        out.instagram_caption = sanitize(c);
+    }
+    if let Some(c) = parsed["tiktok_caption"].as_str() {
+        out.tiktok_caption = sanitize(c);
+    }
+    if let Some(c) = parsed["facebook_caption"].as_str() {
+        out.facebook_caption = sanitize(c);
+    }
+    if let Some(c) = parsed["threads_post"].as_str() {
+        out.threads_post = sanitize(c).chars().take(500).collect();
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn title_linter_scores_good_indonesian_title_high() {
+        let good = score_title("Apa yang Terjadi pada Otak Jika Tidak Tidur 24 Jam?");
+        let spam = score_title("WOW GILA BANGET!!! TIDAK TIDUR 24 JAM BIKIN KAGET!!!");
+        assert!(good.score >= 85);
+        assert!(spam.score < good.score);
+        assert!(!good.mobile_truncated);
+    }
+
+    #[test]
+    fn youtube_tags_budget_respects_500_char_cap() {
+        let tags: Vec<String> = (0..60)
+            .map(|i| format!("tag edukasi sains {i}"))
+            .collect();
+        let trimmed = trim_youtube_tags(tags);
+        assert!(youtube_tags_char_count(&trimmed) <= YOUTUBE_TAGS_MAX_CHARS);
+        assert!(!trimmed.is_empty());
+    }
+
+    #[test]
+    fn chapters_and_srt_generation_start_at_zero() {
+        let chaps = vec![
+            ChapterMarker {
+                index: 1,
+                start_sec: 0.2,
+                end_sec: 20.5,
+                title: "Premis & Hook".into(),
+                narration_excerpt: Some("Bayangkan kamu bangun pagi. Lalu begadang semalaman.".into()),
+            },
+            ChapterMarker {
+                index: 2,
+                start_sec: 21.8,
+                end_sec: 46.0,
+                title: "Adenosin & Kafein".into(),
+                narration_excerpt: Some("Adenosin terus menumpuk di otak.".into()),
+            },
+        ];
+        let block = build_chapters_block(&chaps);
+        assert!(block.starts_with("00:00 Premis & Hook"));
+        assert!(block.contains("00:22 Adenosin & Kafein"));
+
+        let srt = build_srt_from_chapters(&chaps);
+        assert!(srt.contains("00:00:00,200 -->"));
+        assert!(srt.contains("Adenosin terus menumpuk di otak"));
+    }
+
+    #[test]
+    fn openai_compatible_url_and_json_extract_helpers() {
+        assert_eq!(
+            resolve_openai_chat_url("https://openrouter.ai/api/v1/").unwrap(),
+            "https://openrouter.ai/api/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_chat_url("https://api.groq.com/openai/v1/chat/completions").unwrap(),
+            "https://api.groq.com/openai/v1/chat/completions"
+        );
+        assert_eq!(
+            resolve_openai_models_url("https://openrouter.ai/api/v1/chat/completions").unwrap(),
+            "https://openrouter.ai/api/v1/models"
+        );
+        assert_eq!(
+            resolve_openai_models_url("http://127.0.0.1:11434/v1").unwrap(),
+            "http://127.0.0.1:11434/v1/models"
+        );
+        assert!(is_localhost_url("http://127.0.0.1:11434/v1"));
+        assert_eq!(
+            extract_json_object("Here is the JSON:\n```json\n{\"primary_title\":\"Halo\"}\n```"),
+            "{\"primary_title\":\"Halo\"}"
+        );
+    }
+}

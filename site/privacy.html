@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline';" />
+    <title>Privacy Policy - KanalCast</title>
+    <style>
+      :root {
+        --bg: #0c0e12;
+        --surface: #141820;
+        --border: #252c38;
+        --text: #eef1f5;
+        --muted: #9aa5b4;
+        --accent: #26c6b2;
+      }
+      @media (prefers-color-scheme: light) {
+        :root {
+          --bg: #f6f4ef;
+          --surface: #ffffff;
+          --border: #dcd6ca;
+          --text: #161a20;
+          --muted: #586270;
+          --accent: #138a7c;
+        }
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap { max-width: 780px; margin: 0 auto; padding: 44px 20px 64px; }
+      header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+        padding-bottom: 18px;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 28px;
+      }
+      .brand { font-weight: 800; font-size: 18px; color: var(--text); text-decoration: none; }
+      .brand span { color: var(--accent); }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      h1 { margin: 0 0 6px; font-size: 28px; }
+      .meta { color: var(--muted); font-size: 13.5px; margin: 0 0 24px; }
+      h2 { margin: 28px 0 8px; font-size: 17px; }
+      p, li { color: var(--muted); font-size: 14.5px; }
+      strong { color: var(--text); }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 13px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        padding: 1px 5px;
+        border-radius: 4px;
+        color: var(--text);
+      }
+      .box {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 16px 18px;
+        margin: 18px 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <header>
+        <a class="brand" href="./index.html">Kanal<span>Cast</span></a>
+        <nav><a href="./index.html">Home</a> &middot; <a href="./terms.html">Terms</a></nav>
+      </header>
+
+      <h1>Privacy Policy</h1>
+      <p class="meta">Effective date: November 29, 2026 &middot; Application: KanalCast (Desktop &amp; CLI)</p>
+
+      <div class="box">
+        <strong>Summary:</strong> KanalCast is a local-first open-source application that runs directly
+        on your own computer or your own GitHub Actions workflows. We operate zero central servers,
+        collect zero analytics or telemetry, and never receive, store, sell, or share your OAuth tokens,
+        videos, or account data.
+      </div>
+
+      <h2>1. Data Accessed Through Official Platform APIs</h2>
+      <p>
+        When you explicitly authorize an account in KanalCast using your own developer credentials, the
+        application communicates directly from your device (or your private GitHub Actions runner) with
+        the following official APIs:
+      </p>
+      <ul>
+        <li><strong>Google / YouTube API Services:</strong> Uploads videos, thumbnails, captions, metadata, and playlist assignments, and reads YouTube Analytics metrics (views, watch time, retention curves, traffic sources) strictly for the channel you authorize.</li>
+        <li><strong>Meta Graph API (Instagram &amp; Facebook Page):</strong> Publishes Instagram Reels, Facebook Page Videos/Reels, and reads post insights for the Page and linked Instagram Professional account you authorize.</li>
+        <li><strong>Meta Threads API:</strong> Publishes Threads text or video posts and reads post insights (views, likes, replies, reposts, quotes) for the Threads account you authorize.</li>
+        <li><strong>TikTok API:</strong> Uploads videos (Inbox Draft or Direct Post) and reads basic video metrics for the TikTok account you authorize.</li>
+      </ul>
+
+      <h2>2. Google API Services User Data Policy (Limited Use)</h2>
+      <p>
+        KanalCast's use and transfer of information received from Google APIs adheres to the
+        <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+        including the Limited Use requirements. Google user data is accessed exclusively to perform
+        publishing and analytics actions initiated by the user inside their local installation of
+        KanalCast, and is never transferred to third parties, used for advertising, or used to train
+        generalized AI/ML models.
+      </p>
+
+      <h2>3. Storage &amp; Security</h2>
+      <ul>
+        <li><strong>Local Credentials:</strong> OAuth client secrets and tokens are stored strictly in your operating system's credential manager (Windows Credential Manager) with a Windows DPAPI-encrypted fallback vault, never committed to git.</li>
+        <li><strong>Local Database:</strong> Project metadata, scheduled jobs, and synced metrics are stored in a local SQLite database on your machine.</li>
+        <li><strong>Optional Private Cloudflare R2 Staging:</strong> If you configure your own private Cloudflare R2 bucket for unattended GitHub Actions scheduling or Threads video uploads, temporary media files are downloaded via SigV4 or short-lived Presigned GET URLs and deleted immediately after publishing completes. AES-256-GCM encryption (<code>KCENC2</code> with object-key AAD) protects queued metadata.</li>
+        <li><strong>Client-Side OAuth Redirect Helper:</strong> Runs 100% locally in your browser with zero network requests, strict Content Security Policy, and zero server-side logging.</li>
+        <li><strong>Signed Application Updates:</strong> Desktop auto-updates (optional and toggleable in-app) verify Ed25519 cryptographic signatures against official GitHub Releases before installation.</li>
+      </ul>
+
+      <h2>4. Revoking Access &amp; Deleting Data</h2>
+      <p>You can revoke permissions or delete all local data at any time:</p>
+      <ul>
+        <li>Revoke Google/YouTube access via <a href="https://myaccount.google.com/permissions">Google Account Security Permissions</a>.</li>
+        <li>Revoke Meta / Instagram / Threads access via Facebook Business Integrations and Threads Website Permissions settings.</li>
+        <li>Revoke TikTok access via TikTok Security &amp; Permissions -> Manage App Permissions.</li>
+        <li>Delete local data by removing the <code>kanalcast</code> entries in Windows Credential Manager and deleting your local <code>%APPDATA%\kanalcast</code> folder.</li>
+      </ul>
+
+      <h2>5. Contact</h2>
+      <p>
+        Questions about this Privacy Policy or KanalCast's open-source code can be submitted via
+        <a href="https://github.com/adityaikhbalm/kanalcast/issues">GitHub Issues</a>.
+      </p>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,913 @@
+use crate::config::{data_dir, AppConfig};
+use crate::db::Database;
+use crate::error::{KanalCastError, Result};
+use crate::http::{kanalcast_temp_dir, sanitize_error_text, validate_https_url_hosts};
+use crate::models::{
+    JobStatus, Platform, PlatformPayload, PublishOutcome, ScheduledJob, VideoMetricSnapshot,
+    YoutubeTrendingPulse, YoutubeTrendingSample,
+};
+use crate::platforms::meta::{MediaSource, MetaClient};
+use crate::platforms::threads::ThreadsClient;
+use crate::platforms::tiktok::TiktokClient;
+use crate::platforms::youtube::YoutubeClient;
+use crate::storage::{R2Client, DEFAULT_PRESIGN_EXPIRES_SECS};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use uuid::Uuid;
+
+const ALLOWED_RELEASE_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "instagram.com",
+    "facebook.com",
+    "threads.net",
+    "threads.com",
+    "tiktok.com",
+];
+
+pub fn validate_job_id(id: &str) -> Result<()> {
+    let clean = id.trim();
+    if clean.is_empty()
+        || clean.len() > 64
+        || !clean
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(KanalCastError::Validation("Invalid job ID format.".into()));
+    }
+    Ok(())
+}
+
+/// Strictly validates that an R2 object key belongs to the temporary `_media/<id>.mp4` prefix
+/// so a tampered queue entry can never read, presign, or delete `_kanalcast/queue.bin` or other keys.
+pub fn validate_r2_media_key(key: &str) -> Result<()> {
+    let rest = key.strip_prefix("_media/").ok_or_else(|| {
+        KanalCastError::Validation("Invalid R2 media key: must start with '_media/'.".into())
+    })?;
+    if !rest.ends_with(".mp4")
+        || rest.contains('/')
+        || rest.contains('\\')
+        || rest.contains("..")
+        || rest.len() > 80
+    {
+        return Err(KanalCastError::Validation(
+            "Invalid R2 media key: forbidden path segment or extension.".into(),
+        ));
+    }
+    let stem = rest.trim_end_matches(".mp4");
+    if stem.is_empty()
+        || !stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(KanalCastError::Validation(
+            "Invalid R2 media key filename.".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn sanitize_release_url(raw: &str) -> Option<String> {
+    validate_https_url_hosts(raw, ALLOWED_RELEASE_HOSTS, "release URL")
+        .ok()
+        .map(|u| u.to_string())
+}
+
+fn is_path_inside_data_dir(path: &Path) -> bool {
+    let Ok(cfg_dir) = data_dir() else {
+        return false;
+    };
+    let canon_dir = std::fs::canonicalize(&cfg_dir).unwrap_or(cfg_dir);
+    let canon_target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canon_target.starts_with(&canon_dir)
+}
+
+fn validate_local_asset_path(path: &Path, allowed_exts: &[&str], label: &str) -> Result<()> {
+    let raw = path.to_string_lossy();
+    if raw.trim().is_empty() || raw.trim_start().starts_with('-') {
+        return Err(KanalCastError::Validation(format!("Invalid {label} path.")));
+    }
+    let sym = std::fs::symlink_metadata(path).map_err(|_| {
+        KanalCastError::Validation(format!("{label} file does not exist: {}", path.display()))
+    })?;
+    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+        return Err(KanalCastError::Validation(format!(
+            "Refusing symlink or non-file for {label}."
+        )));
+    }
+    if is_path_inside_data_dir(path) {
+        return Err(KanalCastError::Validation(format!(
+            "Refusing to read {label} inside KanalCast config directory."
+        )));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|a| *a == ext) {
+        return Err(KanalCastError::Validation(format!(
+            "Unsupported {label} file extension '.{ext}'."
+        )));
+    }
+    Ok(())
+}
+
+fn status_rank(st: JobStatus) -> u8 {
+    match st {
+        JobStatus::Draft => 0,
+        JobStatus::ScheduledQueue => 1,
+        JobStatus::Publishing => 2,
+        JobStatus::Failed => 3,
+        JobStatus::ScheduledNative | JobStatus::Published | JobStatus::Cancelled => 4,
+    }
+}
+
+/// Reconciles local SQLite jobs with the remote Cloudflare R2 queue so Desktop and
+/// GitHub Actions Cron never overwrite each other's published/cancelled status or double-publish.
+pub fn merge_job_lists(
+    local: Vec<ScheduledJob>,
+    remote: Vec<ScheduledJob>,
+    deleted_ids: &[&str],
+) -> Vec<ScheduledJob> {
+    let deleted: HashSet<&str> = deleted_ids.iter().copied().collect();
+    let mut merged: HashMap<String, ScheduledJob> = HashMap::new();
+
+    for job in local {
+        if !deleted.contains(job.id.as_str()) {
+            merged.insert(job.id.clone(), job);
+        }
+    }
+
+    for mut rjob in remote {
+        if deleted.contains(rjob.id.as_str()) || validate_job_id(&rjob.id).is_err() {
+            continue;
+        }
+        if let Some(ref key) = rjob.r2_object_key {
+            if validate_r2_media_key(key).is_err() {
+                rjob.r2_object_key = None;
+            }
+        }
+        rjob.release_url = rjob
+            .release_url
+            .as_deref()
+            .and_then(sanitize_release_url);
+        match merged.get(&rjob.id) {
+            None => {
+                merged.insert(rjob.id.clone(), rjob);
+            }
+            Some(ljob) => {
+                let r_rank = status_rank(rjob.status);
+                let l_rank = status_rank(ljob.status);
+                let take_remote = if r_rank != l_rank {
+                    // Never revert a terminal status (Published / ScheduledNative / Cancelled)
+                    // back to ScheduledQueue, regardless of clock skew.
+                    r_rank > l_rank
+                } else {
+                    rjob.updated_at > ljob.updated_at
+                };
+                if take_remote {
+                    merged.insert(rjob.id.clone(), rjob);
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<ScheduledJob> = merged.into_values().collect();
+    out.sort_by_key(|j| j.scheduled_for);
+    out
+}
+
+/// Pulls remote R2 queue, reconciles with local SQLite, persists remote updates locally, and pushes merged state.
+pub async fn sync_queue_with_r2(
+    db: &Database,
+    cfg: &AppConfig,
+    deleted_ids: &[&str],
+) -> Result<()> {
+    let Ok(r2) = R2Client::from_config(cfg) else {
+        return Ok(());
+    };
+    let remote = r2.pull_queue().await.unwrap_or_default();
+    let local = db.list_jobs(None)?;
+    let merged = merge_job_lists(local, remote, deleted_ids);
+    for job in &merged {
+        let _ = db.upsert_job(job);
+    }
+    r2.push_queue(&merged).await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleRequest {
+    pub project_id: Option<String>,
+    pub local_video_path: String,
+    pub scheduled_for: DateTime<Utc>,
+    pub payload: PlatformPayload,
+    /// When true, forces GitHub Actions R2 queue even if platform supports native scheduling.
+    pub force_queue: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueueRunSummary {
+    pub checked: usize,
+    pub published: usize,
+    pub failed: usize,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyticsSyncSummary {
+    pub synced_count: usize,
+    pub per_platform: Vec<(String, usize, Option<String>)>,
+}
+
+fn payload_needs_video(payload: &PlatformPayload) -> bool {
+    !matches!(payload, PlatformPayload::Threads(th) if !th.attach_video)
+}
+
+/// Schedules or immediately publishes a job across YouTube, Instagram, TikTok, Facebook, or Threads.
+/// - YouTube & Facebook dispatch natively when possible (so your PC can shut down immediately).
+/// - Threads text-only posts require zero Cloudflare R2 for immediate publish.
+/// - Future Instagram, TikTok, and Threads jobs stage media (when attached) into Cloudflare R2
+///   and sync the encrypted queue for GitHub Actions cron execution.
+pub async fn schedule_job(
+    db: &Database,
+    cfg: &AppConfig,
+    req: ScheduleRequest,
+) -> Result<ScheduledJob> {
+    let now = Utc::now();
+    let platform = req.payload.platform();
+    let is_future = req.scheduled_for > now + chrono::Duration::minutes(2);
+    let needs_video = payload_needs_video(&req.payload);
+
+    let local_video_path = if req.local_video_path.trim().is_empty() {
+        None
+    } else {
+        Some(req.local_video_path.clone())
+    };
+
+    let mut job = ScheduledJob {
+        id: Uuid::new_v4().to_string(),
+        project_id: req.project_id,
+        platform,
+        status: JobStatus::Draft,
+        scheduled_for: req.scheduled_for,
+        local_video_path,
+        r2_object_key: None,
+        remote_video_url: None,
+        payload: req.payload,
+        remote_post_id: None,
+        release_url: None,
+        error_message: None,
+        attempts: 0,
+        created_at: now,
+        updated_at: now,
+    };
+
+    // Case 1: Immediate publish OR native platform scheduling (YouTube / Facebook)
+    let use_native_now = !req.force_queue && (!is_future || platform.supports_native_schedule());
+    if use_native_now {
+        if is_future {
+            match &mut job.payload {
+                PlatformPayload::Youtube(ref mut yt) => yt.publish_at = Some(job.scheduled_for),
+                PlatformPayload::Facebook(ref mut fb) => {
+                    fb.scheduled_publish_time = Some(job.scheduled_for)
+                }
+                _ => {}
+            }
+        }
+
+        job.status = JobStatus::Publishing;
+        job.updated_at = Utc::now();
+        db.upsert_job(&job)?;
+
+        match execute_job_publish(cfg, &mut job, false).await {
+            Ok(outcome) => {
+                job.remote_post_id = Some(outcome.remote_post_id);
+                job.release_url = sanitize_release_url(&outcome.release_url);
+                job.status = if outcome.native_scheduled {
+                    JobStatus::ScheduledNative
+                } else {
+                    JobStatus::Published
+                };
+                if !outcome.notes.is_empty() {
+                    job.error_message = Some(sanitize_error_text(&outcome.notes.join(" | "), 400));
+                }
+                cleanup_r2_if_any(cfg, &mut job).await;
+                job.updated_at = Utc::now();
+                db.upsert_job(&job)?;
+                return Ok(job);
+            }
+            Err(err) => {
+                job.status = JobStatus::Failed;
+                job.attempts += 1;
+                job.error_message = Some(sanitize_error_text(&err.to_string(), 350));
+                job.updated_at = Utc::now();
+                db.upsert_job(&job)?;
+                return Err(err);
+            }
+        }
+    }
+
+    // Case 2: Future non-native job (Instagram Reels / TikTok / Threads / forced queue) -> stage media + queue
+    if needs_video {
+        let local_path = Path::new(&req.local_video_path);
+        validate_local_asset_path(local_path, &["mp4", "mov", "mkv", "webm"], "scheduled video")?;
+
+        if let Ok(r2) = R2Client::from_config(cfg) {
+            let key = format!("_media/{}.mp4", job.id);
+            r2.upload_media_file(local_path, &key).await?;
+            job.r2_object_key = Some(key);
+            job.remote_video_url = None;
+        }
+    }
+
+    job.status = JobStatus::ScheduledQueue;
+    job.updated_at = Utc::now();
+    db.upsert_job(&job)?;
+
+    // Reconcile & push full active queue to R2 if configured so GitHub Actions cron picks it up safely.
+    if let Err(err) = sync_queue_with_r2(db, cfg, &[]).await {
+        // Avoid leaking orphaned media in R2 if queue push failed.
+        cleanup_r2_if_any(cfg, &mut job).await;
+        let _ = db.upsert_job(&job);
+        return Err(err);
+    }
+
+    Ok(job)
+}
+
+/// Executes all due `ScheduledQueue` jobs.
+/// When `remote_r2_queue` is true (GitHub Actions cron), reads and writes queue state directly
+/// from the encrypted private Cloudflare R2 queue blob with zero files committed to git.
+pub async fn run_due_queue(
+    db: Option<&Database>,
+    cfg: &AppConfig,
+    remote_r2_queue: bool,
+) -> Result<QueueRunSummary> {
+    run_due_queue_with_options(db, cfg, remote_r2_queue, false).await
+}
+
+/// Executes all due `ScheduledQueue` jobs with optional fail-closed queue encryption enforcement.
+pub async fn run_due_queue_with_options(
+    db: Option<&Database>,
+    cfg: &AppConfig,
+    remote_r2_queue: bool,
+    require_encryption: bool,
+) -> Result<QueueRunSummary> {
+    let now = Utc::now();
+    let mut notes = Vec::new();
+    let mut published = 0usize;
+    let mut failed = 0usize;
+
+    let mut jobs = if remote_r2_queue {
+        let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
+        r2.pull_queue().await?
+    } else if let Some(database) = db {
+        database.list_jobs(None)?
+    } else {
+        Vec::new()
+    };
+
+    let mut checked = 0usize;
+    let mut mutated = false;
+
+    for job in jobs.iter_mut() {
+        if job.status != JobStatus::ScheduledQueue || job.scheduled_for > now {
+            continue;
+        }
+        if validate_job_id(&job.id).is_err() {
+            continue;
+        }
+        checked += 1;
+        mutated = true;
+        job.status = JobStatus::Publishing;
+        job.attempts += 1;
+        job.updated_at = Utc::now();
+
+        match execute_job_publish(cfg, job, remote_r2_queue).await {
+            Ok(outcome) => {
+                job.remote_post_id = Some(outcome.remote_post_id);
+                let safe_url = sanitize_release_url(&outcome.release_url);
+                job.release_url = safe_url.clone();
+                job.status = if outcome.native_scheduled {
+                    JobStatus::ScheduledNative
+                } else {
+                    JobStatus::Published
+                };
+                job.error_message = if outcome.notes.is_empty() {
+                    None
+                } else {
+                    Some(sanitize_error_text(&outcome.notes.join(" | "), 400))
+                };
+                job.updated_at = Utc::now();
+                cleanup_r2_if_any(cfg, job).await;
+                published += 1;
+                notes.push(format!(
+                    "[OK] {} ({}) -> {}",
+                    job.platform,
+                    job.id,
+                    safe_url.as_deref().unwrap_or("-")
+                ));
+            }
+            Err(err) => {
+                let safe_err = sanitize_error_text(&err.to_string(), 350);
+                job.error_message = Some(safe_err.clone());
+                job.status = if job.attempts >= 3 {
+                    JobStatus::Failed
+                } else {
+                    JobStatus::ScheduledQueue
+                };
+                job.updated_at = Utc::now();
+                failed += 1;
+                notes.push(format!(
+                    "[ERR] {} ({}) attempt {}: {}",
+                    job.platform, job.id, job.attempts, safe_err
+                ));
+            }
+        }
+
+        if let Some(database) = db {
+            let _ = database.upsert_job(job);
+        }
+    }
+
+    if mutated {
+        if remote_r2_queue {
+            let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
+            r2.push_queue(&jobs).await?;
+        } else if let Some(database) = db {
+            let _ = sync_queue_with_r2(database, cfg, &[]).await;
+        }
+    }
+
+    Ok(QueueRunSummary {
+        checked,
+        published,
+        failed,
+        notes,
+    })
+}
+
+/// Reschedules a queued, failed, or draft job to a new timestamp and syncs R2 queue cleanly.
+pub async fn reschedule_job(
+    db: &Database,
+    cfg: &AppConfig,
+    job_id: &str,
+    new_scheduled_for: DateTime<Utc>,
+) -> Result<ScheduledJob> {
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
+
+    if matches!(job.status, JobStatus::Published | JobStatus::Publishing) {
+        return Err(KanalCastError::Validation(
+            "Cannot reschedule a job that is already published or currently publishing.".into(),
+        ));
+    }
+    if job.status == JobStatus::ScheduledNative {
+        return Err(KanalCastError::Validation(
+            "Native-scheduled YouTube/Facebook jobs must be edited in YouTube Studio / Meta Business Suite."
+                .into(),
+        ));
+    }
+
+    job.scheduled_for = new_scheduled_for;
+    job.status = JobStatus::ScheduledQueue;
+    job.error_message = None;
+    job.updated_at = Utc::now();
+    db.upsert_job(&job)?;
+    sync_queue_with_r2(db, cfg, &[]).await?;
+    Ok(job)
+}
+
+/// Immediately retries a failed or draft job, updating SQLite and syncing R2 if configured.
+pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<ScheduledJob> {
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
+    job.status = JobStatus::Publishing;
+    job.error_message = None;
+    job.attempts += 1;
+    job.updated_at = Utc::now();
+    db.upsert_job(&job)?;
+
+    match execute_job_publish(cfg, &mut job, false).await {
+        Ok(outcome) => {
+            job.remote_post_id = Some(outcome.remote_post_id);
+            job.release_url = sanitize_release_url(&outcome.release_url);
+            job.status = if outcome.native_scheduled {
+                JobStatus::ScheduledNative
+            } else {
+                JobStatus::Published
+            };
+            if !outcome.notes.is_empty() {
+                job.error_message = Some(sanitize_error_text(&outcome.notes.join(" | "), 400));
+            }
+            cleanup_r2_if_any(cfg, &mut job).await;
+            job.updated_at = Utc::now();
+            db.upsert_job(&job)?;
+            let _ = sync_queue_with_r2(db, cfg, &[]).await;
+            Ok(job)
+        }
+        Err(err) => {
+            job.status = JobStatus::Failed;
+            job.error_message = Some(sanitize_error_text(&err.to_string(), 350));
+            job.updated_at = Utc::now();
+            db.upsert_job(&job)?;
+            Err(err)
+        }
+    }
+}
+
+async fn execute_job_publish(
+    cfg: &AppConfig,
+    job: &mut ScheduledJob,
+    remote_r2_queue: bool,
+) -> Result<PublishOutcome> {
+    let mut payload = job.payload.clone();
+    // In remote CI mode, never allow a remote queue entry to read arbitrary local disk paths.
+    if remote_r2_queue {
+        if let PlatformPayload::Youtube(ref mut yt) = payload {
+            yt.thumbnail_path = None;
+            yt.caption_srt_path = None;
+        }
+    } else if let PlatformPayload::Youtube(ref yt) = payload {
+        if let Some(ref thumb) = yt.thumbnail_path {
+            validate_local_asset_path(
+                Path::new(thumb),
+                &["jpg", "jpeg", "png", "webp"],
+                "YouTube thumbnail",
+            )?;
+        }
+        if let Some(ref srt) = yt.caption_srt_path {
+            validate_local_asset_path(Path::new(srt), &["srt", "vtt"], "YouTube caption")?;
+        }
+    }
+
+    match &payload {
+        PlatformPayload::Youtube(yt_opts) => {
+            let client = YoutubeClient::from_config(cfg)?;
+            if !remote_r2_queue {
+                if let Some(ref local) = job.local_video_path {
+                    let p = Path::new(local);
+                    if p.exists() {
+                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                        return client.upload_video(p, yt_opts).await;
+                    }
+                }
+            }
+            // Headless CI runner: stream from private R2 via SigV4 authenticated GET
+            let tmp = download_r2_to_temp(cfg, job).await?;
+            let res = client.upload_video(&tmp, yt_opts).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            res
+        }
+        PlatformPayload::Instagram(ig_opts) => {
+            let client = MetaClient::from_config(cfg)?;
+            if !remote_r2_queue {
+                if let Some(ref local) = job.local_video_path {
+                    let p = Path::new(local);
+                    if p.exists() {
+                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                        return client
+                            .publish_instagram_reel(MediaSource::LocalFile(p), ig_opts)
+                            .await;
+                    }
+                }
+            }
+            // Headless CI runner: stream from private R2 via SigV4 -> direct binary upload to rupload.facebook.com
+            let tmp = download_r2_to_temp(cfg, job).await?;
+            let res = client
+                .publish_instagram_reel(MediaSource::LocalFile(&tmp), ig_opts)
+                .await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            res
+        }
+        PlatformPayload::Facebook(fb_opts) => {
+            let client = MetaClient::from_config(cfg)?;
+            if !remote_r2_queue {
+                if let Some(ref local) = job.local_video_path {
+                    let p = Path::new(local);
+                    if p.exists() {
+                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                        return client
+                            .publish_facebook_video(MediaSource::LocalFile(p), fb_opts)
+                            .await;
+                    }
+                }
+            }
+            // Headless CI runner: stream from private R2 via SigV4 -> direct binary upload to Meta Graph
+            let tmp = download_r2_to_temp(cfg, job).await?;
+            let res = client
+                .publish_facebook_video(MediaSource::LocalFile(&tmp), fb_opts)
+                .await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            res
+        }
+        PlatformPayload::Tiktok(tt_opts) => {
+            let client = TiktokClient::from_env_or_store()?;
+            if !remote_r2_queue {
+                if let Some(ref local) = job.local_video_path {
+                    let p = Path::new(local);
+                    if p.exists() {
+                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                        return client.upload_video_file(p, tt_opts).await;
+                    }
+                }
+            }
+            // Headless CI runner: pull bytes from private R2 via SigV4 and upload via TikTok chunked FILE_UPLOAD
+            let bytes = fetch_r2_bytes(cfg, job).await?;
+            client.upload_video_bytes(&bytes, tt_opts).await
+        }
+        PlatformPayload::Threads(th_opts) => {
+            let client = ThreadsClient::from_config(cfg)?;
+            if th_opts.attach_video {
+                // Threads API requires an HTTPS video_url: mint a fresh short-lived Presigned GET URL right at publish time.
+                let presigned_url = ensure_r2_presigned_url(cfg, job, remote_r2_queue).await?;
+                client.publish_post(Some(&presigned_url), th_opts).await
+            } else {
+                client.publish_post(None, th_opts).await
+            }
+        }
+    }
+}
+
+async fn ensure_r2_presigned_url(
+    cfg: &AppConfig,
+    job: &mut ScheduledJob,
+    remote_r2_queue: bool,
+) -> Result<String> {
+    let r2 = R2Client::from_config(cfg)?;
+    let key = if let Some(ref existing) = job.r2_object_key {
+        validate_r2_media_key(existing)?;
+        existing.clone()
+    } else if remote_r2_queue {
+        return Err(KanalCastError::Storage(
+            "Remote Threads video job is missing a staged R2 media object key.".into(),
+        ));
+    } else {
+        let local = job.local_video_path.as_deref().ok_or_else(|| {
+            KanalCastError::Validation("No local or R2 video object available for this job.".into())
+        })?;
+        let local_path = Path::new(local);
+        validate_local_asset_path(local_path, &["mp4", "mov", "mkv", "webm"], "Threads video")?;
+        validate_job_id(&job.id)?;
+        let new_key = format!("_media/{}.mp4", job.id);
+        r2.upload_media_file(local_path, &new_key).await?;
+        job.r2_object_key = Some(new_key.clone());
+        new_key
+    };
+    Ok(r2.presign_get_url(&key, DEFAULT_PRESIGN_EXPIRES_SECS, Some("video/mp4")))
+}
+
+async fn fetch_r2_bytes(cfg: &AppConfig, job: &ScheduledJob) -> Result<Vec<u8>> {
+    let key = job.r2_object_key.as_deref().ok_or_else(|| {
+        KanalCastError::Storage(
+            "Could not locate media bytes locally or in private Cloudflare R2 bucket.".into(),
+        )
+    })?;
+    validate_r2_media_key(key)?;
+    let r2 = R2Client::from_config(cfg)?;
+    r2.get_bytes(key).await?.ok_or_else(|| {
+        KanalCastError::Storage(format!(
+            "Staged media object '{key}' was not found in Cloudflare R2."
+        ))
+    })
+}
+
+async fn download_r2_to_temp(cfg: &AppConfig, job: &ScheduledJob) -> Result<std::path::PathBuf> {
+    let key = job.r2_object_key.as_deref().ok_or_else(|| {
+        KanalCastError::Storage("No staged R2 object key found for headless upload.".into())
+    })?;
+    validate_r2_media_key(key)?;
+    let r2 = R2Client::from_config(cfg)?;
+    // Always generate a fresh random UUID filename inside `%TEMP%/kanalcast` (never interpolate job.id).
+    let tmp = kanalcast_temp_dir().join(format!("kanalcast_{}.mp4", Uuid::new_v4()));
+    r2.download_to_file(key, &tmp).await?;
+    Ok(tmp)
+}
+
+async fn cleanup_r2_if_any(cfg: &AppConfig, job: &mut ScheduledJob) {
+    if let Some(key) = job.r2_object_key.take() {
+        if validate_r2_media_key(&key).is_ok() {
+            if let Ok(r2) = R2Client::from_config(cfg) {
+                let _ = r2.delete_object(&key).await;
+            }
+        }
+        job.remote_video_url = None;
+    }
+}
+
+/// Syncs analytics concurrently across all configured platforms, stores snapshots in local SQLite (if given),
+/// and optionally mirrors encrypted snapshots to Cloudflare R2 for cross-device / CI parity.
+pub async fn sync_all_analytics(
+    db: Option<&Database>,
+    cfg: &AppConfig,
+    push_r2: bool,
+) -> Result<AnalyticsSyncSummary> {
+    sync_all_analytics_with_options(db, cfg, push_r2, false).await
+}
+
+pub async fn sync_all_analytics_with_options(
+    db: Option<&Database>,
+    cfg: &AppConfig,
+    push_r2: bool,
+    require_encryption: bool,
+) -> Result<AnalyticsSyncSummary> {
+    if push_r2 && require_encryption {
+        // Fail closed upfront in CI before running network calls if KANALCAST_QUEUE_KEY is missing.
+        let _ = R2Client::from_config_with_options(cfg, true)?;
+    }
+    let yt_fut = async {
+        match YoutubeClient::from_config(cfg) {
+            Ok(yt) => {
+                let region = if cfg.trend_default_region.trim().is_empty() {
+                    "ID"
+                } else {
+                    cfg.trend_default_region.trim()
+                };
+                let (sync_res, trend_res) = tokio::join!(
+                    yt.sync_analytics(20),
+                    yt.fetch_trending_videos(region, None, 30)
+                );
+                let sync_tuple = match sync_res {
+                    Ok(snaps) => (Platform::Youtube.as_str().to_string(), snaps, None),
+                    Err(e) => (Platform::Youtube.as_str().to_string(), Vec::new(), Some(e.to_string())),
+                };
+                let pulse = trend_res.ok().filter(|v| !v.is_empty()).map(|videos| {
+                    YoutubeTrendingPulse {
+                        region_code: region.to_uppercase(),
+                        fetched_at: Utc::now(),
+                        samples: videos
+                            .into_iter()
+                            .map(|v| YoutubeTrendingSample {
+                                published_at: v.published_at,
+                                views_per_hour: v.views_per_hour,
+                            })
+                            .collect(),
+                    }
+                });
+                (sync_tuple, pulse)
+            }
+            Err(e) => (
+                (Platform::Youtube.as_str().to_string(), Vec::new(), Some(e.to_string())),
+                None,
+            ),
+        }
+    };
+
+    let meta_fut = async {
+        match MetaClient::from_config(cfg) {
+            Ok(meta) => {
+                let (ig_res, fb_res, ig_online_res) = tokio::join!(
+                    meta.sync_instagram_analytics(20),
+                    meta.sync_facebook_analytics(20),
+                    meta.fetch_instagram_online_followers()
+                );
+                let ig = match ig_res {
+                    Ok(snaps) => (Platform::Instagram.as_str().to_string(), snaps, None),
+                    Err(e) => (Platform::Instagram.as_str().to_string(), Vec::new(), Some(e.to_string())),
+                };
+                let fb = match fb_res {
+                    Ok(snaps) => (Platform::Facebook.as_str().to_string(), snaps, None),
+                    Err(e) => (Platform::Facebook.as_str().to_string(), Vec::new(), Some(e.to_string())),
+                };
+                let ig_online = ig_online_res.ok().filter(|v| v.len() == 24);
+                (ig, fb, ig_online)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                (
+                    (Platform::Instagram.as_str().to_string(), Vec::new(), Some(msg.clone())),
+                    (Platform::Facebook.as_str().to_string(), Vec::new(), Some(msg)),
+                    None,
+                )
+            }
+        }
+    };
+
+    let tt_fut = async {
+        match TiktokClient::from_env_or_store() {
+            Ok(tt) => match tt.sync_analytics(20).await {
+                Ok(snaps) => (Platform::Tiktok.as_str().to_string(), snaps, None),
+                Err(e) => (Platform::Tiktok.as_str().to_string(), Vec::new(), Some(e.to_string())),
+            },
+            Err(e) => (Platform::Tiktok.as_str().to_string(), Vec::new(), Some(e.to_string())),
+        }
+    };
+
+    let th_fut = async {
+        match ThreadsClient::from_config(cfg) {
+            Ok(th) => match th.sync_analytics(20).await {
+                Ok(snaps) => (Platform::Threads.as_str().to_string(), snaps, None),
+                Err(e) => (Platform::Threads.as_str().to_string(), Vec::new(), Some(e.to_string())),
+            },
+            Err(e) => (Platform::Threads.as_str().to_string(), Vec::new(), Some(e.to_string())),
+        }
+    };
+
+    let ((yt_res, yt_pulse), (ig_res, fb_res, ig_online), tt_res, th_res) =
+        tokio::join!(yt_fut, meta_fut, tt_fut, th_fut);
+
+    let mut all_snaps: Vec<VideoMetricSnapshot> = Vec::new();
+    let mut per_platform = Vec::with_capacity(5);
+    for (plat, snaps, err) in [yt_res, ig_res, fb_res, tt_res, th_res] {
+        per_platform.push((
+            plat,
+            snaps.len(),
+            err.map(|e| sanitize_error_text(&e, 280)),
+        ));
+        all_snaps.extend(snaps);
+    }
+
+    if let Some(database) = db {
+        for snap in &all_snaps {
+            database.upsert_metric(snap)?;
+        }
+        if let Some(online_hours) = ig_online {
+            if let Ok(json) = serde_json::to_string(&online_hours) {
+                let _ = database.upsert_insight_cache("instagram_online_followers", &json);
+            }
+        }
+        if let Some(pulse) = yt_pulse {
+            if let Ok(json) = serde_json::to_string(&pulse) {
+                let _ = database.upsert_insight_cache("youtube_trending_pulse", &json);
+            }
+        }
+    }
+
+    if push_r2 && !all_snaps.is_empty() {
+        if require_encryption {
+            let r2 = R2Client::from_config_with_options(cfg, true)?;
+            r2.push_analytics(&all_snaps).await?;
+        } else if let Ok(r2) = R2Client::from_config(cfg) {
+            r2.push_analytics(&all_snaps).await?;
+        }
+    }
+
+    Ok(AnalyticsSyncSummary {
+        synced_count: all_snaps.len(),
+        per_platform,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::ThreadsOptions;
+
+    #[test]
+    fn merge_job_lists_preserves_terminal_remote_status() {
+        let now = Utc::now();
+        let make = |status: JobStatus, updated_offset_secs: i64| ScheduledJob {
+            id: "j1".into(),
+            project_id: None,
+            platform: Platform::Threads,
+            status,
+            scheduled_for: now,
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Threads(ThreadsOptions {
+                text: "Halo".into(),
+                attach_video: false,
+                topic_tag: None,
+                reply_control: "everyone".into(),
+                extra_posts: vec![],
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            attempts: 0,
+            created_at: now,
+            updated_at: now + chrono::Duration::seconds(updated_offset_secs),
+        };
+
+        let local = vec![make(JobStatus::ScheduledQueue, 10)];
+        let remote = vec![make(JobStatus::Published, 5)];
+        let merged = merge_job_lists(local, remote, &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].status, JobStatus::Published);
+
+        let after_delete = merge_job_lists(vec![make(JobStatus::Failed, 0)], vec![make(JobStatus::Failed, 0)], &["j1"]);
+        assert!(after_delete.is_empty());
+    }
+
+    #[test]
+    fn r2_media_key_and_release_url_validators_block_abuse() {
+        assert!(validate_r2_media_key("_media/job_1-clip.mp4").is_ok());
+        assert!(validate_r2_media_key("_kanalcast/queue.bin").is_err());
+        assert!(validate_r2_media_key("_media/../_kanalcast/queue.bin").is_err());
+        assert!(validate_r2_media_key("_media/nested/clip.mp4").is_err());
+
+        assert_eq!(
+            sanitize_release_url("https://youtu.be/dQw4w9WgXcQ").as_deref(),
+            Some("https://youtu.be/dQw4w9WgXcQ")
+        );
+        assert_eq!(sanitize_release_url("javascript:alert(1)"), None);
+        assert_eq!(sanitize_release_url("file:///C:/Windows/win.ini"), None);
+    }
+}
