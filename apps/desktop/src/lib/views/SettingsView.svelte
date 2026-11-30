@@ -39,7 +39,9 @@
   }: Props = $props();
 
   let draft = $state<AppConfig | null>(null);
+  let lastSyncedConfig = $state.raw<AppConfig | null>(null);
   let lastSyncedJson = $state('');
+  let whisperViewMode = $state<'offline' | 'online'>('offline');
   let secretKey = $state('YOUTUBE_CLIENT_ID');
   let secretValue = $state('');
   let inlineSecrets = $state<Record<string, string>>({});
@@ -243,7 +245,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
       const nextJson = JSON.stringify(normalized);
       if (nextJson !== lastSyncedJson) {
         draft = normalized;
+        lastSyncedConfig = { ...normalized };
         lastSyncedJson = nextJson;
+        whisperViewMode = normalized.whisper_mode === 'online' ? 'online' : 'offline';
         ytCatCustomMode = !ytCategoryIdSet.has(normalized.youtube_default_category_id.trim());
         httpsRedirectUri = normalized.oauth_https_redirect_uri ?? '';
       }
@@ -272,6 +276,71 @@ gh secret set KANALCAST_QUEUE_KEY`;
   let hasUnsavedChanges = $derived(
     draft !== null && lastSyncedJson !== '' && JSON.stringify(draft) !== lastSyncedJson,
   );
+
+  let activeWhisperMode = $derived<'offline' | 'online'>(
+    draft?.whisper_mode === 'online' ? 'online' : 'offline',
+  );
+
+  const tabFieldGroups: Record<SettingsSubTab, (keyof AppConfig)[]> = {
+    accounts: [
+      'oauth_https_redirect_uri',
+      'tiktok_post_mode',
+      'youtube_audit_locked_private',
+      'youtube_advanced_features_enabled',
+    ],
+    ai: [
+      'llm_provider',
+      'llm_base_url',
+      'llm_model',
+      'whisper_mode',
+      'whisper_base_url',
+      'whisper_model',
+      'whisper_offline_model',
+    ],
+    brand: [
+      'default_language',
+      'youtube_default_category_id',
+      'trend_default_region',
+      'brand_youtube_footer',
+      'brand_default_tags',
+      'brand_short_cta',
+      'brand_ai_instructions',
+    ],
+    advanced: [
+      'ffmpeg_bin',
+      'ffprobe_bin',
+      'timezone',
+      'meta_page_id',
+      'meta_ig_user_id',
+      'threads_user_id',
+      'tiktok_open_id',
+      'r2_account_id',
+      'r2_bucket',
+    ],
+  };
+
+  let dirtySubTabs = $derived.by(() => {
+    const dirty = new Set<SettingsSubTab>();
+    if (!draft || !lastSyncedConfig) return dirty;
+    for (const [tab, fields] of Object.entries(tabFieldGroups) as [
+      SettingsSubTab,
+      (keyof AppConfig)[],
+    ][]) {
+      if (fields.some((k) => draft![k] !== lastSyncedConfig![k])) {
+        dirty.add(tab);
+      }
+    }
+    return dirty;
+  });
+
+  let dirtyTabsLabel = $derived.by(() => {
+    const names: string[] = [];
+    if (dirtySubTabs.has('accounts')) names.push(i18n.t.settings.tabAccounts);
+    if (dirtySubTabs.has('ai')) names.push(i18n.t.settings.tabAiWhisper);
+    if (dirtySubTabs.has('brand')) names.push(i18n.t.settings.tabBrand);
+    if (dirtySubTabs.has('advanced')) names.push(i18n.t.settings.tabAdvanced);
+    return names.join(', ');
+  });
 
   let savedSecretSet = $derived(new Set(status?.saved_secret_keys ?? []));
 
@@ -397,7 +466,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
     if (!status?.config) return;
     const restored = normalizeConfig(status.config);
     draft = restored;
+    lastSyncedConfig = { ...restored };
     lastSyncedJson = JSON.stringify(restored);
+    whisperViewMode = restored.whisper_mode === 'online' ? 'online' : 'offline';
     ytCatCustomMode = !ytCategoryIdSet.has(restored.youtube_default_category_id.trim());
     httpsRedirectUri = restored.oauth_https_redirect_uri ?? '';
   }
@@ -413,7 +484,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
     try {
       const saved = normalizeConfig(await api.saveConfig({ ...draft, ui_language: i18n.locale }));
       draft = saved;
+      lastSyncedConfig = { ...saved };
       lastSyncedJson = JSON.stringify(saved);
+      whisperViewMode = saved.whisper_mode === 'online' ? 'online' : 'offline';
       await onRefresh();
       msg = { kind: 'ok', text: i18n.t.settings.configSavedMsg };
       return true;
@@ -760,7 +833,13 @@ gh secret set KANALCAST_QUEUE_KEY`;
         onclick={() => onSubTabChange(t.id)}
       >
         <span>{t.label()}</span>
-        {#if t.id === 'ai' && status?.whisper_status?.ready}
+        {#if dirtySubTabs.has(t.id)}
+          <span
+            class="subtab-dirty-dot"
+            title={i18n.t.settings.unsavedBadge}
+            aria-label={i18n.t.settings.unsavedBadge}
+          ></span>
+        {:else if t.id === 'ai' && status?.whisper_status?.ready}
           <span class="subtab-dot" aria-hidden="true"></span>
         {/if}
       </button>
@@ -1289,27 +1368,54 @@ gh secret set KANALCAST_QUEUE_KEY`;
           <div class="mode-switch" role="group" aria-label={i18n.t.settings.whisperCardTitle}>
             <button
               type="button"
-              class="mode-opt {draft.whisper_mode !== 'online' ? 'active' : ''}"
-              aria-pressed={draft.whisper_mode !== 'online'}
+              class="mode-opt {whisperViewMode === 'offline' ? 'active' : ''}"
+              aria-pressed={whisperViewMode === 'offline'}
               onclick={() => {
-                if (draft) draft.whisper_mode = 'offline';
+                whisperViewMode = 'offline';
               }}
             >
-              {i18n.t.settings.whisperModeOffline}
+              <span>{i18n.t.settings.whisperModeOffline}</span>
+              {#if activeWhisperMode === 'offline'}
+                <span class="mode-active-pill">{i18n.t.settings.whisperActiveBadge}</span>
+              {/if}
             </button>
             <button
               type="button"
-              class="mode-opt {draft.whisper_mode === 'online' ? 'active' : ''}"
-              aria-pressed={draft.whisper_mode === 'online'}
+              class="mode-opt {whisperViewMode === 'online' ? 'active' : ''}"
+              aria-pressed={whisperViewMode === 'online'}
               onclick={() => {
-                if (draft) draft.whisper_mode = 'online';
+                whisperViewMode = 'online';
               }}
             >
-              {i18n.t.settings.whisperModeOnline}
+              <span>{i18n.t.settings.whisperModeOnline}</span>
+              {#if activeWhisperMode === 'online'}
+                <span class="mode-active-pill">{i18n.t.settings.whisperActiveBadge}</span>
+              {/if}
             </button>
           </div>
 
-          {#if draft.whisper_mode !== 'online'}
+          {#if whisperViewMode !== activeWhisperMode}
+            <div class="whisper-mode-hint" role="status">
+              <span>
+                {whisperViewMode === 'online'
+                  ? i18n.t.settings.whisperInactiveOnlineNote
+                  : i18n.t.settings.whisperInactiveOfflineNote}
+              </span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                onclick={() => {
+                  if (draft) draft.whisper_mode = whisperViewMode;
+                }}
+              >
+                {whisperViewMode === 'online'
+                  ? i18n.t.settings.whisperUseOnlineBtn
+                  : i18n.t.settings.whisperUseOfflineBtn}
+              </button>
+            </div>
+          {/if}
+
+          {#if whisperViewMode !== 'online'}
             <p class="sub-note">{i18n.t.settings.whisperOfflineNote}</p>
 
             <div>
@@ -1433,6 +1539,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
                     class="chip-btn {draft.whisper_base_url === wp.baseUrl ? 'active' : ''}"
                     onclick={() => {
                       if (!draft) return;
+                      draft.whisper_mode = 'online';
                       draft.whisper_base_url = wp.baseUrl;
                       draft.whisper_model = wp.model;
                     }}
@@ -1451,6 +1558,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 id="cfg-whisper-base"
                 class="input mono"
                 bind:value={draft.whisper_base_url}
+                oninput={() => {
+                  if (draft && draft.whisper_base_url?.trim()) {
+                    draft.whisper_mode = 'online';
+                  }
+                }}
                 placeholder={i18n.t.settings.whisperBaseUrlPlaceholder}
               />
             </div>
@@ -1481,7 +1593,12 @@ gh secret set KANALCAST_QUEUE_KEY`;
               fetchLabel={i18n.t.settings.whisperFetchModelsBtn}
               maxVisible={10}
               onValueChange={(val) => {
-                if (draft) draft.whisper_model = val;
+                if (draft) {
+                  draft.whisper_model = val;
+                  if (val.trim()) {
+                    draft.whisper_mode = 'online';
+                  }
+                }
               }}
               onFetch={() => void handleFetchWhisperModels()}
             />
@@ -1807,7 +1924,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
     <div class="sticky-save-bar" role="region" aria-label={i18n.t.settings.unsavedBadge}>
       <div class="sticky-save-left">
         <span class="tag tag-amber">{i18n.t.settings.unsavedBadge}</span>
-        <span class="sticky-save-text">{i18n.t.settings.unsavedBarTitle}</span>
+        {#if dirtyTabsLabel}
+          <span class="sticky-save-text">
+            {i18n.t.settings.unsavedBarPrefix} <strong>{dirtyTabsLabel}</strong>
+          </span>
+        {/if}
       </div>
       <div class="sticky-save-actions">
         <button type="button" class="btn btn-sm btn-ghost" onclick={discardDraft} disabled={savingConfig}>
@@ -1888,6 +2009,51 @@ gh secret set KANALCAST_QUEUE_KEY`;
     border-radius: 50%;
     background: currentColor;
     opacity: 0.75;
+  }
+
+  .subtab-dirty-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    flex-shrink: 0;
+  }
+
+  .subtab-btn.active .subtab-dirty-dot {
+    background: var(--accent-ink);
+  }
+
+  .mode-active-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.16);
+    margin-left: 6px;
+  }
+
+  .mode-opt:not(.active) .mode-active-pill {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .whisper-mode-hint {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.45;
+  }
+
+  .whisper-mode-hint > span {
+    flex: 1 1 200px;
   }
 
   .panel-head-row {

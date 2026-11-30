@@ -316,7 +316,7 @@
         {#if !sidebarCollapsed}
           <div class="brand-text">
             <div class="brand-name">KanalCast</div>
-            <div class="brand-sub mono">v{status?.version ?? '0.2.2'}</div>
+            <div class="brand-sub mono">v{status?.version ?? '0.2.3'}</div>
           </div>
         {/if}
       </div>

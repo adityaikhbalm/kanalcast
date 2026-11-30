@@ -30,6 +30,7 @@
   let loading = $state(false);
   let analyzingAi = $state(false);
   let errMsg = $state<string | null>(null);
+  let failedThumbs = $state<Record<string, boolean>>({});
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   $effect(() => {
@@ -82,6 +83,7 @@
     loading = true;
     errMsg = null;
     keywordFilter = null;
+    failedThumbs = {};
     if (!isTauriRuntime()) {
       report = buildBrowserPreviewTrendRadar(region, categoryId);
       loading = false;
@@ -334,14 +336,18 @@
       {#each visibleVideos as v, idx (v.video_id)}
         <article class="panel video-card">
           <div class="video-thumb-wrap">
-            {#if v.thumbnail_url}
+            {#if v.thumbnail_url && !failedThumbs[v.video_id]}
               <img
                 src={v.thumbnail_url}
                 alt={v.title}
                 width="320"
                 height="180"
                 loading="lazy"
+                referrerpolicy="no-referrer"
                 class="video-thumb"
+                onerror={() => {
+                  failedThumbs = { ...failedThumbs, [v.video_id]: true };
+                }}
               />
             {:else}
               <div class="video-thumb-fallback">

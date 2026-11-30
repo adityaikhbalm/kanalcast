@@ -669,17 +669,26 @@ impl YoutubeClient {
                         .collect()
                 })
                 .unwrap_or_default();
-            // Official YouTube Shorts threshold is <= 180s; also recognize explicit #shorts hint.
-            let has_short_tag = title.to_ascii_lowercase().contains("#shorts")
-                || tags.iter().any(|t| t.eq_ignore_ascii_case("shorts"));
-            let is_short = (duration_sec > 0.0 && duration_sec <= 180.0) || has_short_tag;
+            // Official YouTube Shorts threshold is strictly <= 180 seconds (3 minutes).
+            // Never rely on `#shorts` tags alone because long-form/live streams often include them.
+            let is_short = duration_sec > 0.0 && duration_sec <= 180.0;
 
-            let thumbnail_url = snippet["thumbnails"]["medium"]["url"]
+            let raw_thumb = snippet["thumbnails"]["medium"]["url"]
                 .as_str()
                 .or_else(|| snippet["thumbnails"]["high"]["url"].as_str())
                 .or_else(|| snippet["thumbnails"]["default"]["url"].as_str())
-                .unwrap_or("")
-                .to_string();
+                .unwrap_or("");
+            let thumbnail_url = if crate::http::validate_https_url_hosts(
+                raw_thumb,
+                &["ytimg.com", "ggpht.com"],
+                "YouTube thumbnail URL",
+            )
+            .is_ok()
+            {
+                raw_thumb.to_string()
+            } else {
+                String::new()
+            };
 
             out.push(TrendingVideo {
                 video_id,

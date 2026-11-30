@@ -444,6 +444,7 @@ export const idMessages = {
     tabBrand: 'Brand & Channel',
     tabAdvanced: 'Lanjutan & Otomasi',
     unsavedBarTitle: 'Ada perubahan pengaturan yang belum disimpan.',
+    unsavedBarPrefix: 'Perubahan di:',
     discardBtn: 'Batalkan Perubahan',
     keySavedBadge: 'Tersimpan',
     keyNotSetBadge: 'Belum diisi',
@@ -469,6 +470,12 @@ export const idMessages = {
       'Terpisah dari AI Teks. Mendengarkan audio video menjadi subtitle .SRT presisi dan bahan bacaan AI otomatis jika tidak ada file .TXT.',
     whisperModeOffline: 'Offline Lokal (Gratis)',
     whisperModeOnline: 'Online API (Groq / OpenAI)',
+    whisperInactiveOnlineNote:
+      'Mode aktif saat ini masih Offline Lokal. Pilih preset atau isi URL di bawah untuk beralih ke Online API.',
+    whisperInactiveOfflineNote:
+      'Mode aktif saat ini masih Online API. Klik tombol di samping untuk kembali memakai Offline Lokal.',
+    whisperUseOnlineBtn: 'Pakai Mode Online',
+    whisperUseOfflineBtn: 'Pakai Mode Offline',
     whisperReadyBadge: 'Siap Dipakai',
     whisperNotReadyBadge: 'Belum Siap',
     whisperOfflineModelLabel: 'Pilih Ukuran Model Offline (Multibahasa + Indonesia)',

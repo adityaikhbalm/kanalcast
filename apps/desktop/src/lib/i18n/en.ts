@@ -454,6 +454,7 @@ export const enMessages: DeepString<Messages> = {
     tabBrand: 'Brand & Channel',
     tabAdvanced: 'Advanced & Automation',
     unsavedBarTitle: 'You have unsaved configuration changes.',
+    unsavedBarPrefix: 'Changed in:',
     discardBtn: 'Discard',
     keySavedBadge: 'Saved',
     keyNotSetBadge: 'Not set',
@@ -479,6 +480,12 @@ export const enMessages: DeepString<Messages> = {
       'Independent from Text AI. Transcribes video speech into timed .SRT subtitles and auto-feeds AI context when no .TXT script is attached.',
     whisperModeOffline: 'Local Offline (Free)',
     whisperModeOnline: 'Online API (Groq / OpenAI)',
+    whisperInactiveOnlineNote:
+      'Active mode is still Local Offline. Pick a preset or edit the fields below to switch to Online API.',
+    whisperInactiveOfflineNote:
+      'Active mode is still Online API. Click the button to switch back to Local Offline.',
+    whisperUseOnlineBtn: 'Use Online Mode',
+    whisperUseOfflineBtn: 'Use Offline Mode',
     whisperReadyBadge: 'Ready',
     whisperNotReadyBadge: 'Not Ready',
     whisperOfflineModelLabel: 'Offline Model Size (Multilingual + Indonesian)',
