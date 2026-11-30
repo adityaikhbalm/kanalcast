@@ -234,6 +234,16 @@
 
   onMount(() => {
     void refreshAll();
+    const updatePoll = setInterval(() => {
+      if (
+        isTauriRuntime() &&
+        status?.config.auto_update_enabled !== false &&
+        !updateState.availableVersion
+      ) {
+        void checkForUpdates(true);
+      }
+    }, 60 * 60 * 1000);
+    return () => clearInterval(updatePoll);
   });
 </script>
 
@@ -316,7 +326,7 @@
         {#if !sidebarCollapsed}
           <div class="brand-text">
             <div class="brand-name">KanalCast</div>
-            <div class="brand-sub mono">v{status?.version ?? '0.2.3'}</div>
+            <div class="brand-sub mono">v{status?.version ?? '0.2.4'}</div>
           </div>
         {/if}
       </div>

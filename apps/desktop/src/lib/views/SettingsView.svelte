@@ -42,6 +42,7 @@
   let lastSyncedConfig = $state.raw<AppConfig | null>(null);
   let lastSyncedJson = $state('');
   let whisperViewMode = $state<'offline' | 'online'>('offline');
+  let whisperModeManuallyChosen = $state(false);
   let secretKey = $state('YOUTUBE_CLIENT_ID');
   let secretValue = $state('');
   let inlineSecrets = $state<Record<string, string>>({});
@@ -224,9 +225,24 @@ gh secret set KANALCAST_QUEUE_KEY`;
   function normalizeConfig(cfg: AppConfig): AppConfig {
     return {
       ...cfg,
+      ffmpeg_bin: cfg.ffmpeg_bin ?? '',
+      ffprobe_bin: cfg.ffprobe_bin ?? '',
+      timezone: cfg.timezone ?? 'Asia/Jakarta',
+      default_language: cfg.default_language ?? 'id',
+      youtube_default_category_id: cfg.youtube_default_category_id ?? '27',
+      youtube_audit_locked_private: Boolean(cfg.youtube_audit_locked_private),
       youtube_advanced_features_enabled: Boolean(cfg.youtube_advanced_features_enabled),
       trend_default_region: cfg.trend_default_region || 'ID',
+      tiktok_post_mode: cfg.tiktok_post_mode || 'UPLOAD',
+      r2_account_id: cfg.r2_account_id ?? '',
+      r2_bucket: cfg.r2_bucket ?? '',
+      meta_page_id: cfg.meta_page_id ?? '',
+      meta_ig_user_id: cfg.meta_ig_user_id ?? '',
+      threads_user_id: cfg.threads_user_id ?? '',
+      tiktok_open_id: cfg.tiktok_open_id ?? '',
       oauth_https_redirect_uri: cfg.oauth_https_redirect_uri ?? '',
+      llm_provider: cfg.llm_provider || 'gemini',
+      llm_model: cfg.llm_model ?? '',
       llm_base_url: cfg.llm_base_url ?? '',
       whisper_mode: cfg.whisper_mode || 'offline',
       whisper_base_url: cfg.whisper_base_url ?? '',
@@ -248,6 +264,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
         lastSyncedConfig = { ...normalized };
         lastSyncedJson = nextJson;
         whisperViewMode = normalized.whisper_mode === 'online' ? 'online' : 'offline';
+        whisperModeManuallyChosen = false;
         ytCatCustomMode = !ytCategoryIdSet.has(normalized.youtube_default_category_id.trim());
         httpsRedirectUri = normalized.oauth_https_redirect_uri ?? '';
       }
@@ -273,20 +290,41 @@ gh secret set KANALCAST_QUEUE_KEY`;
     }
   }
 
-  let hasUnsavedChanges = $derived(
-    draft !== null && lastSyncedJson !== '' && JSON.stringify(draft) !== lastSyncedJson,
-  );
-
   let activeWhisperMode = $derived<'offline' | 'online'>(
     draft?.whisper_mode === 'online' ? 'online' : 'offline',
   );
 
+  function syncAutoWhisperMode() {
+    if (!draft || !lastSyncedConfig || whisperModeManuallyChosen) return;
+    const savedUrl = (lastSyncedConfig.whisper_base_url ?? '').trim();
+    const savedModel = (lastSyncedConfig.whisper_model ?? '').trim();
+    const curUrl = (draft.whisper_base_url ?? '').trim();
+    const curModel = (draft.whisper_model ?? '').trim();
+    const hasNewOnlineInput =
+      (curUrl !== '' && curUrl !== savedUrl) ||
+      (curModel !== '' && curModel !== savedModel);
+    if (hasNewOnlineInput) {
+      draft.whisper_mode = 'online';
+    } else {
+      draft.whisper_mode = lastSyncedConfig.whisper_mode === 'online' ? 'online' : 'offline';
+    }
+  }
+
+  function valuesDiffer(a: unknown, b: unknown): boolean {
+    if (typeof a === 'boolean' || typeof b === 'boolean') {
+      return Boolean(a) !== Boolean(b);
+    }
+    return String(a ?? '') !== String(b ?? '');
+  }
+
   const tabFieldGroups: Record<SettingsSubTab, (keyof AppConfig)[]> = {
     accounts: [
       'oauth_https_redirect_uri',
+      'youtube_default_category_id',
       'tiktok_post_mode',
       'youtube_audit_locked_private',
       'youtube_advanced_features_enabled',
+      'trend_default_region',
     ],
     ai: [
       'llm_provider',
@@ -299,8 +337,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
     ],
     brand: [
       'default_language',
-      'youtube_default_category_id',
-      'trend_default_region',
+      'timezone',
       'brand_youtube_footer',
       'brand_default_tags',
       'brand_short_cta',
@@ -309,7 +346,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
     advanced: [
       'ffmpeg_bin',
       'ffprobe_bin',
-      'timezone',
       'meta_page_id',
       'meta_ig_user_id',
       'threads_user_id',
@@ -326,12 +362,14 @@ gh secret set KANALCAST_QUEUE_KEY`;
       SettingsSubTab,
       (keyof AppConfig)[],
     ][]) {
-      if (fields.some((k) => draft![k] !== lastSyncedConfig![k])) {
+      if (fields.some((k) => valuesDiffer(draft![k], lastSyncedConfig![k]))) {
         dirty.add(tab);
       }
     }
     return dirty;
   });
+
+  let hasUnsavedChanges = $derived(dirtySubTabs.size > 0);
 
   let dirtyTabsLabel = $derived.by(() => {
     const names: string[] = [];
@@ -469,6 +507,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
     lastSyncedConfig = { ...restored };
     lastSyncedJson = JSON.stringify(restored);
     whisperViewMode = restored.whisper_mode === 'online' ? 'online' : 'offline';
+    whisperModeManuallyChosen = false;
     ytCatCustomMode = !ytCategoryIdSet.has(restored.youtube_default_category_id.trim());
     httpsRedirectUri = restored.oauth_https_redirect_uri ?? '';
   }
@@ -487,6 +526,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
       lastSyncedConfig = { ...saved };
       lastSyncedJson = JSON.stringify(saved);
       whisperViewMode = saved.whisper_mode === 'online' ? 'online' : 'offline';
+      whisperModeManuallyChosen = false;
       await onRefresh();
       msg = { kind: 'ok', text: i18n.t.settings.configSavedMsg };
       return true;
@@ -1095,7 +1135,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
             <div class="manual-step2">
               <div class="manual-step2-head">
                 <span class="tag tag-amber">
-                  {manualSession.provider === 'tiktok' ? 'TikTok' : 'Threads'}
+                  {manualSession.provider === 'meta'
+                    ? 'Meta (IG & FB)'
+                    : manualSession.provider === 'tiktok'
+                      ? 'TikTok'
+                      : 'Threads'}
                 </span>
                 <button
                   type="button"
@@ -1405,7 +1449,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 type="button"
                 class="btn btn-sm"
                 onclick={() => {
-                  if (draft) draft.whisper_mode = whisperViewMode;
+                  if (!draft) return;
+                  draft.whisper_mode = whisperViewMode;
+                  const savedMode =
+                    lastSyncedConfig?.whisper_mode === 'online' ? 'online' : 'offline';
+                  whisperModeManuallyChosen = whisperViewMode !== savedMode;
                 }}
               >
                 {whisperViewMode === 'online'
@@ -1539,9 +1587,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
                     class="chip-btn {draft.whisper_base_url === wp.baseUrl ? 'active' : ''}"
                     onclick={() => {
                       if (!draft) return;
-                      draft.whisper_mode = 'online';
                       draft.whisper_base_url = wp.baseUrl;
                       draft.whisper_model = wp.model;
+                      syncAutoWhisperMode();
                     }}
                   >
                     {wp.label()}
@@ -1558,11 +1606,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 id="cfg-whisper-base"
                 class="input mono"
                 bind:value={draft.whisper_base_url}
-                oninput={() => {
-                  if (draft && draft.whisper_base_url?.trim()) {
-                    draft.whisper_mode = 'online';
-                  }
-                }}
+                oninput={syncAutoWhisperMode}
                 placeholder={i18n.t.settings.whisperBaseUrlPlaceholder}
               />
             </div>
@@ -1595,9 +1639,7 @@ gh secret set KANALCAST_QUEUE_KEY`;
               onValueChange={(val) => {
                 if (draft) {
                   draft.whisper_model = val;
-                  if (val.trim()) {
-                    draft.whisper_mode = 'online';
-                  }
+                  syncAutoWhisperMode();
                 }
               }}
               onFetch={() => void handleFetchWhisperModels()}
