@@ -1,6 +1,7 @@
 import type {
   ClipResult,
   FaceTrackKeyframe,
+  MontageSegment,
   ProjectImport,
   StudioTarget,
   StudioWorkspaceSnapshot,
@@ -173,6 +174,58 @@ export function resolveTargetMediaChoice(params: {
     isVertical: false,
     needsVerticalWarning: false,
   };
+}
+
+export function computeMontageDurationSec(
+  segments: MontageSegment[],
+  transition: 'cut' | 'crossfade' | string = 'cut',
+): number {
+  if (segments.length === 0) return 0;
+  let total = 0;
+  for (const seg of segments) {
+    total += Math.max(0, seg.end_sec - seg.start_sec);
+  }
+  if (transition === 'crossfade' && segments.length >= 2) {
+    total = Math.max(0.5, total - (segments.length - 1) * 0.2);
+  }
+  return Math.round(total * 10) / 10;
+}
+
+export function reorderMontageSegments(
+  segments: MontageSegment[],
+  fromIndex: number,
+  toIndex: number,
+): MontageSegment[] {
+  const next = [...segments];
+  if (
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= next.length ||
+    toIndex >= next.length ||
+    fromIndex === toIndex
+  ) {
+    return next;
+  }
+  const [moved] = next.splice(fromIndex, 1);
+  next.splice(toIndex, 0, moved);
+  return next;
+}
+
+export function requiredVisionModelsFor(subjectMode: string, modelTier: string): string[] {
+  const tier = modelTier === 'medium' || modelTier === 'heavy' ? modelTier : 'light';
+  if (subjectMode === 'human_animal') {
+    if (tier === 'heavy') return ['yunet_face', 'yolox_m'];
+    if (tier === 'medium') return ['yunet_face', 'yolox_s'];
+    return ['yunet_face', 'yolox_nano'];
+  }
+  if (subjectMode === 'anime_character') {
+    if (tier === 'heavy') return ['anime_head_m'];
+    if (tier === 'medium') return ['anime_head_s'];
+    return ['anime_head_n'];
+  }
+  if (tier === 'heavy') return ['yunet_face', 'yolox_m', 'anime_head_m'];
+  if (tier === 'medium') return ['yunet_face', 'yolox_s', 'anime_head_s'];
+  return ['yunet_face', 'yolox_nano', 'anime_head_n'];
 }
 
 export function upsertManualTrackKeyframe(

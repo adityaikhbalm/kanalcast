@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  computeMontageDurationSec,
   parseWorkspaceSnapshot,
+  reorderMontageSegments,
+  requiredVisionModelsFor,
   resolveTargetMediaChoice,
   sanitizeProjectFileBaseName,
   upsertManualTrackKeyframe,
@@ -116,5 +119,65 @@ describe('studioWorkspace helpers', () => {
       'Tidak_Tidur_24_Jam_Ep_1',
     );
     assert.equal(sanitizeProjectFileBaseName('   '), 'kanalcast_project');
+  });
+
+  it('computes montage duration for hard cuts and crossfade transitions', () => {
+    const segs = [
+      { start_sec: 0, end_sec: 8, role: 'Hook', note: '' },
+      { start_sec: 45, end_sec: 60, role: 'Inti', note: '' },
+      { start_sec: 110, end_sec: 122, role: 'Klimaks', note: '' },
+    ];
+    assert.equal(computeMontageDurationSec([], 'cut'), 0);
+    assert.equal(computeMontageDurationSec(segs, 'cut'), 35);
+    assert.equal(computeMontageDurationSec(segs, 'crossfade'), 34.6);
+  });
+
+  it('reorders montage segments safely without mutating input or breaking on bad indices', () => {
+    const segs = [
+      { start_sec: 0, end_sec: 5, role: 'Hook', note: 'A' },
+      { start_sec: 10, end_sec: 20, role: 'Inti', note: 'B' },
+      { start_sec: 30, end_sec: 40, role: 'Penutup', note: 'C' },
+    ];
+    const moved = reorderMontageSegments(segs, 2, 0);
+    assert.deepEqual(
+      moved.map((s) => s.role),
+      ['Penutup', 'Hook', 'Inti'],
+    );
+    assert.deepEqual(
+      segs.map((s) => s.role),
+      ['Hook', 'Inti', 'Penutup'],
+    );
+    const noop = reorderMontageSegments(segs, -1, 5);
+    assert.deepEqual(
+      noop.map((s) => s.role),
+      ['Hook', 'Inti', 'Penutup'],
+    );
+  });
+
+  it('maps vision subject mode and tier to expected model packs', () => {
+    assert.deepEqual(requiredVisionModelsFor('auto', 'light'), [
+      'yunet_face',
+      'yolox_nano',
+      'anime_head_n',
+    ]);
+    assert.deepEqual(requiredVisionModelsFor('human_animal', 'heavy'), ['yunet_face', 'yolox_m']);
+    assert.deepEqual(requiredVisionModelsFor('anime_character', 'medium'), ['anime_head_s']);
+  });
+
+  it('preserves highlight montage fields in workspace snapshots', () => {
+    const raw = JSON.stringify({
+      schema_version: 1,
+      project: sampleProject,
+      clip_builder_mode: 'montage',
+      montage_transition: 'crossfade',
+      montage_segments: [
+        { start_sec: 1, end_sec: 6, role: 'Hook', note: 'Intro' },
+        { start_sec: 20, end_sec: 32, role: 'Klimaks', note: 'Peak' },
+      ],
+    });
+    const parsed = parseWorkspaceSnapshot(raw);
+    assert.equal(parsed?.clip_builder_mode, 'montage');
+    assert.equal(parsed?.montage_transition, 'crossfade');
+    assert.equal(parsed?.montage_segments?.length, 2);
   });
 });

@@ -51,6 +51,9 @@ export interface AppConfig {
   threads_token_expires_at?: string | null;
   tiktok_token_expires_at?: string | null;
   auto_update_enabled?: boolean;
+  vision_subject_mode?: 'auto' | 'human_animal' | 'anime_character' | string;
+  vision_model_tier?: 'light' | 'medium' | 'heavy' | string;
+  auto_whisper_on_import?: boolean;
 }
 
 export interface PlatformCredentialStatus {
@@ -188,6 +191,10 @@ export interface ClipPreset {
   output_fps?: number;
   hw_encoder?: 'auto' | 'cpu' | 'nvenc' | 'qsv' | 'amf' | string;
   custom_track_keyframes?: FaceTrackKeyframe[] | null;
+  montage_segments?: MontageSegment[] | null;
+  montage_transition?: 'cut' | 'crossfade' | string | null;
+  vision_subject_mode?: string | null;
+  vision_model_tier?: string | null;
 }
 
 export interface FaceTrackKeyframe {
@@ -202,6 +209,58 @@ export interface FaceTrackResult {
   frames_analyzed: number;
   face_frames: number;
   scene_cuts: number;
+  engine_used?: string;
+}
+
+export type ClipBuilderMode = 'standalone' | 'montage';
+
+export interface MontageSegment {
+  start_sec: number;
+  end_sec: number;
+  role: string;
+  note: string;
+}
+
+export interface MontagePlan {
+  id: string;
+  label: string;
+  reason: string;
+  score?: number | null;
+  transition: 'cut' | 'crossfade' | string;
+  segments: MontageSegment[];
+}
+
+export interface VisionModelInfo {
+  id: string;
+  label: string;
+  category: string;
+  tier: string;
+  size_mb: number;
+  license: string;
+  installed: boolean;
+  path: string;
+}
+
+export interface VisionStatus {
+  subject_mode: string;
+  model_tier: string;
+  ready_for_active: boolean;
+  models_dir: string;
+  models: VisionModelInfo[];
+}
+
+export interface VisionDownloadProgress {
+  model_id: string;
+  stage: string;
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+}
+
+export interface LocalSrtLookup {
+  path: string;
+  srt: string;
+  words: WordTimestamp[];
 }
 
 export interface ClipResult {
@@ -288,6 +347,11 @@ export interface StudioWorkspaceSnapshot {
   preview_stage_mode: 'source' | 'clip';
   left_tool_tab: StudioLeftToolTab;
   schedule_local: string;
+  clip_builder_mode?: ClipBuilderMode;
+  montage_plans?: MontagePlan[];
+  selected_montage_id?: string | null;
+  montage_segments?: MontageSegment[];
+  montage_transition?: 'cut' | 'crossfade';
 
   clip_start: number;
   clip_end: number;

@@ -31,6 +31,18 @@ fn default_auto_update_enabled() -> bool {
     true
 }
 
+fn default_vision_subject_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_vision_model_tier() -> String {
+    "light".to_string()
+}
+
+fn default_auto_whisper_on_import() -> bool {
+    true
+}
+
 /// Non-secret user preferences stored in `%APPDATA%/kanalcast/config.toml` (or XDG config dir).
 /// Secrets (client secrets, access/refresh tokens, R2 keys, LLM keys) are NEVER written here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,6 +108,15 @@ pub struct AppConfig {
     /// When true, KanalCast checks GitHub Releases for cryptographically signed updates on startup.
     #[serde(default = "default_auto_update_enabled")]
     pub auto_update_enabled: bool,
+    /// Subject mode for ONNX Auto-Track: `"auto"` | `"human_animal"` | `"anime_character"`.
+    #[serde(default = "default_vision_subject_mode")]
+    pub vision_subject_mode: String,
+    /// Model accuracy/size tier for ONNX Auto-Track: `"light"` | `"medium"` | `"heavy"`.
+    #[serde(default = "default_vision_model_tier")]
+    pub vision_model_tier: String,
+    /// When true, importing a video in Studio automatically runs Whisper if no .SRT exists yet.
+    #[serde(default = "default_auto_whisper_on_import")]
+    pub auto_whisper_on_import: bool,
 }
 
 impl Default for AppConfig {
@@ -135,6 +156,9 @@ impl Default for AppConfig {
             threads_token_expires_at: None,
             tiktok_token_expires_at: None,
             auto_update_enabled: default_auto_update_enabled(),
+            vision_subject_mode: default_vision_subject_mode(),
+            vision_model_tier: default_vision_model_tier(),
+            auto_whisper_on_import: default_auto_whisper_on_import(),
         }
     }
 }

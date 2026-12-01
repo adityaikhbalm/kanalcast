@@ -1,5 +1,6 @@
 use crate::captions::{
-    build_clip_ass, shift_srt_with_remapper, AssRenderOptions, TimeRemapper,
+    build_clip_ass, build_clip_ass_for_segments, montage_output_layout, shift_srt_for_segments,
+    shift_srt_with_remapper, AssRenderOptions, TimeRemapper,
 };
 use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
@@ -8,7 +9,11 @@ use crate::models::{
     AudioPeak, ClipPreset, ClipResult, EncoderCapabilities, FaceTrackKeyframe, FaceTrackResult,
     Platform, RenderProgressEvent, VerticalCropMode, VideoProbe, WordTimestamp,
 };
-use crate::tracker::{analyze_subject_trajectory, build_dynamic_crop_x_expr, remap_keyframes};
+use crate::seo::sanitize_montage_segments;
+use crate::tracker::{
+    analyze_subject_trajectory_with_options, build_dynamic_crop_x_expr, remap_keyframes,
+    TrackOptions,
+};
 use crate::whisper::load_words_sidecar;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -470,7 +475,34 @@ impl MediaEngine {
         }
 
         let clip_label = preset.label.clone();
-        let raw_duration = preset.end_sec - preset.start_sec;
+        let montage_pairs: Vec<(f64, f64)> = preset
+            .montage_segments
+            .as_deref()
+            .map(|raw| sanitize_montage_segments(raw, probe.duration_sec))
+            .filter(|segs| segs.len() >= 2)
+            .map(|segs| segs.into_iter().map(|s| (s.start_sec, s.end_sec)).collect())
+            .unwrap_or_default();
+        let is_montage = montage_pairs.len() >= 2;
+        let want_crossfade = preset
+            .montage_transition
+            .as_deref()
+            .map(|t| t.trim().eq_ignore_ascii_case("crossfade"))
+            .unwrap_or(false);
+        let montage_fade_sec = if is_montage
+            && want_crossfade
+            && montage_pairs.iter().all(|&(s, e)| (e - s) >= 1.2)
+        {
+            0.20
+        } else {
+            0.0
+        };
+
+        let raw_duration = if is_montage {
+            let (_, tot) = montage_output_layout(&montage_pairs, montage_fade_sec);
+            tot
+        } else {
+            preset.end_sec - preset.start_sec
+        };
 
         on_progress(RenderProgressEvent {
             clip_label: clip_label.clone(),
@@ -481,12 +513,12 @@ impl MediaEngine {
             stage: "prepare".into(),
         });
 
-        // 1. Optional 2-Pass Jump-Cut Auto Silence Removal.
+        // 1. Optional 2-Pass Jump-Cut Auto Silence Removal (skipped for multi-scene Highlight Montage).
         let mut kept_segments: Vec<(f64, f64)> = Vec::new();
         let mut silence_removed_sec = 0.0_f64;
         let mut remapper_opt: Option<TimeRemapper> = None;
 
-        if preset.remove_silence && has_source_audio {
+        if !is_montage && preset.remove_silence && has_source_audio {
             on_progress(RenderProgressEvent {
                 clip_label: clip_label.clone(),
                 percent: 6,
@@ -513,11 +545,15 @@ impl MediaEngine {
             }
         }
 
-        let effective_duration = remapper_opt
-            .as_ref()
-            .map(|r| r.output_duration())
-            .unwrap_or(raw_duration)
-            .max(0.1);
+        let effective_duration = if is_montage {
+            raw_duration
+        } else {
+            remapper_opt
+                .as_ref()
+                .map(|r| r.output_duration())
+                .unwrap_or(raw_duration)
+                .max(0.1)
+        };
 
         // 2. Load `.SRT` + optional word-level sidecar JSON and compile `.ASS` overlay (subtitles + Hook Banner + Outro CTA).
         let mut _srt_guard: Option<TempFileGuard> = None;
@@ -564,14 +600,24 @@ impl MediaEngine {
                 hook_banner_sec: preset.hook_banner_sec,
                 outro_cta_text: preset.outro_cta_text.clone(),
             };
-            let (ass_content, used_words) = build_clip_ass(
-                raw_srt_opt.as_deref(),
-                effective_words,
-                preset.start_sec,
-                preset.end_sec,
-                remapper_opt.as_ref(),
-                &ass_opts,
-            );
+            let (ass_content, used_words) = if is_montage {
+                build_clip_ass_for_segments(
+                    raw_srt_opt.as_deref(),
+                    effective_words,
+                    &montage_pairs,
+                    montage_fade_sec,
+                    &ass_opts,
+                )
+            } else {
+                build_clip_ass(
+                    raw_srt_opt.as_deref(),
+                    effective_words,
+                    preset.start_sec,
+                    preset.end_sec,
+                    remapper_opt.as_ref(),
+                    &ass_opts,
+                )
+            };
             let tmp = kanalcast_temp_dir().join(format!("kanalcast_sub_{}.ass", Uuid::new_v4()));
             std::fs::write(&tmp, ass_content)?;
             _srt_guard = Some(TempFileGuard(tmp.clone()));
@@ -579,12 +625,16 @@ impl MediaEngine {
             word_level_synced = used_words;
             Some((tmp, true))
         } else if let Some(ref raw_srt) = raw_srt_opt {
-            let shifted = shift_srt_with_remapper(
-                raw_srt,
-                preset.start_sec,
-                preset.end_sec,
-                remapper_opt.as_ref(),
-            );
+            let shifted = if is_montage {
+                shift_srt_for_segments(raw_srt, &montage_pairs, montage_fade_sec)
+            } else {
+                shift_srt_with_remapper(
+                    raw_srt,
+                    preset.start_sec,
+                    preset.end_sec,
+                    remapper_opt.as_ref(),
+                )
+            };
             let final_srt = if shifted.trim().is_empty() {
                 raw_srt.clone()
             } else {
@@ -598,7 +648,17 @@ impl MediaEngine {
             None
         };
 
-        // 3. Optional opt-in Face & Active-Speaker Auto-Tracking (remapped across jump-cuts!).
+        // 3. Optional opt-in AI Vision / Active-Speaker Auto-Tracking (supports standalone jump-cuts and montages).
+        let track_opts = TrackOptions {
+            subject_mode: preset
+                .vision_subject_mode
+                .clone()
+                .unwrap_or_else(|| "auto".into()),
+            model_tier: preset
+                .vision_model_tier
+                .clone()
+                .unwrap_or_else(|| "light".into()),
+        };
         let tracked_keyframes: Option<Vec<FaceTrackKeyframe>> = if preset.auto_track_face
             && matches!(preset.crop_mode, VerticalCropMode::Crop)
         {
@@ -628,6 +688,40 @@ impl MediaEngine {
                     clean
                 };
                 Some(kfs)
+            } else if is_montage {
+                on_progress(RenderProgressEvent {
+                    clip_label: clip_label.clone(),
+                    percent: 12,
+                    out_time_sec: 0.0,
+                    total_sec: effective_duration,
+                    speed: String::new(),
+                    stage: "face_track".into(),
+                });
+                let (layout, _) = montage_output_layout(&montage_pairs, montage_fade_sec);
+                let mut combined_kfs = Vec::new();
+                for (seg_idx, &(s, e)) in montage_pairs.iter().enumerate() {
+                    if let Ok(res) = analyze_subject_trajectory_with_options(
+                        &self.ffmpeg_bin,
+                        input_path,
+                        s,
+                        e,
+                        &track_opts,
+                    ) {
+                        let base_t = layout[seg_idx].0;
+                        for (kf_idx, mut kf) in res.keyframes.into_iter().enumerate() {
+                            kf.time_sec += base_t;
+                            if seg_idx > 0 && kf_idx == 0 {
+                                kf.scene_cut = true;
+                            }
+                            combined_kfs.push(kf);
+                        }
+                    }
+                }
+                if combined_kfs.is_empty() {
+                    None
+                } else {
+                    Some(combined_kfs)
+                }
             } else {
                 on_progress(RenderProgressEvent {
                     clip_label: clip_label.clone(),
@@ -637,11 +731,12 @@ impl MediaEngine {
                     speed: String::new(),
                     stage: "face_track".into(),
                 });
-                match analyze_subject_trajectory(
+                match analyze_subject_trajectory_with_options(
                     &self.ffmpeg_bin,
                     input_path,
                     preset.start_sec,
                     preset.end_sec,
+                    &track_opts,
                 ) {
                     Ok(res) if !res.keyframes.is_empty() => {
                         let kfs = if let Some(ref rm) = remapper_opt {
@@ -660,7 +755,9 @@ impl MediaEngine {
         let face_tracked = tracked_keyframes.is_some();
 
         // 4. Build composable FFmpeg filter_complex graph (video + audio DSP + watermark + progress bar + ASS).
-        let mut next_input_idx = 1usize;
+        let target_fps = resolve_output_fps(preset.output_fps, probe.fps);
+        let n_video_inputs = if is_montage { montage_pairs.len() } else { 1 };
+        let mut next_input_idx = n_video_inputs;
         let bgm_input_idx = if bgm_path_opt.is_some() {
             let idx = next_input_idx;
             next_input_idx += 1;
@@ -675,20 +772,30 @@ impl MediaEngine {
             None
         };
 
-        let (filter_complex, has_output_audio) = build_full_filter_graph(
+        let (filter_complex, has_output_audio) = build_full_filter_graph_with_montage(
             preset,
             probe.width,
             probe.height,
             has_source_audio,
             effective_duration,
             &kept_segments,
+            &montage_pairs,
+            montage_fade_sec,
+            target_fps,
             safe_sub_path.as_ref().map(|(p, is_ass)| (p.as_path(), *is_ass)),
             tracked_keyframes.as_deref(),
             bgm_input_idx,
             wm_input_idx,
         );
 
-        let target_fps = resolve_output_fps(preset.output_fps, probe.fps);
+        let video_inputs: Vec<(f64, f64)> = if is_montage {
+            montage_pairs
+                .iter()
+                .map(|&(s, e)| (s, (e - s).max(0.1)))
+                .collect()
+        } else {
+            vec![(preset.start_sec, raw_duration)]
+        };
         let chosen_encoder = self.resolve_encoder_choice(&preset.hw_encoder);
 
         // Try chosen encoder first; if GPU encode ever fails at runtime, automatically fall back to CPU `libx264`.
@@ -698,8 +805,7 @@ impl MediaEngine {
             bgm_path_opt.as_deref(),
             watermark_path_opt.as_deref(),
             output_path,
-            preset.start_sec,
-            raw_duration,
+            &video_inputs,
             effective_duration,
             &filter_complex,
             has_output_audio,
@@ -717,8 +823,7 @@ impl MediaEngine {
                     bgm_path_opt.as_deref(),
                     watermark_path_opt.as_deref(),
                     output_path,
-                    preset.start_sec,
-                    raw_duration,
+                    &video_inputs,
                     effective_duration,
                     &filter_complex,
                     has_output_audio,
@@ -800,8 +905,7 @@ impl MediaEngine {
         bgm_path: Option<&Path>,
         watermark_path: Option<&Path>,
         output_path: &Path,
-        start_sec: f64,
-        raw_duration: f64,
+        video_segments: &[(f64, f64)],
         effective_duration: f64,
         filter_complex: &str,
         has_output_audio: bool,
@@ -814,20 +918,19 @@ impl MediaEngine {
         F: FnMut(RenderProgressEvent),
     {
         let mut cmd = new_command(&self.ffmpeg_bin);
-        cmd.args([
-            "-y",
-            "-nostats",
-            "-progress",
-            "pipe:1",
-            "-protocol_whitelist",
-            "file",
-            "-ss",
-            &format!("{:.3}", start_sec),
-            "-t",
-            &format!("{:.3}", raw_duration),
-            "-i",
-        ])
-        .arg(input_path);
+        cmd.args(["-y", "-nostats", "-progress", "pipe:1"]);
+        for &(start_sec, raw_dur) in video_segments {
+            cmd.args([
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                &format!("{start_sec:.3}"),
+                "-t",
+                &format!("{raw_dur:.3}"),
+                "-i",
+            ])
+            .arg(input_path);
+        }
 
         if let Some(bgm) = bgm_path {
             cmd.args(["-protocol_whitelist", "file", "-stream_loop", "-1", "-i"])
@@ -968,14 +1071,24 @@ impl MediaEngine {
         Ok(())
     }
 
-    /// Runs the opt-in pure-Rust Face & Active-Speaker tracker for live Studio preview.
+    /// Runs the opt-in AI Vision / Active-Speaker tracker for live Studio preview.
     pub fn analyze_face_track(
         &self,
         video_path: &Path,
         start_sec: f64,
         end_sec: f64,
     ) -> Result<FaceTrackResult> {
-        analyze_subject_trajectory(&self.ffmpeg_bin, video_path, start_sec, end_sec)
+        self.analyze_face_track_with_options(video_path, start_sec, end_sec, &TrackOptions::default())
+    }
+
+    pub fn analyze_face_track_with_options(
+        &self,
+        video_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        opts: &TrackOptions,
+    ) -> Result<FaceTrackResult> {
+        analyze_subject_trajectory_with_options(&self.ffmpeg_bin, video_path, start_sec, end_sec, opts)
     }
 
     pub fn extract_thumbnail(
@@ -1331,11 +1444,100 @@ pub fn build_full_filter_graph(
     bgm_input_idx: Option<usize>,
     wm_input_idx: Option<usize>,
 ) -> (String, bool) {
+    build_full_filter_graph_with_montage(
+        preset,
+        src_w,
+        src_h,
+        has_source_audio,
+        effective_dur,
+        kept_segments,
+        &[],
+        0.0,
+        resolve_output_fps(preset.output_fps, 30.0),
+        subtitle,
+        tracked_keyframes,
+        bgm_input_idx,
+        wm_input_idx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_full_filter_graph_with_montage(
+    preset: &ClipPreset,
+    src_w: u32,
+    src_h: u32,
+    has_source_audio: bool,
+    effective_dur: f64,
+    kept_segments: &[(f64, f64)],
+    montage_segments: &[(f64, f64)],
+    montage_fade_sec: f64,
+    target_fps: u32,
+    subtitle: Option<(&Path, bool)>,
+    tracked_keyframes: Option<&[FaceTrackKeyframe]>,
+    bgm_input_idx: Option<usize>,
+    wm_input_idx: Option<usize>,
+) -> (String, bool) {
     let mut parts: Vec<String> = Vec::new();
     let eff_dur = effective_dur.max(0.1);
 
-    // 1. Optional Jump-Cut Silence Removal -> `[v_src]` (and `[a_src]` when source has audio)
-    let (v_in, a_in_opt) = if !kept_segments.is_empty() {
+    // 1. Optional Multi-Input Highlight Montage OR Jump-Cut Silence Removal -> `[v_src]` (and `[a_src]`)
+    let (v_in, a_in_opt) = if montage_segments.len() >= 2 {
+        let n = montage_segments.len();
+        if montage_fade_sec > 0.01 {
+            let (layout, _) = montage_output_layout(montage_segments, montage_fade_sec);
+            for i in 0..n {
+                parts.push(format!(
+                    "[{i}:v]setpts=PTS-STARTPTS,fps={target_fps},format=yuv420p,setsar=1[mv{i}]"
+                ));
+                if has_source_audio {
+                    parts.push(format!("[{i}:a]asetpts=PTS-STARTPTS[ma{i}]"));
+                }
+            }
+            let mut cur_v = "[mv0]".to_string();
+            let mut cur_a = "[ma0]".to_string();
+            for (i, item) in layout.iter().enumerate().take(n).skip(1) {
+                let offset = item.0.max(0.1);
+                let out_v = if i + 1 == n {
+                    "[v_src]".to_string()
+                } else {
+                    format!("[vx{i}]")
+                };
+                parts.push(format!(
+                    "{cur_v}[mv{i}]xfade=transition=fade:duration={montage_fade_sec:.3}:offset={offset:.3}{out_v}"
+                ));
+                cur_v = out_v;
+                if has_source_audio {
+                    let out_a = if i + 1 == n {
+                        "[a_src]".to_string()
+                    } else {
+                        format!("[ax{i}]")
+                    };
+                    parts.push(format!(
+                        "{cur_a}[ma{i}]acrossfade=d={montage_fade_sec:.3}:c1=tri:c2=tri{out_a}"
+                    ));
+                    cur_a = out_a;
+                }
+            }
+            ("[v_src]", if has_source_audio { Some("[a_src]") } else { None })
+        } else {
+            let mut concat_inputs = String::new();
+            for i in 0..n {
+                parts.push(format!("[{i}:v]setpts=PTS-STARTPTS,setsar=1[mv{i}]"));
+                concat_inputs.push_str(&format!("[mv{i}]"));
+                if has_source_audio {
+                    parts.push(format!("[{i}:a]asetpts=PTS-STARTPTS[ma{i}]"));
+                    concat_inputs.push_str(&format!("[ma{i}]"));
+                }
+            }
+            if has_source_audio {
+                parts.push(format!("{concat_inputs}concat=n={n}:v=1:a=1[v_src][a_src]"));
+                ("[v_src]", Some("[a_src]"))
+            } else {
+                parts.push(format!("{concat_inputs}concat=n={n}:v=1:a=0[v_src]"));
+                ("[v_src]", None)
+            }
+        }
+    } else if !kept_segments.is_empty() {
         let n = kept_segments.len();
         let mut concat_inputs = String::new();
         for (idx, &(s, e)) in kept_segments.iter().enumerate() {
@@ -1975,5 +2177,135 @@ Fitur pro jalan mulus
             .expect("split_top_screen render must succeed");
         assert_eq!(res_ss.width, 1080);
         assert_eq!(res_ss.height, 1920);
+    }
+
+    #[test]
+    fn end_to_end_real_ffmpeg_highlight_montage_render() {
+        use crate::models::MontageSegment;
+        let cfg = AppConfig::default();
+        let media = MediaEngine::from_config(&cfg);
+        if media.check_ffmpeg().is_err() {
+            return;
+        }
+
+        let work_dir = kanalcast_temp_dir().join(format!("kc_montage_e2e_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&work_dir).unwrap();
+        struct DirGuard(PathBuf);
+        impl Drop for DirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = DirGuard(work_dir.clone());
+
+        let src_video = work_dir.join("src_long.mp4");
+        let srt_path = work_dir.join("sub.srt");
+        let out_cut = work_dir.join("montage_cut.mp4");
+        let out_xfade = work_dir.join("montage_xfade.mp4");
+
+        // Create 12-second 16:9 test source with color bands + continuous 440Hz tone.
+        let gen_src = Command::new(&media.ffmpeg_bin)
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=12",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=12",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+            ])
+            .arg(&src_video)
+            .output()
+            .unwrap();
+        assert!(gen_src.status.success());
+
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:08,500 --> 00:00:10,500\nHook klimaks pertama\n\n\
+             2\n00:00:01,000 --> 00:00:03,000\nFakta awal pembuka\n\n\
+             3\n00:00:05,000 --> 00:00:07,000\nPenjelasan inti akhir\n\n",
+        )
+        .unwrap();
+
+        let segs = vec![
+            MontageSegment {
+                start_sec: 8.0,
+                end_sec: 11.0,
+                role: "Hook".into(),
+                note: String::new(),
+            },
+            MontageSegment {
+                start_sec: 0.5,
+                end_sec: 3.5,
+                role: "Inti".into(),
+                note: String::new(),
+            },
+            MontageSegment {
+                start_sec: 4.5,
+                end_sec: 7.5,
+                role: "Penutup".into(),
+                note: String::new(),
+            },
+        ];
+
+        let preset_cut = ClipPreset {
+            id: "montage-cut".into(),
+            label: "Montage Cut".into(),
+            start_sec: 0.5,
+            end_sec: 3.5,
+            crop_mode: VerticalCropMode::PadBlur,
+            burn_subtitles: true,
+            karaoke_subtitles: true,
+            hw_encoder: "cpu".into(),
+            montage_segments: Some(segs.clone()),
+            montage_transition: Some("cut".into()),
+            ..ClipPreset::default()
+        };
+        let res_cut = media
+            .render_vertical_clip(&src_video, &out_cut, &preset_cut, Some(&srt_path))
+            .expect("montage cut render must succeed");
+        assert_eq!(res_cut.width, 1080);
+        assert_eq!(res_cut.height, 1920);
+        assert!(
+            res_cut.duration_sec >= 8.2 && res_cut.duration_sec <= 9.8,
+            "expected ~9.0s montage cut output, got {:.2}s",
+            res_cut.duration_sec
+        );
+
+        let preset_xfade = ClipPreset {
+            id: "montage-xfade".into(),
+            label: "Montage Xfade".into(),
+            start_sec: 0.5,
+            end_sec: 3.5,
+            crop_mode: VerticalCropMode::Crop,
+            auto_track_face: true,
+            burn_subtitles: true,
+            karaoke_subtitles: true,
+            hw_encoder: "cpu".into(),
+            montage_segments: Some(segs),
+            montage_transition: Some("crossfade".into()),
+            ..ClipPreset::default()
+        };
+        let res_xfade = media
+            .render_vertical_clip(&src_video, &out_xfade, &preset_xfade, Some(&srt_path))
+            .expect("montage crossfade + auto-track render must succeed");
+        assert_eq!(res_xfade.width, 1080);
+        assert_eq!(res_xfade.height, 1920);
+        assert!(res_xfade.face_tracked);
+        assert!(
+            res_xfade.duration_sec >= 7.8 && res_xfade.duration_sec <= 9.2,
+            "expected ~8.6s montage crossfade output, got {:.2}s",
+            res_xfade.duration_sec
+        );
     }
 }
