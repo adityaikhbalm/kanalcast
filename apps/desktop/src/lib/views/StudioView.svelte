@@ -34,9 +34,14 @@
   import StudioSeoComposer from '../components/studio/StudioSeoComposer.svelte';
   import { i18n } from '../i18n/index.svelte';
   import {
+    appendSavedAtToJson,
+    applyPresetToFramingState,
+    buildStudioDirtyFingerprint,
+    mutateMontageSegments,
+  } from '../studioReducer';
+  import {
     computeMontageDurationSec,
     parseWorkspaceSnapshot,
-    reorderMontageSegments,
     requiredVisionModelsFor,
     resolveTargetMediaChoice,
     upsertManualTrackKeyframe,
@@ -483,10 +488,10 @@
     const projectId = payload.project.id;
     autoSaveTimer = setTimeout(() => {
       autoSaveTimer = null;
-      const fp = JSON.stringify(payload);
+      const fp = buildStudioDirtyFingerprint(payload);
       if (fp === lastSavedFingerprint) return;
       saveIndicator = 'saving';
-      const fullJson = JSON.stringify({ ...payload, saved_at: new Date().toISOString() });
+      const fullJson = appendSavedAtToJson(fp);
       void api
         .saveStudioWorkspace(projectId, fullJson)
         .then(() => {
@@ -1098,10 +1103,11 @@
     try {
       const outPath = await saveProjectFileDialog(payload.project.name);
       if (!outPath) return;
-      const fullJson = JSON.stringify({ ...payload, saved_at: new Date().toISOString() });
+      const fp = buildStudioDirtyFingerprint(payload);
+      const fullJson = appendSavedAtToJson(fp);
       const savedPath = await api.saveProjectFile(outPath, fullJson);
       await api.saveStudioWorkspace(payload.project.id, fullJson);
-      lastSavedFingerprint = JSON.stringify(payload);
+      lastSavedFingerprint = fp;
       saveIndicator = 'saved';
       toast = { kind: 'ok', text: `${i18n.t.studio.projectFileSavedMsg} ${savedPath}` };
     } catch (err) {
@@ -1170,26 +1176,33 @@
   }
 
   async function selectPreset(preset: ClipPreset, autoPlay = false) {
-    selectedPresetId = preset.id;
-    clipStart = Math.round(preset.start_sec * 10) / 10;
-    clipEnd = Math.round(preset.end_sec * 10) / 10;
-    clipPanX = preset.crop_x_offset;
-    burnSubtitles = preset.burn_subtitles;
-    if (preset.auto_track_face === true || autoTrackFace) {
-      autoTrackFace = true;
-      clipCropMode = 'crop';
-    } else {
-      clipCropMode = preset.crop_mode;
-    }
-    if (preset.karaoke_subtitles !== undefined) {
-      karaokeSubtitles = preset.karaoke_subtitles;
-    }
-    if (preset.subtitle_style) {
-      subtitleStyle = preset.subtitle_style;
-    }
-    if (preset.hook_banner_text !== undefined && preset.hook_banner_text !== null) {
-      hookBannerText = preset.hook_banner_text;
-    }
+    const maxDur = project?.probe?.duration_sec ?? Math.max(30, preset.end_sec);
+    const nextFraming = applyPresetToFramingState(
+      {
+        selectedPresetId,
+        clipStart,
+        clipEnd,
+        clipCropMode,
+        clipPanX,
+        autoTrackFace,
+        burnSubtitles,
+        karaokeSubtitles,
+        subtitleStyle,
+        hookBannerText,
+      },
+      preset,
+      maxDur,
+    );
+    selectedPresetId = nextFraming.selectedPresetId;
+    clipStart = nextFraming.clipStart;
+    clipEnd = nextFraming.clipEnd;
+    clipPanX = nextFraming.clipPanX;
+    burnSubtitles = nextFraming.burnSubtitles;
+    autoTrackFace = nextFraming.autoTrackFace;
+    clipCropMode = nextFraming.clipCropMode;
+    karaokeSubtitles = nextFraming.karaokeSubtitles;
+    subtitleStyle = nextFraming.subtitleStyle;
+    hookBannerText = nextFraming.hookBannerText;
     trackKeyframes = [];
     manualFocusCount = 0;
 
@@ -1458,16 +1471,19 @@
       role: `${i18n.t.studio.montageCustomRole} ${montageSegments.length + 1}`,
       note: `${formatDuration(clipStart)} - ${formatDuration(clipEnd)}`,
     };
-    montageSegments = [...montageSegments, nextSeg];
+    montageSegments = mutateMontageSegments(montageSegments, { type: 'add', segment: nextSeg });
     if (!selectedMontageId) selectedMontageId = 'montage-custom';
   }
 
   function moveMontageSegment(index: number, delta: number) {
-    montageSegments = reorderMontageSegments(montageSegments, index, index + delta);
+    montageSegments = mutateMontageSegments(
+      montageSegments,
+      delta < 0 ? { type: 'moveUp', index } : { type: 'moveDown', index },
+    );
   }
 
   function removeMontageSegment(index: number) {
-    montageSegments = montageSegments.filter((_, idx) => idx !== index);
+    montageSegments = mutateMontageSegments(montageSegments, { type: 'remove', index });
   }
 
   async function previewMontagePlayback() {

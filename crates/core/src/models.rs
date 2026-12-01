@@ -819,7 +819,7 @@ pub struct ContentTemplate {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlatformCredentialStatus {
     pub platform: String,
     pub configured: bool,

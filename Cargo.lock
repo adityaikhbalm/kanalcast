@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-cli"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-desktop"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "kanalcast-core",
@@ -2567,6 +2567,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "url",
+ "webview2-com",
+ "windows-core",
 ]
 
 [[package]]
@@ -5463,9 +5465,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
- "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",
