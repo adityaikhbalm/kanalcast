@@ -1,0 +1,513 @@
+mod filters;
+mod render;
+mod validation;
+
+pub use filters::{
+    build_full_filter_graph, build_full_filter_graph_with_montage, build_kept_speech_segments,
+    build_vertical_filter, build_vertical_filter_advanced, extract_top_audio_peaks,
+    parse_silencedetect_log,
+};
+pub use validation::{validate_for_platform, validate_for_platform_with_short};
+
+use filters::{parse_fraction, tail_lines};
+
+use crate::config::AppConfig;
+use crate::error::{KanalCastError, Result};
+use crate::models::{AudioPeak, EncoderCapabilities, FaceTrackResult, VideoProbe};
+use crate::tracker::{analyze_subject_trajectory_with_options, TrackOptions};
+use std::collections::HashMap;
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+pub(super) fn reject_unsafe_media_path(path: &Path, label: &str) -> Result<()> {
+    let s = path.to_string_lossy();
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
+        return Err(KanalCastError::Validation(format!(
+            "Invalid {label} file path."
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_local_video_path(path: &Path) -> Result<()> {
+    reject_unsafe_media_path(path, "media input")?;
+    if !path.is_file() {
+        return Err(KanalCastError::Media(format!(
+            "Video file does not exist: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_local_asset_path(
+    path: &Path,
+    allowed_exts: &[&str],
+    label: &str,
+) -> Result<()> {
+    reject_unsafe_media_path(path, label)?;
+    if !path.is_file() {
+        return Err(KanalCastError::Media(format!(
+            "{label} file does not exist: {}",
+            path.display()
+        )));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|a| *a == ext) {
+        return Err(KanalCastError::Validation(format!(
+            "Unsupported {label} extension '.{ext}'. Allowed: {}.",
+            allowed_exts.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+pub(super) fn new_command(bin: &str) -> Command {
+    let mut cmd = Command::new(bin);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+pub(super) struct TempFileGuard(pub(super) PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+static ENCODER_CACHE: OnceLock<Mutex<HashMap<String, EncoderCapabilities>>> = OnceLock::new();
+
+pub struct MediaEngine {
+    pub(super) ffmpeg_bin: String,
+    pub(super) ffprobe_bin: String,
+}
+
+impl MediaEngine {
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        Self {
+            ffmpeg_bin: cfg.ffmpeg_bin.clone(),
+            ffprobe_bin: cfg.ffprobe_bin.clone(),
+        }
+    }
+
+    pub fn check_ffmpeg(&self) -> Result<String> {
+        let out = new_command(&self.ffmpeg_bin)
+            .arg("-version")
+            .output()
+            .map_err(|e| {
+                KanalCastError::Media(format!(
+                    "FFmpeg binary '{}' not found or failed to start: {e}",
+                    self.ffmpeg_bin
+                ))
+            })?;
+        if !out.status.success() {
+            return Err(KanalCastError::Media(
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            ));
+        }
+        let first_line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or("ffmpeg")
+            .to_string();
+        Ok(first_line)
+    }
+
+    /// Probes which GPU hardware H.264 encoders (`nvenc`, `qsv`, `amf`) actually initialize on
+    /// this machine by running a tiny 50 ms smoke test, cached per FFmpeg binary path.
+    pub fn detect_encoders(&self) -> EncoderCapabilities {
+        let cache = ENCODER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(&self.ffmpeg_bin) {
+                return hit.clone();
+            }
+        }
+
+        let mut available = Vec::new();
+        for (id, codec) in [
+            ("nvenc", "h264_nvenc"),
+            ("qsv", "h264_qsv"),
+            ("amf", "h264_amf"),
+        ] {
+            if self.smoke_test_encoder(codec) {
+                available.push(id.to_string());
+            }
+        }
+        available.push("cpu".to_string());
+        let recommended = available
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "cpu".to_string());
+        let caps = EncoderCapabilities {
+            available,
+            recommended,
+        };
+
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(self.ffmpeg_bin.clone(), caps.clone());
+        }
+        caps
+    }
+
+    fn smoke_test_encoder(&self, codec: &str) -> bool {
+        new_command(&self.ffmpeg_bin)
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=256x256:d=0.05:r=30",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:v",
+                codec,
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    pub fn probe(&self, video_path: &Path) -> Result<VideoProbe> {
+        validate_local_video_path(video_path)?;
+
+        let output = new_command(&self.ffprobe_bin)
+            .args([
+                "-v",
+                "quiet",
+                "-protocol_whitelist",
+                "file",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(video_path)
+            .output()
+            .map_err(|e| {
+                KanalCastError::Media(format!(
+                    "Failed to run ffprobe '{}': {e}",
+                    self.ffprobe_bin
+                ))
+            })?;
+
+        if !output.status.success() {
+            return Err(KanalCastError::Media(format!(
+                "ffprobe failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            )));
+        }
+
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let streams = json["streams"]
+            .as_array()
+            .ok_or_else(|| KanalCastError::Media("No streams found in ffprobe output".into()))?;
+
+        let vstream = streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some("video"))
+            .ok_or_else(|| KanalCastError::Media("No video stream found".into()))?;
+        let astream = streams
+            .iter()
+            .find(|s| s["codec_type"].as_str() == Some("audio"));
+
+        let width = vstream["width"].as_u64().unwrap_or(0) as u32;
+        let height = vstream["height"].as_u64().unwrap_or(0) as u32;
+        let video_codec = vstream["codec_name"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+        let audio_codec = astream
+            .and_then(|s| s["codec_name"].as_str())
+            .map(String::from);
+
+        let fps = parse_fraction(vstream["avg_frame_rate"].as_str().unwrap_or("30/1"));
+        let duration_sec = json["format"]["duration"]
+            .as_str()
+            .and_then(|d| d.parse::<f64>().ok())
+            .or_else(|| {
+                vstream["duration"]
+                    .as_str()
+                    .and_then(|d| d.parse::<f64>().ok())
+            })
+            .unwrap_or(0.0);
+
+        let size_bytes = std::fs::metadata(video_path)?.len();
+        let bitrate_kbps = json["format"]["bit_rate"]
+            .as_str()
+            .and_then(|b| b.parse::<u64>().ok())
+            .map(|b| b / 1000)
+            .unwrap_or_else(|| {
+                if duration_sec > 0.0 {
+                    ((size_bytes as f64 * 8.0) / duration_sec / 1000.0) as u64
+                } else {
+                    0
+                }
+            });
+
+        Ok(VideoProbe {
+            path: video_path.to_string_lossy().into_owned(),
+            width,
+            height,
+            duration_sec,
+            fps,
+            video_codec,
+            audio_codec,
+            size_bytes,
+            bitrate_kbps,
+        })
+    }
+
+    /// Scans audio energy across a video in 1-second RMS windows via 4 kHz mono PCM streaming
+    /// and returns top vocal energy / laughter / climax peaks spaced at least 22 seconds apart.
+    pub fn detect_audio_peaks(&self, video_path: &Path) -> Result<Vec<AudioPeak>> {
+        validate_local_video_path(video_path)?;
+        let mut child = new_command(&self.ffmpeg_bin)
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-t",
+                "7200",
+                "-i",
+            ])
+            .arg(video_path)
+            .args(["-vn", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| KanalCastError::Media(format!("Audio peak scan failed to start: {e}")))?;
+
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.wait();
+            return Ok(Vec::new());
+        };
+
+        let mut reader = BufReader::new(stdout);
+        // 1 second of 4000 Hz 16-bit mono PCM = 8000 bytes.
+        let mut buf = vec![0u8; 8000];
+        let mut windows_db: Vec<(f64, f64)> = Vec::new();
+        let mut sec_idx = 0usize;
+
+        loop {
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match reader.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(_) => break,
+                }
+            }
+            if filled < 400 {
+                break;
+            }
+            let sample_count = filled / 2;
+            let mut sum_sq = 0.0_f64;
+            for chunk in buf[..(sample_count * 2)].as_chunks::<2>().0 {
+                let s = i16::from_le_bytes(*chunk) as f64 / 32768.0;
+                sum_sq += s * s;
+            }
+            let rms = (sum_sq / sample_count as f64).sqrt();
+            let db = if rms > 1e-6 {
+                20.0 * rms.log10()
+            } else {
+                -96.0
+            };
+            windows_db.push((sec_idx as f64 + 0.5, db));
+            sec_idx += 1;
+        }
+        let _ = child.wait();
+
+        Ok(extract_top_audio_peaks(&windows_db, 10, 22.0))
+    }
+
+    /// Runs FFmpeg `silencedetect` on `[start_sec, end_sec]` and returns kept speech intervals
+    /// `(start, end)` in clip-relative seconds plus total seconds removed.
+    pub fn detect_speech_segments(
+        &self,
+        video_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        threshold_db: f32,
+        min_silence_sec: f32,
+    ) -> Result<(Vec<(f64, f64)>, f64)> {
+        validate_local_video_path(video_path)?;
+        let dur = (end_sec - start_sec).max(0.1);
+        let db = threshold_db.clamp(-55.0, -18.0);
+        let min_d = min_silence_sec.clamp(0.25, 2.5);
+
+        let out = new_command(&self.ffmpeg_bin)
+            .args([
+                "-v",
+                "info",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                &format!("{:.3}", start_sec.max(0.0)),
+                "-t",
+                &format!("{:.3}", dur),
+                "-i",
+            ])
+            .arg(video_path)
+            .args([
+                "-vn",
+                "-af",
+                &format!("silencedetect=noise={db:.1}dB:d={min_d:.2}"),
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .map_err(|e| KanalCastError::Media(format!("FFmpeg silencedetect failed: {e}")))?;
+
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let silences = parse_silencedetect_log(&stderr, dur);
+        Ok(build_kept_speech_segments(&silences, dur, 0.10, 24))
+    }
+
+    /// Runs the opt-in AI Vision / Active-Speaker tracker for live Studio preview.
+    pub fn analyze_face_track(
+        &self,
+        video_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+    ) -> Result<FaceTrackResult> {
+        self.analyze_face_track_with_options(video_path, start_sec, end_sec, &TrackOptions::default())
+    }
+
+    pub fn analyze_face_track_with_options(
+        &self,
+        video_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        opts: &TrackOptions,
+    ) -> Result<FaceTrackResult> {
+        analyze_subject_trajectory_with_options(&self.ffmpeg_bin, video_path, start_sec, end_sec, opts)
+    }
+
+    pub fn extract_thumbnail(
+        &self,
+        video_path: &Path,
+        output_jpg: &Path,
+        timestamp_sec: f64,
+    ) -> Result<String> {
+        validate_local_video_path(video_path)?;
+        reject_unsafe_media_path(output_jpg, "thumbnail output")?;
+        if let Some(parent) = output_jpg.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Cap width at 1280px so thumbnails stay well under YouTube's 2 MB limit.
+        let out = new_command(&self.ffmpeg_bin)
+            .args([
+                "-y",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                &format!("{:.3}", timestamp_sec.max(0.0)),
+                "-i",
+            ])
+            .arg(video_path)
+            .args([
+                "-frames:v",
+                "1",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-q:v",
+                "3",
+            ])
+            .arg(output_jpg)
+            .output()
+            .map_err(|e| KanalCastError::Media(format!("FFmpeg thumbnail extract failed: {e}")))?;
+
+        if !out.status.success() {
+            return Err(KanalCastError::Media(format!(
+                "Thumbnail extraction failed: {}",
+                tail_lines(&String::from_utf8_lossy(&out.stderr), 10)
+            )));
+        }
+        Ok(output_jpg.to_string_lossy().into_owned())
+    }
+
+    /// Extracts a compact 16 kHz mono MP3 (~0.36 MB/min) for Whisper speech-to-SRT APIs.
+    pub fn extract_audio_for_whisper(
+        &self,
+        video_path: &Path,
+        output_mp3: &Path,
+    ) -> Result<String> {
+        validate_local_video_path(video_path)?;
+        if let Some(parent) = output_mp3.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let out = new_command(&self.ffmpeg_bin)
+            .args(["-y", "-protocol_whitelist", "file", "-i"])
+            .arg(video_path)
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k"])
+            .arg(output_mp3)
+            .output()
+            .map_err(|e| KanalCastError::Media(format!("FFmpeg audio extract failed: {e}")))?;
+
+        if !out.status.success() {
+            return Err(KanalCastError::Media(format!(
+                "Audio extraction failed: {}",
+                tail_lines(&String::from_utf8_lossy(&out.stderr), 12)
+            )));
+        }
+        Ok(output_mp3.to_string_lossy().into_owned())
+    }
+
+    /// Extracts a 16 kHz mono 16-bit PCM WAV file for local `whisper.cpp` offline transcription.
+    pub fn extract_audio_wav_16k(
+        &self,
+        video_path: &Path,
+        output_wav: &Path,
+    ) -> Result<String> {
+        validate_local_video_path(video_path)?;
+        if let Some(parent) = output_wav.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let out = new_command(&self.ffmpeg_bin)
+            .args(["-y", "-protocol_whitelist", "file", "-i"])
+            .arg(video_path)
+            .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
+            .arg(output_wav)
+            .output()
+            .map_err(|e| KanalCastError::Media(format!("FFmpeg WAV extract failed: {e}")))?;
+
+        if !out.status.success() {
+            return Err(KanalCastError::Media(format!(
+                "WAV audio extraction failed: {}",
+                tail_lines(&String::from_utf8_lossy(&out.stderr), 12)
+            )));
+        }
+        Ok(output_wav.to_string_lossy().into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests;

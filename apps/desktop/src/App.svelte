@@ -14,12 +14,12 @@
     downloadAndInstallSignedUpdate,
     type AppUpdateState,
   } from './lib/updater';
-  import AboutView from './lib/views/AboutView.svelte';
-  import CalendarView from './lib/views/CalendarView.svelte';
   import DashboardView from './lib/views/DashboardView.svelte';
-  import SettingsView from './lib/views/SettingsView.svelte';
-  import StudioView from './lib/views/StudioView.svelte';
-  import TrendRadarView from './lib/views/TrendRadarView.svelte';
+  import type AboutViewType from './lib/views/AboutView.svelte';
+  import type CalendarViewType from './lib/views/CalendarView.svelte';
+  import type SettingsViewType from './lib/views/SettingsView.svelte';
+  import type StudioViewType from './lib/views/StudioView.svelte';
+  import type TrendRadarViewType from './lib/views/TrendRadarView.svelte';
 
   type Tab = 'dashboard' | 'trends' | 'studio' | 'calendar' | 'settings' | 'about';
   type SettingsTab = 'accounts' | 'ai' | 'brand' | 'advanced';
@@ -47,11 +47,31 @@
   let trendIdeaIsShort = $state(false);
   let trendIdeaSeq = $state(0);
   let studioMounted = $state(false);
+  let TrendRadarViewLazy = $state.raw<typeof TrendRadarViewType | null>(null);
+  let StudioViewLazy = $state.raw<typeof StudioViewType | null>(null);
+  let CalendarViewLazy = $state.raw<typeof CalendarViewType | null>(null);
+  let SettingsViewLazy = $state.raw<typeof SettingsViewType | null>(null);
+  let AboutViewLazy = $state.raw<typeof AboutViewType | null>(null);
+
+  async function ensureTabLoaded(tab: Tab) {
+    if (tab === 'trends' && !TrendRadarViewLazy) {
+      TrendRadarViewLazy = (await import('./lib/views/TrendRadarView.svelte')).default;
+    } else if (tab === 'studio') {
+      studioMounted = true;
+      if (!StudioViewLazy) {
+        StudioViewLazy = (await import('./lib/views/StudioView.svelte')).default;
+      }
+    } else if (tab === 'calendar' && !CalendarViewLazy) {
+      CalendarViewLazy = (await import('./lib/views/CalendarView.svelte')).default;
+    } else if (tab === 'settings' && !SettingsViewLazy) {
+      SettingsViewLazy = (await import('./lib/views/SettingsView.svelte')).default;
+    } else if (tab === 'about' && !AboutViewLazy) {
+      AboutViewLazy = (await import('./lib/views/AboutView.svelte')).default;
+    }
+  }
 
   $effect(() => {
-    if (activeTab === 'studio') {
-      studioMounted = true;
-    }
+    void ensureTabLoaded(activeTab);
   });
 
   const SOCIAL_PLATFORMS = ['youtube', 'instagram', 'facebook', 'threads', 'tiktok'];
@@ -645,40 +665,48 @@
           onOpenStudio={() => selectTab('studio')}
         />
       {:else if activeTab === 'trends'}
-        <TrendRadarView
-          config={status?.config ?? null}
-          onOpenSettings={() => openSettings('accounts')}
-          onUseIdeaInStudio={handleUseTrendIdea}
-        />
+        {#if TrendRadarViewLazy}
+          <TrendRadarViewLazy
+            config={status?.config ?? null}
+            onOpenSettings={() => openSettings('accounts')}
+            onUseIdeaInStudio={handleUseTrendIdea}
+          />
+        {/if}
       {:else if activeTab === 'calendar'}
-        <CalendarView
-          {jobs}
-          onRefresh={refreshAll}
-          onOpenStudio={() => selectTab('studio')}
-        />
+        {#if CalendarViewLazy}
+          <CalendarViewLazy
+            {jobs}
+            onRefresh={refreshAll}
+            onOpenStudio={() => selectTab('studio')}
+          />
+        {/if}
       {:else if activeTab === 'settings'}
-        <SettingsView
-          {status}
-          activeSubTab={settingsTab}
-          onSubTabChange={(t) => (settingsTab = t)}
-          onRefresh={refreshAll}
-          onChangeLanguage={handleLanguageChange}
-        />
+        {#if SettingsViewLazy}
+          <SettingsViewLazy
+            {status}
+            activeSubTab={settingsTab}
+            onSubTabChange={(t) => (settingsTab = t)}
+            onRefresh={refreshAll}
+            onChangeLanguage={handleLanguageChange}
+          />
+        {/if}
       {:else if activeTab === 'about'}
-        <AboutView
-          {status}
-          {updateState}
-          {connectedPlatformsCount}
-          onCheckUpdate={() => void checkForUpdates(false)}
-          onInstallUpdate={() => void installAvailableUpdate()}
-          onToggleAutoUpdate={handleToggleAutoUpdate}
-          onOpenSettings={() => openSettings('accounts')}
-        />
+        {#if AboutViewLazy}
+          <AboutViewLazy
+            {status}
+            {updateState}
+            {connectedPlatformsCount}
+            onCheckUpdate={() => void checkForUpdates(false)}
+            onInstallUpdate={() => void installAvailableUpdate()}
+            onToggleAutoUpdate={handleToggleAutoUpdate}
+            onOpenSettings={() => openSettings('accounts')}
+          />
+        {/if}
       {/if}
 
-      {#if studioMounted}
+      {#if studioMounted && StudioViewLazy}
         <div class="studio-keepalive" hidden={activeTab !== 'studio'}>
-          <StudioView
+          <StudioViewLazy
             isActive={activeTab === 'studio'}
             config={status?.config ?? null}
             whisperStatus={status?.whisper_status ?? null}

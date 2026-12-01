@@ -16,6 +16,7 @@
     sampleSubtitleLine?: string;
     hookBannerText?: string;
     embedded?: boolean;
+    isActive?: boolean;
     onOpenFolder?: (path: string) => void;
     onUseForPublish?: () => void;
   }
@@ -32,12 +33,19 @@
     sampleSubtitleLine = '',
     hookBannerText = '',
     embedded = false,
+    isActive = true,
     onOpenFolder,
     onUseForPublish,
   }: Props = $props();
 
   let showOverlay = $state(true);
   let videoEl: HTMLVideoElement | null = $state(null);
+
+  $effect(() => {
+    if (!isActive) {
+      pause();
+    }
+  });
 
   export function pause() {
     if (videoEl && !videoEl.paused) {
@@ -110,7 +118,8 @@
         {#if videoUrl}
           <video
             bind:this={videoEl}
-            src={videoUrl}
+            src={isActive ? videoUrl : undefined}
+            preload="metadata"
             poster={thumbUrl ?? undefined}
             controls
             playsinline

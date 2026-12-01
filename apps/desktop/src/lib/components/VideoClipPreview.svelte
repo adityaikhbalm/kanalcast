@@ -72,6 +72,7 @@
   let montageQueue = $state.raw<MontageSegment[]>([]);
   let montageIndex = $state(0);
   let pendingPlayRange: { start: number; end: number } | null = null;
+  let savedInactiveTime: number | null = null;
   let rafId: number | null = null;
 
   let videoSrc = $derived(mediaUrlFromPath(videoPath));
@@ -118,6 +119,7 @@
   $effect(() => {
     void videoPath;
     currentTime = 0;
+    savedInactiveTime = null;
     segmentPlayEnd = null;
     montageQueue = [];
     montageIndex = 0;
@@ -127,6 +129,9 @@
 
   $effect(() => {
     if (!isActive) {
+      if (currentTime > 0) {
+        savedInactiveTime = currentTime;
+      }
       pause();
     }
   });
@@ -250,10 +255,18 @@
     if (pendingPlayRange && videoEl) {
       const { start, end } = pendingPlayRange;
       pendingPlayRange = null;
+      savedInactiveTime = null;
       segmentPlayEnd = end;
       currentTime = start;
       videoEl.currentTime = start;
       void videoEl.play().catch(() => {});
+      return;
+    }
+    if (savedInactiveTime !== null && videoEl) {
+      const resumeSec = Math.max(0, Math.min(savedInactiveTime, safeDuration));
+      savedInactiveTime = null;
+      currentTime = resumeSec;
+      videoEl.currentTime = resumeSec;
     }
   }
 
@@ -310,7 +323,8 @@
     {#if videoSrc}
       <video
         bind:this={videoEl}
-        src={videoSrc}
+        src={isActive ? videoSrc : undefined}
+        preload="metadata"
         controls
         playsinline
         width="1280"
