@@ -1,0 +1,66 @@
+name: GPUI Spike Build (Uji A)
+
+on:
+  push:
+    branches: [spike/gpui-desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gpui-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-gpui-windows:
+    name: Build GPUI Native Desktop (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run clippy on kanalcast-gpui
+        run: cargo clippy --locked -p kanalcast-gpui --all-targets -- -D warnings
+
+      - name: Run kanalcast-gpui tests
+        run: cargo test --locked -p kanalcast-gpui
+
+      - name: Build kanalcast-gpui release binary
+        run: cargo build --locked --release -p kanalcast-gpui
+
+      - name: Stage GPUI executable & SHA256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist-gpui -Force | Out-Null
+          $dest = "dist-gpui/kanalcast-gpui-windows-x86_64.exe"
+          Copy-Item "target/release/kanalcast-gpui.exe" -Destination $dest -Force
+          $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  kanalcast-gpui-windows-x86_64.exe" | Set-Content -Path "dist-gpui/SHA256SUMS-gpui.txt" -Encoding utf8
+
+      - name: Upload Windows GPUI artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kanalcast-gpui-windows-x86_64
+          path: dist-gpui/*
+          retention-days: 7
+
+      - name: Publish Uji A GitHub Pre-Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: spike-gpui-a
+          name: "KanalCast Uji A (GPUI Native Spike)"
+          prerelease: true
+          make_latest: "false"
+          body: "Experimental GPUI native desktop spike (Uji A) on Windows x86_64. Single standalone portable executable powered by kanalcast-core."
+          files: dist-gpui/*
