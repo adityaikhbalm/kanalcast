@@ -1,0 +1,66 @@
+name: Iced Spike Build (Uji B)
+
+on:
+  push:
+    branches: [spike/iced-desktop]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: iced-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-iced-windows:
+    name: Build Iced Native Desktop (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run clippy on kanalcast-iced
+        run: cargo clippy --locked -p kanalcast-iced --all-targets -- -D warnings
+
+      - name: Run kanalcast-iced tests
+        run: cargo test --locked -p kanalcast-iced
+
+      - name: Build kanalcast-iced release binary
+        run: cargo build --locked --release -p kanalcast-iced
+
+      - name: Stage Iced executable & SHA256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist-iced -Force | Out-Null
+          $dest = "dist-iced/kanalcast-iced-windows-x86_64.exe"
+          Copy-Item "target/release/kanalcast-iced.exe" -Destination $dest -Force
+          $hash = (Get-FileHash -Path $dest -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  kanalcast-iced-windows-x86_64.exe" | Set-Content -Path "dist-iced/SHA256SUMS-iced.txt" -Encoding utf8
+
+      - name: Upload Windows Iced artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kanalcast-iced-windows-x86_64
+          path: dist-iced/*
+          retention-days: 7
+
+      - name: Publish Uji B GitHub Pre-Release
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          tag_name: spike-iced-b
+          name: "KanalCast Uji B (Iced Native Spike)"
+          prerelease: true
+          make_latest: "false"
+          body: "Experimental Iced 0.14 Elm MVU native desktop spike (Uji B) built with Clean Architecture, Hexagonal Ports, Typestate, and Static Dispatch."
+          files: dist-iced/*

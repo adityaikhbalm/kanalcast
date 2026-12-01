@@ -1,0 +1,16 @@
+[package]
+name = "kanalcast-iced"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KanalCast native desktop spike (Uji B) built with Iced 0.14 Elm MVU and Clean Architecture"
+
+[dependencies]
+chrono.workspace = true
+iced = { version = "0.14.0", features = ["wgpu", "image", "tokio", "canvas"] }
+kanalcast-core = { path = "../../crates/core" }
+rfd = "0.18"
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
