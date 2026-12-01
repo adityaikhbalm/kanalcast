@@ -7,7 +7,23 @@ updates:
       day: "monday"
       time: "08:00"
       timezone: "Asia/Jakarta"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    ignore:
+      # Skip breaking major-version bumps; schedule those intentionally.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Ignore Linux-only GTK3 transitive crates pinned upstream by Tauri v2.
+      - dependency-name: "glib*"
+      - dependency-name: "gtk*"
+      - dependency-name: "gdk*"
+      - dependency-name: "gio*"
+      - dependency-name: "webkit2gtk*"
+      - dependency-name: "soup2*"
+      - dependency-name: "soup3*"
+      - dependency-name: "javascriptcore-rs*"
+      - dependency-name: "atk*"
+      - dependency-name: "pango*"
+      - dependency-name: "cairo*"
     groups:
       rust-minor-and-patch:
         update-types:
@@ -23,7 +39,11 @@ updates:
       day: "monday"
       time: "08:00"
       timezone: "Asia/Jakarta"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 1
+    ignore:
+      # Skip breaking major-version bumps (e.g. Vite / TypeScript majors).
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       ui-minor-and-patch:
         update-types:
@@ -39,7 +59,7 @@ updates:
       day: "monday"
       time: "08:00"
       timezone: "Asia/Jakarta"
-    open-pull-requests-limit: 3
+    open-pull-requests-limit: 1
     groups:
       actions:
         patterns:
