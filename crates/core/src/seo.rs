@@ -917,6 +917,7 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         threads_post,
         hashtags,
         srt_subtitles,
+        chapters: Some(project.chapters.clone()),
     }
 }
 
@@ -987,9 +988,6 @@ fn extract_keywords(topic: &str, narration: &str, chapters: &[ChapterMarker]) ->
         tags.push(w);
     }
 
-    tags.push("sains populer".into());
-    tags.push("edukasi kesehatan".into());
-    tags.push("animasi 3d edukasi".into());
     tags
 }
 
@@ -1730,6 +1728,373 @@ pub async fn transcribe_video_to_srt(video_path: &Path, cfg: &AppConfig) -> Resu
     crate::whisper::transcribe_video_to_srt(video_path, cfg).await
 }
 
+/// Formats a timestamped `[MM:SS] text` digest of the full `.SRT` transcript within `max_chars`
+/// so AI chaptering and SEO prompts see beginning, middle, and ending rather than truncating early.
+pub fn build_sampled_srt_for_llm(srt_content: &str, max_chars: usize) -> String {
+    let cues = crate::captions::parse_srt(srt_content);
+    if cues.is_empty() || max_chars == 0 {
+        return String::new();
+    }
+
+    let formatted: Vec<String> = cues
+        .iter()
+        .filter_map(|c| {
+            let clean = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            if clean.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "[{}] {}",
+                    format_youtube_timestamp(c.start_sec),
+                    clean
+                ))
+            }
+        })
+        .collect();
+
+    if formatted.is_empty() {
+        return String::new();
+    }
+
+    let full = formatted.join("\n");
+    if full.len() <= max_chars {
+        return full;
+    }
+
+    let n = formatted.len();
+    let tail_start = n.saturating_sub(2);
+    let mut tail_lines: Vec<&str> = Vec::new();
+    let mut tail_bytes = 0usize;
+    for line in &formatted[tail_start..] {
+        let extra = if tail_lines.is_empty() { 0 } else { 1 };
+        if tail_bytes + extra + line.len() <= max_chars / 2 {
+            tail_bytes += extra + line.len();
+            tail_lines.push(line.as_str());
+        }
+    }
+
+    let head_budget = if tail_lines.is_empty() {
+        max_chars
+    } else {
+        max_chars.saturating_sub(tail_bytes + 1)
+    };
+
+    let head_limit = tail_start;
+    let avg_line_len = (full.len() / n).max(24);
+    let est_slots = (head_budget / avg_line_len).max(2).min(head_limit);
+    let mut picked_indices: Vec<usize> = Vec::new();
+    if head_limit > 0 {
+        picked_indices.push(0);
+    }
+    if est_slots > 1 && head_limit > 1 {
+        for slot in 1..est_slots {
+            let idx = (slot * head_limit) / est_slots;
+            if idx < head_limit && !picked_indices.contains(&idx) {
+                picked_indices.push(idx);
+            }
+        }
+    }
+    picked_indices.sort_unstable();
+
+    let mut out = String::new();
+    for idx in picked_indices {
+        let line = &formatted[idx];
+        let needed = if out.is_empty() {
+            line.len()
+        } else {
+            line.len() + 1
+        };
+        if out.len() + needed > head_budget {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    for line in tail_lines {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
+fn clean_offline_chapter_title(raw: &str, fallback_title: &str) -> String {
+    let first_clause = raw
+        .split(['.', '?', '!', '\n', ';'])
+        .next()
+        .unwrap_or(raw)
+        .replace(" — ", ", ")
+        .replace('—', "-")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = first_clause
+        .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .to_string();
+    if trimmed.chars().count() < 4 {
+        return fallback_title.to_string();
+    }
+    if trimmed.chars().count() <= 48 {
+        trimmed
+    } else {
+        truncate_on_word_boundary(&trimmed, 48)
+            .trim_end_matches("...")
+            .trim()
+            .to_string()
+    }
+}
+
+/// Generates YouTube-compliant chapter markers offline from timed `.SRT` cues when no LLM is available.
+pub fn detect_chapters_from_srt_offline(
+    srt_content: &str,
+    total_dur: f64,
+    is_en: bool,
+) -> Vec<ChapterMarker> {
+    let cues = crate::captions::parse_srt(srt_content);
+    if cues.is_empty() || total_dur < 35.0 {
+        return Vec::new();
+    }
+    let effective_total = total_dur.max(cues.last().map(|c| c.end_sec).unwrap_or(0.0));
+    let target = ((effective_total / 55.0).round() as usize)
+        .clamp(3, 8)
+        .min(cues.len());
+    if target < 2 {
+        return Vec::new();
+    }
+
+    let mut anchors: Vec<usize> = vec![0];
+    let mut last_start = 0.0_f64;
+
+    for k in 1..target {
+        let target_sec = effective_total * (k as f64 / target as f64);
+        if let Some((idx, cue)) = cues.iter().enumerate().skip(1).find(|(idx, c)| {
+            *idx > *anchors.last().unwrap_or(&0)
+                && c.start_sec >= target_sec.max(last_start + 15.0)
+                && c.start_sec <= effective_total - 10.0
+        }) {
+            anchors.push(idx);
+            last_start = cue.start_sec;
+        }
+    }
+
+    if anchors.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut chapters = Vec::with_capacity(anchors.len());
+    for (i, &cue_idx) in anchors.iter().enumerate() {
+        let next_idx = anchors.get(i + 1).copied().unwrap_or(cues.len());
+        let start_sec = if i == 0 {
+            0.0
+        } else {
+            cues[cue_idx].start_sec
+        };
+        let end_sec = if i + 1 < anchors.len() {
+            cues[next_idx].start_sec
+        } else {
+            effective_total
+        };
+        let excerpt = cues[cue_idx..next_idx]
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let fallback = if i == 0 {
+            if is_en {
+                "Introduction"
+            } else {
+                "Pembukaan"
+            }
+        } else if is_en {
+            "Key Discussion"
+        } else {
+            "Pembahasan Utama"
+        };
+        let title = if i == 0 {
+            let candidate = clean_offline_chapter_title(&cues[cue_idx].text, fallback);
+            if candidate.split_whitespace().count() >= 2 {
+                candidate
+            } else {
+                fallback.to_string()
+            }
+        } else {
+            clean_offline_chapter_title(&cues[cue_idx].text, fallback)
+        };
+
+        chapters.push(ChapterMarker {
+            index: i + 1,
+            start_sec,
+            end_sec,
+            title,
+            narration_excerpt: if excerpt.is_empty() {
+                None
+            } else {
+                Some(truncate_on_word_boundary(&excerpt, 240))
+            },
+        });
+    }
+
+    chapters
+}
+
+fn sanitize_chapters(raw_items: &[serde_json::Value], total_dur: f64) -> Vec<ChapterMarker> {
+    let mut pairs: Vec<(f64, String)> = Vec::new();
+    for item in raw_items {
+        let Some(start) = item["start_sec"].as_f64() else {
+            continue;
+        };
+        if !start.is_finite() || start < 0.0 || start >= total_dur {
+            continue;
+        }
+        let raw_title = item["title"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .replace(" — ", ", ")
+            .replace('—', "-")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if raw_title.is_empty() {
+            continue;
+        }
+        let clean_title = if raw_title.chars().count() > 68 {
+            truncate_on_word_boundary(&raw_title, 68)
+                .trim_end_matches("...")
+                .trim()
+                .to_string()
+        } else {
+            raw_title
+        };
+        if !clean_title.is_empty() {
+            pairs.push((start, clean_title));
+        }
+    }
+
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    pairs[0].0 = 0.0;
+
+    let mut filtered: Vec<(f64, String)> = Vec::new();
+    for (idx, (start, title)) in pairs.into_iter().enumerate() {
+        if idx == 0 {
+            filtered.push((0.0, title));
+        } else if let Some(prev) = filtered.last() {
+            if start - prev.0 >= 10.0 {
+                filtered.push((start, title));
+            }
+        }
+    }
+
+    let len = filtered.len();
+    let mut out = Vec::with_capacity(len);
+    for (i, (start, title)) in filtered.iter().enumerate() {
+        let end = filtered
+            .get(i + 1)
+            .map(|(s, _)| *s)
+            .unwrap_or(total_dur)
+            .max(*start + 1.0);
+        out.push(ChapterMarker {
+            index: i + 1,
+            start_sec: *start,
+            end_sec: end,
+            title: title.clone(),
+            narration_excerpt: None,
+        });
+    }
+    out
+}
+
+fn populate_chapter_excerpts(chapters: &mut [ChapterMarker], srt_content: &str) {
+    let cues = crate::captions::parse_srt(srt_content);
+    if cues.is_empty() {
+        return;
+    }
+    for ch in chapters.iter_mut() {
+        let text = cues
+            .iter()
+            .filter(|c| c.start_sec >= ch.start_sec && c.start_sec < ch.end_sec)
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !clean.is_empty() {
+            ch.narration_excerpt = Some(truncate_on_word_boundary(&clean, 240));
+        }
+    }
+}
+
+/// Detects meaningful timestamped YouTube chapters from `.SRT` using configured LLM,
+/// falling back cleanly to structured offline SRT segmentation if LLM is unconfigured/fails.
+pub async fn detect_chapters_from_srt(
+    project: &ProjectImport,
+    srt_content: &str,
+    cfg: &AppConfig,
+) -> Result<Vec<ChapterMarker>> {
+    let cues = crate::captions::parse_srt(srt_content);
+    let total_dur = project
+        .probe
+        .as_ref()
+        .map(|p| p.duration_sec)
+        .or_else(|| cues.last().map(|c| c.end_sec))
+        .or_else(|| project.chapters.last().map(|c| c.end_sec))
+        .unwrap_or(60.0);
+    let is_en = cfg.default_language.eq_ignore_ascii_case("en")
+        || cfg.ui_language.eq_ignore_ascii_case("en");
+    let sampled = build_sampled_srt_for_llm(srt_content, 12_000);
+    if sampled.is_empty() || total_dur < 35.0 {
+        return Ok(project.chapters.clone());
+    }
+
+    let lang_hint = if is_en {
+        "Write chapter titles in concise, natural English (2-6 words each, never use em-dash '—')."
+    } else {
+        "Tulis judul bab dalam Bahasa Indonesia alami singkat (2-6 kata, jangan pernah pakai tanda em-dash '—')."
+    };
+    let prompt = format!(
+        "You are an expert YouTube video editor creating clickable YouTube chapters.\n\
+         Video topic: {}\n\
+         Total duration: {:.1} seconds.\n\
+         {lang_hint}\n\
+         Timestamped transcript:\n{sampled}\n\n\
+         Segment the entire video into 3 to 8 clear topic chapters covering 00:00 through the conclusion.\n\
+         Rules: first chapter MUST start at start_sec: 0, timestamps must increase monotonically, and each chapter must be at least 15 seconds apart.\n\
+         Return STRICT JSON ONLY:\n\
+         {{\"chapters\": [{{\"start_sec\": 0, \"title\": \"Opening Hook\"}}]}}",
+        project.name, total_dur
+    );
+
+    if let Ok(raw) = call_configured_llm(cfg, &prompt, true).await {
+        let cleaned = extract_json_object(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) {
+            if let Some(arr) = val["chapters"].as_array() {
+                let mut chapters = sanitize_chapters(arr, total_dur);
+                if chapters.len() >= 2 {
+                    populate_chapter_excerpts(&mut chapters, srt_content);
+                    return Ok(chapters);
+                }
+            }
+        }
+    }
+
+    let offline = detect_chapters_from_srt_offline(srt_content, total_dur, is_en);
+    if offline.len() >= 2 {
+        Ok(offline)
+    } else {
+        Ok(project.chapters.clone())
+    }
+}
+
 /// Optional LLM packaging enhancer (Gemini / OpenAI / OpenAI-Compatible / Anthropic).
 pub async fn enhance_seo_with_llm(
     project: &ProjectImport,
@@ -1745,24 +2110,63 @@ pub async fn enhance_seo_with_llm(
         )
     };
 
+    let cues = crate::captions::parse_srt(&base.srt_subtitles);
+    let total_dur = project
+        .probe
+        .as_ref()
+        .map(|p| p.duration_sec)
+        .or_else(|| cues.last().map(|c| c.end_sec))
+        .or_else(|| project.chapters.last().map(|c| c.end_sec))
+        .unwrap_or(60.0);
+    let is_en = cfg.default_language.eq_ignore_ascii_case("en")
+        || cfg.ui_language.eq_ignore_ascii_case("en");
+    let sampled_srt = build_sampled_srt_for_llm(&base.srt_subtitles, 12_000);
+    let transcript_block = if !sampled_srt.is_empty() {
+        format!("Timestamped transcript:\n{sampled_srt}")
+    } else {
+        format!(
+            "Narration excerpt: {}",
+            project.narration_text.chars().take(6000).collect::<String>()
+        )
+    };
+
+    let needs_chapters = project.chapters.len() <= 1 && !sampled_srt.is_empty() && total_dur >= 35.0;
+    let chapters_instruction = if needs_chapters {
+        format!(
+            "Existing chapters only contain a single placeholder. Derive 3 to 8 accurate YouTube chapters across the full {:.0}s timeline from the [MM:SS] transcript above, put them in JSON `chapters`: [{{\"start_sec\": 0, \"title\": \"...\"}}], AND list those exact `MM:SS Title` lines inside `youtube_description`.",
+            total_dur
+        )
+    } else {
+        format!(
+            "Existing chapters:\n{}\nPreserve these exact chapter timestamps in `youtube_description`.",
+            build_chapters_block(&project.chapters)
+        )
+    };
+    let lang_rule = if is_en {
+        "Write all titles, descriptions, tags, captions, and Threads copy in natural English (never use em-dash '—')."
+    } else {
+        "Tulis semua judul, deskripsi, tag, caption, dan Threads dalam Bahasa Indonesia alami (jangan pernah pakai em-dash '—')."
+    };
+
     let prompt = format!(
-        "You are an expert Indonesian YouTube & short-form content strategist.\n\
+        "You are an expert YouTube & short-form content strategist.\n\
         Topic: {}\n\
-        Narration excerpt: {}\n\
-        Chapters:\n{}{}\n\
+        Total duration: {:.1} seconds.\n\
+        {lang_rule}\n\
+        {transcript_block}\n\
+        {chapters_instruction}{style_block}\n\
         Return ONLY valid JSON (never use em-dash '—') with keys:\n\
-        - primary_title (string, 42-62 chars Indonesian, high curiosity without clickbait)\n\
+        - primary_title (string, 42-62 chars, high curiosity without clickbait)\n\
         - alt_titles (array of 3 strings)\n\
-        - youtube_description (string preserving the exact chapter timestamps)\n\
-        - youtube_tags (array of 12-18 Indonesian/English search tags, total <= 480 chars)\n\
+        - chapters (optional array of {{\"start_sec\": number, \"title\": string}} starting at 0)\n\
+        - youtube_description (string summarizing video value + full timestamped chapters list + hashtags)\n\
+        - youtube_tags (array of 12-18 relevant search tags, total <= 480 chars)\n\
         - instagram_caption (string <= 1500 chars with 4-5 niche hashtags)\n\
         - tiktok_caption (string <= 300 chars with strong SEO hook + 4 hashtags)\n\
         - facebook_caption (string with discussion question)\n\
-        - threads_post (string <= 480 chars conversational Indonesian insight + 1 open question, no em-dash)",
+        - threads_post (string <= 480 chars conversational insight + 1 open question, no em-dash)",
         project.name,
-        project.narration_text.chars().take(1800).collect::<String>(),
-        build_chapters_block(&project.chapters),
-        style_block,
+        total_dur,
     );
 
     let raw_text = call_configured_llm(cfg, &prompt, true).await?;
@@ -1772,6 +2176,28 @@ pub async fn enhance_seo_with_llm(
     let sanitize = |s: &str| s.trim().replace(" — ", ", ").replace('—', ", ");
 
     let mut out = base.clone();
+    let mut final_chapters = project.chapters.clone();
+    if needs_chapters {
+        let mut parsed_chaps = parsed["chapters"]
+            .as_array()
+            .map(|arr| sanitize_chapters(arr, total_dur))
+            .unwrap_or_default();
+        if parsed_chaps.len() >= 2 {
+            populate_chapter_excerpts(&mut parsed_chaps, &base.srt_subtitles);
+            final_chapters = parsed_chaps;
+        } else {
+            let offline = detect_chapters_from_srt_offline(&base.srt_subtitles, total_dur, is_en);
+            if offline.len() >= 2 {
+                final_chapters = offline;
+            }
+        }
+    }
+    out.chapters = if final_chapters.is_empty() {
+        None
+    } else {
+        Some(final_chapters.clone())
+    };
+
     if let Some(t) = parsed["primary_title"].as_str() {
         out.primary_title = sanitize(t);
     }
@@ -1791,6 +2217,10 @@ pub async fn enhance_seo_with_llm(
 
     if let Some(d) = parsed["youtube_description"].as_str() {
         let mut desc = sanitize(d);
+        if final_chapters.len() >= 2 && !desc.contains("00:00") {
+            let header = if is_en { "Chapters:" } else { "Daftar Bab:" };
+            desc.push_str(&format!("\n\n{header}\n{}", build_chapters_block(&final_chapters)));
+        }
         let footer = cfg.brand_youtube_footer.trim();
         if !footer.is_empty() && !desc.contains(footer) {
             desc.push_str("\n\n");
@@ -1903,5 +2333,59 @@ mod tests {
             extract_json_object("Here is the JSON:\n```json\n{\"primary_title\":\"Halo\"}\n```"),
             "{\"primary_title\":\"Halo\"}"
         );
+    }
+
+    #[test]
+    fn offline_chapter_detection_splits_timed_srt_into_valid_youtube_chapters() {
+        let mut srt = String::new();
+        let topics = [
+            "Jam pertama tidak tidur tubuh masih terasa normal.",
+            "Setelah delapan belas jam koordinasi mata dan tangan mulai turun.",
+            "Dua puluh empat jam tanpa tidur memicu mikrotidur mendadak.",
+            "Kortisol naik tajam membuat emosi mudah tersinggung.",
+            "Cara paling aman memulihkan ritme sirkadian setelah begadang.",
+        ];
+        for i in 0..25usize {
+            let s = i * 12;
+            let e = s + 10;
+            let topic = topics[i / 5];
+            srt.push_str(&format!(
+                "{}\n{} --> {}\n{} Kalimat tambahan segmen {i}.\n\n",
+                i + 1,
+                format_srt_time(s as f64),
+                format_srt_time(e as f64),
+                topic
+            ));
+        }
+
+        let chaps = detect_chapters_from_srt_offline(&srt, 300.0, false);
+        assert!(chaps.len() >= 3, "expected >= 3 chapters, got {}", chaps.len());
+        assert_eq!(chaps[0].start_sec, 0.0);
+        for w in chaps.windows(2) {
+            assert!(w[1].start_sec - w[0].start_sec >= 15.0);
+        }
+        let block = build_chapters_block(&chaps);
+        assert!(block.starts_with("00:00 "));
+        assert!(block.lines().count() >= 3);
+    }
+
+    #[test]
+    fn sampled_srt_covers_full_timeline_within_budget() {
+        let mut srt = String::new();
+        for i in 0..80usize {
+            let s = i * 10;
+            let e = s + 8;
+            srt.push_str(&format!(
+                "{}\n{} --> {}\nPenjelasan rinci bagian {i} tentang efek kurang tidur pada otak.\n\n",
+                i + 1,
+                format_srt_time(s as f64),
+                format_srt_time(e as f64),
+            ));
+        }
+
+        let sampled = build_sampled_srt_for_llm(&srt, 1200);
+        assert!(sampled.len() <= 1200);
+        assert!(sampled.contains("[00:00]"));
+        assert!(sampled.contains("[13:10]"));
     }
 }

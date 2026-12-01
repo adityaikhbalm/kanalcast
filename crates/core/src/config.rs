@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 #[cfg(target_os = "windows")]
 const KEYRING_SERVICE: &str = "kanalcast";
@@ -281,6 +282,25 @@ impl SecretKey {
         )
     }
 
+    /// Only user-entered AI/Whisper API keys may be revealed on demand over desktop IPC.
+    /// OAuth tokens, client secrets, R2 keys, and the AES-256-GCM queue encryption key are write-only.
+    pub fn is_revealable_in_ui(&self) -> bool {
+        self.is_llm_or_whisper_key()
+    }
+
+    /// OAuth access/refresh tokens and the AES-256-GCM master encryption key never expose
+    /// trailing characters in masked status hints.
+    pub fn allows_masked_hint(&self) -> bool {
+        !matches!(
+            self,
+            Self::YoutubeRefreshToken
+                | Self::MetaAccessToken
+                | Self::ThreadsAccessToken
+                | Self::TiktokRefreshToken
+                | Self::QueueEncryptionKey
+        )
+    }
+
     pub fn env_name(&self) -> &'static str {
         match self {
             SecretKey::YoutubeClientId => "YOUTUBE_CLIENT_ID",
@@ -450,6 +470,20 @@ impl AppConfig {
 
 pub struct SecretStore;
 
+/// Extracts a normalized `scheme://host:port` origin string for safe host-equality checks.
+pub fn url_origin_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    let origin = parsed.origin();
+    if !origin.is_tuple() {
+        return None;
+    }
+    Some(origin.ascii_serialization().to_ascii_lowercase())
+}
+
 impl SecretStore {
     /// Rejects accidental misconfiguration such as pasting a Base URL into an API key field.
     pub fn validate_secret_value(key: SecretKey, value: &str) -> Result<()> {
@@ -479,8 +513,8 @@ impl SecretStore {
         Ok(())
     }
 
-    /// Produces a non-sensitive masked display preview (e.g. `sk-a••••Ikfr`) so the UI can
-    /// confirm a secret is saved without ever exposing the full credential.
+    /// Produces a minimal redacted preview (at most the last 4 characters, e.g. `••••Ikfr`)
+    /// for user-entered API keys/IDs only. OAuth tokens and AES master keys return empty hints.
     pub fn mask_secret_hint(key: SecretKey, raw: &str) -> String {
         let trimmed = raw.trim();
         if key.is_llm_or_whisper_key() {
@@ -489,34 +523,21 @@ impl SecretStore {
                 return "INVALID_URL".to_string();
             }
         }
+        if !key.allows_masked_hint() {
+            return String::new();
+        }
         let chars: Vec<char> = trimmed.chars().collect();
-        if chars.len() >= 14 {
-            let head: String = chars[..4].iter().collect();
+        if chars.len() >= 16 {
             let tail: String = chars[chars.len() - 4..].iter().collect();
-            format!("{head}••••{tail}")
-        } else if chars.len() >= 8 {
-            let head: String = chars[..2].iter().collect();
-            let tail: String = chars[chars.len() - 2..].iter().collect();
-            format!("{head}••••{tail}")
+            format!("••••{tail}")
         } else {
             "••••••••".to_string()
         }
     }
 
-    /// Lookup order:
-    /// - In CI (`GITHUB_ACTIONS` / `CI` / `KANALCAST_PREFER_ENV`): Env var -> OS Credential Manager -> DPAPI fallback
-    /// - On Local Desktop: OS Credential Manager -> DPAPI fallback -> Env var fallback
-    pub fn get(key: SecretKey) -> Option<String> {
-        let env_first = prefer_env_overrides();
-        if env_first {
-            if let Ok(val) = std::env::var(key.env_name()) {
-                let trimmed = val.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_string());
-                }
-            }
-        }
-
+    /// Reads ONLY from persistent local storage (Windows Credential Manager or DPAPI vault),
+    /// never falling back to ambient OS environment variables.
+    pub fn get_stored_only(key: SecretKey) -> Option<String> {
         #[cfg(target_os = "windows")]
         {
             if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key.env_name()) {
@@ -534,6 +555,26 @@ impl SecretStore {
                     return Some(val.clone());
                 }
             }
+        }
+        None
+    }
+
+    /// Lookup order:
+    /// - In CI (`GITHUB_ACTIONS` / `CI` / `KANALCAST_PREFER_ENV`): Env var -> OS Credential Manager -> DPAPI fallback
+    /// - On Local Desktop: OS Credential Manager -> DPAPI fallback -> Env var fallback
+    pub fn get(key: SecretKey) -> Option<String> {
+        let env_first = prefer_env_overrides();
+        if env_first {
+            if let Ok(val) = std::env::var(key.env_name()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+
+        if let Some(stored) = Self::get_stored_only(key) {
+            return Some(stored);
         }
 
         if !env_first {
@@ -567,14 +608,36 @@ impl SecretStore {
                     Self::cleanup_corrupted_legacy_llm_key(key);
                     return Ok(());
                 }
+                // Remove any stale keyring value before writing to the DPAPI fallback so the old
+                // keyring entry cannot shadow the newly saved value on future reads.
+                let _ = entry.delete_credential();
             }
         }
 
-        let mut map = Self::read_fallback_map().unwrap_or_default();
+        let mut map = Self::read_fallback_map()?;
         map.insert(key.env_name().to_string(), trimmed.to_string());
         Self::write_fallback_map(&map)?;
         Self::cleanup_corrupted_legacy_llm_key(key);
         Ok(())
+    }
+
+    /// Migrates a stored legacy `LLM_API_KEY` into the previous provider's isolated key slot
+    /// before switching providers so the legacy key can never be sent to a new provider/host.
+    pub fn migrate_legacy_llm_key_on_provider_change(prev_provider: &str, next_provider: &str) {
+        if prev_provider.trim().eq_ignore_ascii_case(next_provider.trim()) {
+            return;
+        }
+        let Some(legacy) = Self::get_stored_only(SecretKey::LlmApiKey) else {
+            return;
+        };
+        let prev_slot = SecretKey::for_llm_provider(prev_provider);
+        if prev_slot != SecretKey::LlmApiKey
+            && Self::get_stored_only(prev_slot).is_none()
+            && Self::validate_secret_value(prev_slot, &legacy).is_ok()
+        {
+            let _ = Self::set(prev_slot, &legacy);
+        }
+        let _ = Self::delete(SecretKey::LlmApiKey);
     }
 
     /// If a user saves a valid provider-specific LLM key while an older legacy `LLM_API_KEY`
@@ -587,7 +650,7 @@ impl SecretStore {
                 | SecretKey::LlmApiKeyCompatible
                 | SecretKey::LlmApiKeyAnthropic
         ) {
-            if let Some(legacy) = Self::get(SecretKey::LlmApiKey) {
+            if let Some(legacy) = Self::get_stored_only(SecretKey::LlmApiKey) {
                 let lower = legacy.trim().to_ascii_lowercase();
                 if lower.starts_with("http://") || lower.starts_with("https://") {
                     let _ = Self::delete(SecretKey::LlmApiKey);
@@ -604,7 +667,7 @@ impl SecretStore {
             }
         }
 
-        let mut map = Self::read_fallback_map().unwrap_or_default();
+        let mut map = Self::read_fallback_map()?;
         if map.remove(key.env_name()).is_some() {
             Self::write_fallback_map(&map)?;
         }
@@ -627,26 +690,51 @@ impl SecretStore {
         None
     }
 
-    /// Resolves the Whisper API key: prefers dedicated `WHISPER_API_KEY`, falling back to
-    /// the active LLM key only when Whisper targets the exact same OpenAI or OpenAI-compatible origin.
-    pub fn whisper_api_key(cfg: &AppConfig) -> Option<String> {
+    /// Resolves the Whisper API key for a concrete target `endpoint_url`, enforcing strict origin
+    /// matching so a custom `LLM_API_KEY_COMPATIBLE` is never sent to `api.openai.com` and a
+    /// dedicated OpenAI `WHISPER_API_KEY` is never sent to an unrelated third-party LLM host.
+    pub fn whisper_api_key_for_endpoint(cfg: &AppConfig, endpoint_url: &str) -> Option<String> {
+        let target_origin = url_origin_key(endpoint_url)?;
+        let saved_w_origin = if cfg.whisper_base_url.trim().is_empty() {
+            Some("https://api.openai.com".to_string())
+        } else {
+            url_origin_key(&cfg.whisper_base_url)
+        };
+
         if let Some(key) = Self::get(SecretKey::WhisperApiKey) {
-            return Some(key);
-        }
-        let w_base = cfg.whisper_base_url.trim().trim_end_matches('/');
-        if cfg.llm_provider.eq_ignore_ascii_case("openai") {
-            if w_base.is_empty() || w_base.eq_ignore_ascii_case("https://api.openai.com/v1") {
-                return Self::llm_api_key_for_provider(cfg, "openai");
+            if saved_w_origin.as_deref() == Some(target_origin.as_str()) {
+                return Some(key);
             }
             return None;
         }
-        if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible") {
-            let l_base = cfg.llm_base_url.trim().trim_end_matches('/');
-            if !l_base.is_empty() && (w_base.is_empty() || w_base.eq_ignore_ascii_case(l_base)) {
-                return Self::llm_api_key_for_provider(cfg, "openai_compatible");
-            }
+
+        if cfg.llm_provider.eq_ignore_ascii_case("openai")
+            && target_origin == "https://api.openai.com"
+        {
+            return Self::llm_api_key_for_provider(cfg, "openai");
+        }
+        if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
+            && url_origin_key(&cfg.llm_base_url).as_deref() == Some(target_origin.as_str())
+        {
+            return Self::llm_api_key_for_provider(cfg, "openai_compatible");
         }
         None
+    }
+
+    /// Resolves the Whisper API key for the currently configured online Whisper endpoint.
+    pub fn whisper_api_key(cfg: &AppConfig) -> Option<String> {
+        let has_dedicated = Self::get(SecretKey::WhisperApiKey).is_some();
+        let effective_base = if !cfg.whisper_base_url.trim().is_empty() {
+            cfg.whisper_base_url.trim()
+        } else if !has_dedicated
+            && cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
+            && !cfg.llm_base_url.trim().is_empty()
+        {
+            cfg.llm_base_url.trim()
+        } else {
+            "https://api.openai.com/v1"
+        };
+        Self::whisper_api_key_for_endpoint(cfg, effective_base)
     }
 
     fn fallback_path() -> Result<PathBuf> {
@@ -755,7 +843,8 @@ impl SecretStore {
             }
 
             if let Some(raw) = found {
-                hints.insert(key, Self::mask_secret_hint(key, &raw));
+                let guarded = Zeroizing::new(raw);
+                hints.insert(key, Self::mask_secret_hint(key, &guarded));
             }
         }
         hints
@@ -797,6 +886,7 @@ impl SecretStore {
             .filter_map(|k| {
                 hints
                     .get(k)
+                    .filter(|h| !h.is_empty())
                     .map(|h| (k.env_name().to_string(), h.clone()))
             })
             .collect();
@@ -1002,12 +1092,55 @@ mod tests {
                 SecretKey::LlmApiKeyCompatible,
                 "sk-airo-1234567890abcdef"
             ),
-            "sk-a••••cdef"
+            "••••cdef"
         );
         assert_eq!(
             SecretStore::mask_secret_hint(SecretKey::LlmApiKey, "short"),
             "••••••••"
         );
+        // OAuth tokens and AES master encryption key never leak trailing characters.
+        assert_eq!(
+            SecretStore::mask_secret_hint(
+                SecretKey::YoutubeRefreshToken,
+                "1//0g_very_long_oauth_refresh_token_secret"
+            ),
+            ""
+        );
+        assert_eq!(
+            SecretStore::mask_secret_hint(
+                SecretKey::QueueEncryptionKey,
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            ""
+        );
+    }
+
+    #[test]
+    fn reveal_allowlist_forbids_tokens_r2_and_master_keys() {
+        assert!(SecretKey::LlmApiKeyCompatible.is_revealable_in_ui());
+        assert!(SecretKey::WhisperApiKey.is_revealable_in_ui());
+        assert!(!SecretKey::YoutubeRefreshToken.is_revealable_in_ui());
+        assert!(!SecretKey::MetaAccessToken.is_revealable_in_ui());
+        assert!(!SecretKey::QueueEncryptionKey.is_revealable_in_ui());
+        assert!(!SecretKey::R2SecretAccessKey.is_revealable_in_ui());
+        assert!(!SecretKey::YoutubeClientSecret.is_revealable_in_ui());
+    }
+
+    #[test]
+    fn url_origin_key_normalizes_origins_for_host_isolation() {
+        assert_eq!(
+            url_origin_key("https://api.inferhub.dev/v1/chat/completions"),
+            Some("https://api.inferhub.dev".to_string())
+        );
+        assert_eq!(
+            url_origin_key("https://API.OPENAI.COM/v1/models"),
+            Some("https://api.openai.com".to_string())
+        );
+        assert_ne!(
+            url_origin_key("https://api.inferhub.dev/v1"),
+            url_origin_key("https://api.openai.com/v1")
+        );
+        assert_eq!(url_origin_key(""), None);
     }
 
     #[test]
@@ -1065,6 +1198,7 @@ mod tests {
 mod win_dpapi {
     use crate::error::{KanalCastError, Result};
     use std::ptr::{null, null_mut};
+    use zeroize::Zeroize;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
@@ -1096,12 +1230,13 @@ mod win_dpapi {
                 "Windows DPAPI CryptProtectData failed.".into(),
             ));
         }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
-                .to_vec();
-        unsafe {
+        let bytes = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+            let copied = slice.to_vec();
+            slice.zeroize();
             LocalFree(out_blob.pbData as _);
-        }
+            copied
+        };
         Ok(bytes)
     }
 
@@ -1131,12 +1266,13 @@ mod win_dpapi {
                 "Windows DPAPI CryptUnprotectData failed.".into(),
             ));
         }
-        let bytes =
-            unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) }
-                .to_vec();
-        unsafe {
+        let bytes = unsafe {
+            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
+            let copied = slice.to_vec();
+            slice.zeroize();
             LocalFree(out_blob.pbData as _);
-        }
+            copied
+        };
         Ok(bytes)
     }
 }

@@ -1,13 +1,15 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { sanitizeProjectFileBaseName } from './studioWorkspace';
 import { validateExternalHttpsUrl } from './security';
 import type {
   AlgorithmReport,
   AnalyticsSyncSummary,
   AppConfig,
   AudioPeak,
+  ChapterMarker,
   ClipPreset,
   ClipResult,
   ContentTemplate,
@@ -102,6 +104,26 @@ export async function pickExecutable(): Promise<string | null> {
     directory: false,
     multiple: false,
     filters: [{ name: 'Executable Binary', extensions: ['exe', 'bin', ''] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickProjectFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'KanalCast Project', extensions: ['kanalcast'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function saveProjectFileDialog(defaultName: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const base = sanitizeProjectFileBaseName(defaultName);
+  const selected = await saveDialog({
+    defaultPath: `${base}.kanalcast`,
+    filters: [{ name: 'KanalCast Project', extensions: ['kanalcast'] }],
   });
   return typeof selected === 'string' ? selected : null;
 }
@@ -202,6 +224,16 @@ export const api = {
   importProject: (path: string) => invoke<ProjectImport>('import_project_cmd', { path }),
   listProjects: () => invoke<ProjectImport[]>('list_projects_cmd'),
   deleteProject: (projectId: string) => invoke<void>('delete_project_cmd', { projectId }),
+  saveStudioWorkspace: (projectId: string, stateJson: string) =>
+    invoke<void>('save_studio_workspace_cmd', { projectId, stateJson }),
+  loadStudioWorkspace: (projectId?: string | null) =>
+    invoke<string | null>('load_studio_workspace_cmd', { projectId: projectId ?? null }),
+  saveProjectFile: (outputPath: string, stateJson: string) =>
+    invoke<string>('save_project_file_cmd', { outputPath, stateJson }),
+  loadProjectFile: (inputPath: string) =>
+    invoke<string>('load_project_file_cmd', { inputPath }),
+  detectChapters: (project: ProjectImport, srtContent: string) =>
+    invoke<ChapterMarker[]>('detect_chapters_cmd', { project, srtContent }),
   generateSeo: (project: ProjectImport) => invoke<SeoPackage>('generate_seo_cmd', { project }),
   enhanceSeoAi: (project: ProjectImport, base: SeoPackage) =>
     invoke<SeoPackage>('enhance_seo_ai_cmd', { project, base }),
@@ -271,7 +303,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.2.8',
+    version: '0.3.0',
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {

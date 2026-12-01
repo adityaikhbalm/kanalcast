@@ -33,7 +33,6 @@ jobs:
     name: Dependency Vulnerability Audit (RustSec & pnpm)
     permissions:
       contents: read
-      checks: write
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,16 +48,19 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
-      - name: Audit frontend production dependencies (pnpm)
-        run: pnpm --dir apps/desktop audit --prod --audit-level=high
+      - name: Audit frontend workspace dependencies (prod & build toolchain)
+        run: pnpm audit --audit-level=high
+
+      - name: Install prebuilt cargo-audit
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit
 
       - name: Audit Rust dependencies (RustSec)
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
 
   repo-hygiene:
     name: Version Sync & Privacy Guard

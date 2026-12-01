@@ -187,6 +187,7 @@ export interface ClipPreset {
   split_face_zoom?: number;
   output_fps?: number;
   hw_encoder?: 'auto' | 'cpu' | 'nvenc' | 'qsv' | 'amf' | string;
+  custom_track_keyframes?: FaceTrackKeyframe[] | null;
 }
 
 export interface FaceTrackKeyframe {
@@ -255,6 +256,100 @@ export interface SeoPackage {
   threads_post?: string;
   hashtags: string[];
   srt_subtitles: string;
+  chapters?: ChapterMarker[] | null;
+}
+
+export type StudioTarget =
+  | 'youtube'
+  | 'youtube_shorts'
+  | 'instagram'
+  | 'tiktok'
+  | 'facebook'
+  | 'threads';
+
+export type StudioLeftToolTab = 'clips' | 'framing' | 'subtitles' | 'audio_brand' | 'chapters';
+
+export interface StudioWorkspaceSnapshot {
+  schema_version: 1;
+  saved_at: string;
+  project_path_input: string;
+  project: ProjectImport;
+  seo: SeoPackage | null;
+  word_timestamps: WordTimestamp[];
+  audio_peaks: AudioPeak[];
+  narration_source: 'none' | 'script_file' | 'whisper_audio';
+  script_file_name: string | null;
+  ai_enhanced: boolean;
+  rendered_clips: ClipResult[];
+  active_clip_path: string | null;
+  selected_preset_id: string | null;
+  publish_media_overrides: Partial<Record<StudioTarget, string>>;
+  active_target: StudioTarget;
+  preview_stage_mode: 'source' | 'clip';
+  left_tool_tab: StudioLeftToolTab;
+  schedule_local: string;
+
+  clip_start: number;
+  clip_end: number;
+  clip_crop_mode: VerticalCropMode;
+  clip_pan_x: number;
+  auto_track_face: boolean;
+  track_keyframes: FaceTrackKeyframe[];
+  manual_focus_count: number;
+  burn_subtitles: boolean;
+  karaoke_subtitles: boolean;
+  subtitle_style: string;
+  subtitle_font: string;
+  subtitle_position: string;
+  subtitle_font_size: number;
+  subtitle_max_words: number;
+  hook_banner_text: string;
+  hook_banner_sec: number;
+  outro_cta_text: string;
+  remove_silence: boolean;
+  silence_threshold_db: number;
+  silence_min_sec: number;
+  voice_enhance: boolean;
+  bgm_path: string;
+  bgm_volume: number;
+  target_lufs: number;
+  show_progress_bar: boolean;
+  watermark_path: string;
+  watermark_opacity: number;
+  watermark_position: string;
+  split_face_zoom: number;
+  split_face_x: number;
+  split_face_y: number;
+  output_fps: number;
+  hw_encoder: string;
+
+  yt_title: string;
+  yt_description: string;
+  yt_tags_text: string;
+  yt_playlist_id: string;
+  yt_thumb_path: string;
+  yt_srt_path: string;
+  yt_first_comment: string;
+  yt_privacy: 'private' | 'unlisted' | 'public';
+
+  shorts_title: string;
+  shorts_description: string;
+  shorts_tags_text: string;
+  shorts_related_video_id: string;
+  shorts_first_comment: string;
+  last_published_short_id: string | null;
+
+  ig_caption: string;
+  ig_first_comment: string;
+  tt_caption: string;
+  fb_title: string;
+  fb_caption: string;
+  fb_as_reel: boolean;
+  fb_first_comment: string;
+  th_text: string;
+  th_attach_video: boolean;
+  th_topic_tag: string;
+  th_reply_control: string;
 }
 
 export interface YoutubePayload {

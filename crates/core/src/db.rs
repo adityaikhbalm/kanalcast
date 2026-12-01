@@ -96,6 +96,12 @@ impl Database {
                 data_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS studio_workspaces (
+                project_id TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -133,7 +139,46 @@ impl Database {
     pub fn delete_project(&self, id: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        conn.execute("DELETE FROM studio_workspaces WHERE project_id = ?1", params![id])?;
         Ok(())
+    }
+
+    pub fn upsert_studio_workspace(&self, project_id: &str, state_json: &str) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO studio_workspaces (project_id, state_json, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET
+               state_json = excluded.state_json,
+               updated_at = excluded.updated_at",
+            params![project_id, state_json, Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_studio_workspace(&self, project_id: &str) -> Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT state_json FROM studio_workspaces WHERE project_id = ?1")?;
+        let mut rows = stmt.query(params![project_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn get_latest_studio_workspace(&self) -> Result<Option<(String, String)>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT project_id, state_json FROM studio_workspaces ORDER BY updated_at DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?)))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn upsert_job(&self, job: &ScheduledJob) -> Result<()> {
@@ -420,5 +465,35 @@ mod tests {
         let latest = db.latest_metrics(None).unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].views, 950);
+    }
+
+    #[test]
+    fn roundtrip_studio_workspace_and_cascade_delete() {
+        let db = Database::open_in_memory().unwrap();
+        let proj = ProjectImport {
+            id: "proj-1".into(),
+            name: "Tidak Tidur 24 Jam".into(),
+            root_dir: "D:\\Videos\\24h".into(),
+            master_video_path: None,
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters: Vec::new(),
+            recommended_clips: Vec::new(),
+            probe: None,
+            created_at: Utc::now(),
+        };
+        db.upsert_project(&proj).unwrap();
+        db.upsert_studio_workspace("proj-1", r#"{"schema_version":1,"yt_title":"Test"}"#)
+            .unwrap();
+
+        let fetched = db.get_studio_workspace("proj-1").unwrap();
+        assert!(fetched.unwrap().contains("Test"));
+
+        let latest = db.get_latest_studio_workspace().unwrap().unwrap();
+        assert_eq!(latest.0, "proj-1");
+
+        db.delete_project("proj-1").unwrap();
+        assert!(db.get_studio_workspace("proj-1").unwrap().is_none());
+        assert!(db.get_latest_studio_workspace().unwrap().is_none());
     }
 }

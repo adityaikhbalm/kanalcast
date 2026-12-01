@@ -29,6 +29,8 @@
     | 'bookmark'
     | 'list'
     | 'grid'
+    | 'play'
+    | 'save'
     | 'info';
 
   interface Props {
@@ -140,6 +142,11 @@
     <rect x="11.5" y="3" width="5.5" height="5.5" rx="1" />
     <rect x="3" y="11.5" width="5.5" height="5.5" rx="1" />
     <rect x="11.5" y="11.5" width="5.5" height="5.5" rx="1" />
+  {:else if name === 'play'}
+    <path d="M5.5 3.8L16 10L5.5 16.2V3.8Z" fill="currentColor" stroke="none" />
+  {:else if name === 'save'}
+    <path d="M3.5 3.5H13.8L16.5 6.2V16.5H3.5V3.5Z" />
+    <path d="M6.5 3.5V7.5H12.5V3.5M6.5 16.5V11.5H13.5V16.5" />
   {:else if name === 'info'}
     <circle cx="10" cy="10" r="7.2" />
     <path d="M10 9.4V14" />

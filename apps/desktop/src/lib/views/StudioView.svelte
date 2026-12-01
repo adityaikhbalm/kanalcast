@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import {
     api,
     formatDuration,
@@ -11,13 +11,15 @@
     pickAudioFile,
     pickImage,
     pickPath,
+    pickProjectFile,
     pickSrtFile,
     pickTextFile,
+    saveProjectFileDialog,
     srtToPlainText,
   } from '../api';
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
-  import StudioBatchDrawer, { type StudioTarget } from '../components/StudioBatchDrawer.svelte';
+  import StudioBatchDrawer from '../components/StudioBatchDrawer.svelte';
   import StudioProDrawer from '../components/StudioProDrawer.svelte';
   import StudioWorkflowBar from '../components/StudioWorkflowBar.svelte';
   import SubtitleEditorDrawer from '../components/SubtitleEditorDrawer.svelte';
@@ -25,9 +27,15 @@
   import VerticalFeedPreview from '../components/VerticalFeedPreview.svelte';
   import VideoClipPreview from '../components/VideoClipPreview.svelte';
   import { i18n } from '../i18n/index.svelte';
+  import {
+    parseWorkspaceSnapshot,
+    resolveTargetMediaChoice,
+    upsertManualTrackKeyframe,
+  } from '../studioWorkspace';
   import type {
     AppConfig,
     AudioPeak,
+    ChapterMarker,
     ClipPreset,
     ClipResult,
     ContentTemplate,
@@ -38,6 +46,9 @@
     ProjectImport,
     RenderProgressEvent,
     SeoPackage,
+    StudioLeftToolTab,
+    StudioTarget,
+    StudioWorkspaceSnapshot,
     TitleScore,
     VerticalCropMode,
     WhisperDownloadProgress,
@@ -46,6 +57,7 @@
   } from '../types';
 
   interface Props {
+    isActive?: boolean;
     config: AppConfig | null;
     whisperStatus: WhisperStatus | null;
     suggestedScheduleLocal: string;
@@ -58,6 +70,7 @@
   }
 
   let {
+    isActive = true,
     config,
     whisperStatus,
     suggestedScheduleLocal,
@@ -87,10 +100,22 @@
   let recentProjects = $state.raw<ProjectImport[]>([]);
   let seo = $state<SeoPackage | null>(null);
   let activeTarget = $state<StudioTarget>('youtube');
+  let previewStageMode = $state<'source' | 'clip'>('source');
+  let leftToolTab = $state<StudioLeftToolTab>('clips');
+  let selectedPresetId = $state<string | null>(null);
+  let publishMediaOverrides = $state<Partial<Record<StudioTarget, string>>>({});
+  let videoPreviewRef: VideoClipPreview | null = $state(null);
+  let verticalPreviewRef: VerticalFeedPreview | null = $state(null);
   let scheduleLocal = $state('');
   let appliedSlotNotice = $state<string | null>(null);
   let lastAppliedSeq = $state(0);
   let lastAppliedTrendSeq = $state(0);
+  let manualFocusCount = $state(0);
+  let detectingChaptersBusy = $state(false);
+  let saveIndicator = $state<'idle' | 'saving' | 'saved'>('idle');
+  let hydratingWorkspace = $state(false);
+  let autoSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastSavedFingerprint = '';
 
   // Audio-first vs optional .TXT script source state
   let narrationSource = $state<'none' | 'script_file' | 'whisper_audio'>('none');
@@ -290,27 +315,188 @@
     return i18n.t.studio.contextMetadataOnly;
   });
 
-  function videoPathForTarget(target: StudioTarget): string | null {
-    return target === 'youtube'
-      ? (project?.master_video_path ?? project?.share_video_path ?? null)
-      : (renderedClip?.output_path ?? project?.share_video_path ?? project?.master_video_path ?? null);
+  $effect(() => {
+    if (!isActive) {
+      videoPreviewRef?.pause();
+      verticalPreviewRef?.pause();
+    }
+  });
+
+  function buildWorkspacePayload(): Omit<StudioWorkspaceSnapshot, 'saved_at'> | null {
+    if (!project) return null;
+    return {
+      schema_version: 1,
+      project_path_input: projectPathInput,
+      project,
+      seo,
+      word_timestamps: wordTimestamps,
+      audio_peaks: audioPeaks,
+      narration_source: narrationSource,
+      script_file_name: scriptFileName,
+      ai_enhanced: aiEnhanced,
+      rendered_clips: renderedClips,
+      active_clip_path: renderedClip?.output_path ?? null,
+      selected_preset_id: selectedPresetId,
+      publish_media_overrides: publishMediaOverrides,
+      active_target: activeTarget,
+      preview_stage_mode: previewStageMode,
+      left_tool_tab: leftToolTab,
+      schedule_local: scheduleLocal,
+      clip_start: clipStart,
+      clip_end: clipEnd,
+      clip_crop_mode: clipCropMode,
+      clip_pan_x: clipPanX,
+      auto_track_face: autoTrackFace,
+      track_keyframes: trackKeyframes,
+      manual_focus_count: manualFocusCount,
+      burn_subtitles: burnSubtitles,
+      karaoke_subtitles: karaokeSubtitles,
+      subtitle_style: subtitleStyle,
+      subtitle_font: subtitleFont,
+      subtitle_position: subtitlePosition,
+      subtitle_font_size: subtitleFontSize,
+      subtitle_max_words: subtitleMaxWords,
+      hook_banner_text: hookBannerText,
+      hook_banner_sec: hookBannerSec,
+      outro_cta_text: outroCtaText,
+      remove_silence: removeSilence,
+      silence_threshold_db: silenceThresholdDb,
+      silence_min_sec: silenceMinSec,
+      voice_enhance: voiceEnhance,
+      bgm_path: bgmPath,
+      bgm_volume: bgmVolume,
+      target_lufs: targetLufs,
+      show_progress_bar: showProgressBar,
+      watermark_path: watermarkPath,
+      watermark_opacity: watermarkOpacity,
+      watermark_position: watermarkPosition,
+      split_face_zoom: splitFaceZoom,
+      split_face_x: splitFaceX,
+      split_face_y: splitFaceY,
+      output_fps: outputFps,
+      hw_encoder: hwEncoder,
+      yt_title: ytTitle,
+      yt_description: ytDescription,
+      yt_tags_text: ytTagsText,
+      yt_playlist_id: ytPlaylistId,
+      yt_thumb_path: ytThumbPath,
+      yt_srt_path: ytSrtPath,
+      yt_first_comment: ytFirstComment,
+      yt_privacy: ytPrivacy,
+      shorts_title: shortsTitle,
+      shorts_description: shortsDescription,
+      shorts_tags_text: shortsTagsText,
+      shorts_related_video_id: shortsRelatedVideoId,
+      shorts_first_comment: shortsFirstComment,
+      last_published_short_id: lastPublishedShortId,
+      ig_caption: igCaption,
+      ig_first_comment: igFirstComment,
+      tt_caption: ttCaption,
+      fb_title: fbTitle,
+      fb_caption: fbCaption,
+      fb_as_reel: fbAsReel,
+      fb_first_comment: fbFirstComment,
+      th_text: thText,
+      th_attach_video: thAttachVideo,
+      th_topic_tag: thTopicTag,
+      th_reply_control: thReplyControl,
+    };
   }
 
-  let activeVideoPath = $derived(videoPathForTarget(activeTarget));
-  let ytThumbPreviewUrl = $derived(mediaUrlFromPath(ytThumbPath.trim() || null));
+  $effect(() => {
+    const payload = buildWorkspacePayload();
+    if (!payload || hydratingWorkspace || !isTauriRuntime()) return;
+    const fp = JSON.stringify(payload);
+    if (fp === lastSavedFingerprint) return;
 
-  let showVerticalPreview = $derived(
-    activeTarget === 'youtube_shorts' ||
-      activeTarget === 'instagram' ||
-      activeTarget === 'tiktok' ||
-      (activeTarget === 'facebook' && fbAsReel),
-  );
+    saveIndicator = 'saving';
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    const projectId = payload.project.id;
+    autoSaveTimer = setTimeout(() => {
+      autoSaveTimer = null;
+      const fullJson = JSON.stringify({ ...payload, saved_at: new Date().toISOString() });
+      void api
+        .saveStudioWorkspace(projectId, fullJson)
+        .then(() => {
+          lastSavedFingerprint = fp;
+          saveIndicator = 'saved';
+          recentProjects = [
+            payload.project,
+            ...recentProjects.filter((rp) => rp.id !== payload.project.id),
+          ];
+        })
+        .catch(() => {
+          saveIndicator = 'idle';
+        });
+    }, 900);
+  });
+
+  function formatChapterStamp(sec: number): string {
+    const total = Math.max(0, Math.round(sec));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    if (h > 0) {
+      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  function buildChaptersBlockText(chapters: ChapterMarker[]): string {
+    const lines: string[] = [];
+    let lastSec = -100;
+    chapters.forEach((ch, idx) => {
+      const s = idx === 0 ? 0 : Math.max(0, Math.round(ch.start_sec));
+      if (idx > 0 && s - lastSec < 10) return;
+      lines.push(`${formatChapterStamp(s)} ${ch.title}`);
+      lastSec = s;
+    });
+    return lines.join('\n');
+  }
+
+  function syncChaptersIntoDescription(chapters: ChapterMarker[], notify = false) {
+    if (chapters.length === 0) return;
+    const block = buildChaptersBlockText(chapters);
+    const header =
+      config?.default_language?.toLowerCase() === 'en' || i18n.locale === 'en'
+        ? 'Chapters:'
+        : 'Daftar Bab:';
+    const current = ytDescription.trim();
+    const blockPattern = /(?:Daftar Bab:|Chapters:)\s*\r?\n(?:\d{1,2}:\d{2}(?::\d{2})?\s+[^\r\n]+\r?\n?)*/i;
+    if (blockPattern.test(current)) {
+      ytDescription = current.replace(blockPattern, `${header}\n${block}\n`);
+    } else if (!current) {
+      ytDescription = `${header}\n${block}`;
+    } else {
+      ytDescription = `${current}\n\n${header}\n${block}`;
+    }
+    if (notify) {
+      toast = { kind: 'ok', text: i18n.t.studio.chaptersSyncedMsg };
+    }
+  }
+
+  function resolvedMediaForTarget(target: StudioTarget) {
+    return resolveTargetMediaChoice({
+      target,
+      fbAsReel,
+      thAttachVideo,
+      project,
+      renderedClips,
+      activeClip: renderedClip,
+      overrides: publishMediaOverrides,
+    });
+  }
+
+  let activeMediaInfo = $derived(resolvedMediaForTarget(activeTarget));
+  let activeVideoPath = $derived(activeMediaInfo.path);
+  let ytThumbPreviewUrl = $derived(mediaUrlFromPath(ytThumbPath.trim() || null));
 
   let activeVerticalCaption = $derived.by(() => {
     if (activeTarget === 'youtube_shorts') return shortsTitle || shortsDescription;
     if (activeTarget === 'instagram') return igCaption;
     if (activeTarget === 'tiktok') return ttCaption;
-    return fbTitle || fbCaption;
+    if (activeTarget === 'facebook') return fbTitle || fbCaption;
+    return shortsTitle || ytTitle || igCaption;
   });
 
   let thParts = $derived.by(() => {
@@ -390,6 +576,116 @@
     }
   }
 
+  async function applyWorkspaceSnapshot(snap: StudioWorkspaceSnapshot) {
+    hydratingWorkspace = true;
+    try {
+      await Promise.all([
+        authorizeMediaPreview(snap.project.master_video_path),
+        authorizeMediaPreview(snap.project.share_video_path),
+        authorizeMediaPreview(snap.yt_thumb_path),
+        ...(snap.rendered_clips ?? []).flatMap((clip) => [
+          authorizeMediaPreview(clip.output_path),
+          authorizeMediaPreview(clip.thumbnail_path),
+        ]),
+      ]);
+
+      project = snap.project;
+      projectPathInput = snap.project_path_input ?? snap.project.root_dir;
+      seo = snap.seo ?? null;
+      wordTimestamps = snap.word_timestamps ?? [];
+      audioPeaks = snap.audio_peaks ?? [];
+      narrationSource = snap.narration_source ?? 'none';
+      scriptFileName = snap.script_file_name ?? null;
+      aiEnhanced = Boolean(snap.ai_enhanced);
+      renderedClips = snap.rendered_clips ?? [];
+      renderedClip =
+        renderedClips.find((c) => c.output_path === snap.active_clip_path) ??
+        renderedClips[0] ??
+        null;
+      selectedPresetId = snap.selected_preset_id ?? null;
+      publishMediaOverrides = snap.publish_media_overrides ?? {};
+      activeTarget = snap.active_target ?? 'youtube';
+      previewStageMode =
+        snap.preview_stage_mode === 'clip' && renderedClip ? 'clip' : 'source';
+      leftToolTab = snap.left_tool_tab ?? 'clips';
+      scheduleLocal = snap.schedule_local ?? '';
+
+      clipStart = snap.clip_start ?? 0;
+      clipEnd = snap.clip_end ?? Math.min(45, snap.project.probe?.duration_sec ?? 45);
+      clipCropMode = snap.clip_crop_mode ?? 'pad_blur';
+      clipPanX = snap.clip_pan_x ?? 0;
+      autoTrackFace = Boolean(snap.auto_track_face);
+      trackKeyframes = snap.track_keyframes ?? [];
+      manualFocusCount = snap.manual_focus_count ?? 0;
+      burnSubtitles = snap.burn_subtitles ?? true;
+      karaokeSubtitles = snap.karaoke_subtitles ?? true;
+      subtitleStyle = snap.subtitle_style ?? 'cobalt';
+      subtitleFont = snap.subtitle_font ?? 'Segoe UI';
+      subtitlePosition = snap.subtitle_position ?? 'bottom_safe';
+      subtitleFontSize = snap.subtitle_font_size ?? 60;
+      subtitleMaxWords = snap.subtitle_max_words ?? 4;
+      hookBannerText = snap.hook_banner_text ?? '';
+      hookBannerSec = snap.hook_banner_sec ?? 3.2;
+      outroCtaText = snap.outro_cta_text ?? '';
+      removeSilence = Boolean(snap.remove_silence);
+      silenceThresholdDb = snap.silence_threshold_db ?? -34;
+      silenceMinSec = snap.silence_min_sec ?? 0.65;
+      voiceEnhance = Boolean(snap.voice_enhance);
+      bgmPath = snap.bgm_path ?? '';
+      bgmVolume = snap.bgm_volume ?? 0.22;
+      targetLufs = snap.target_lufs ?? -14;
+      showProgressBar = Boolean(snap.show_progress_bar);
+      watermarkPath = snap.watermark_path ?? '';
+      watermarkOpacity = snap.watermark_opacity ?? 0.65;
+      watermarkPosition = snap.watermark_position ?? 'top_right';
+      splitFaceZoom = snap.split_face_zoom ?? 1.5;
+      splitFaceX = snap.split_face_x ?? 0;
+      splitFaceY = snap.split_face_y ?? 0;
+      outputFps = snap.output_fps ?? 30;
+      hwEncoder = snap.hw_encoder ?? 'auto';
+
+      ytTitle = snap.yt_title ?? '';
+      ytDescription = snap.yt_description ?? '';
+      ytTagsText = snap.yt_tags_text ?? '';
+      ytPlaylistId = snap.yt_playlist_id ?? '';
+      ytThumbPath = snap.yt_thumb_path ?? '';
+      ytSrtPath = snap.yt_srt_path ?? '';
+      ytFirstComment = snap.yt_first_comment ?? '';
+      ytPrivacy = snap.yt_privacy ?? 'public';
+
+      shortsTitle = snap.shorts_title ?? '';
+      shortsDescription = snap.shorts_description ?? '';
+      shortsTagsText = snap.shorts_tags_text ?? '';
+      shortsRelatedVideoId = snap.shorts_related_video_id ?? '';
+      shortsFirstComment = snap.shorts_first_comment ?? '';
+      lastPublishedShortId = snap.last_published_short_id ?? null;
+
+      igCaption = snap.ig_caption ?? '';
+      igFirstComment = snap.ig_first_comment ?? '';
+      ttCaption = snap.tt_caption ?? '';
+      fbTitle = snap.fb_title ?? '';
+      fbCaption = snap.fb_caption ?? '';
+      fbAsReel = snap.fb_as_reel ?? true;
+      fbFirstComment = snap.fb_first_comment ?? '';
+      thText = snap.th_text ?? '';
+      thAttachVideo = Boolean(snap.th_attach_video);
+      thTopicTag = snap.th_topic_tag ?? '';
+      thReplyControl = snap.th_reply_control ?? 'everyone';
+
+      subtitleEditorOpen = false;
+      videoWarnings = [];
+      specsCheckedClean = false;
+      dismissedWhisperPrompt = narrationSource !== 'none';
+
+      const freshPayload = buildWorkspacePayload();
+      lastSavedFingerprint = freshPayload ? JSON.stringify(freshPayload) : '';
+      saveIndicator = 'saved';
+    } finally {
+      hydratingWorkspace = false;
+    }
+    void runTitleLint();
+  }
+
   onMount(async () => {
     void refreshRecentProjects();
     void refreshTemplates();
@@ -400,12 +696,26 @@
     unlistenRender = await onClipRenderProgress((p) => {
       renderProgress = p;
     });
+    if (isTauriRuntime()) {
+      try {
+        const savedRaw = await api.loadStudioWorkspace(null);
+        if (savedRaw && !project) {
+          const snap = parseWorkspaceSnapshot(savedRaw);
+          if (snap) {
+            await applyWorkspaceSnapshot(snap);
+          }
+        }
+      } catch {
+        // Non-fatal if no previous workspace exists yet
+      }
+    }
   });
 
   onDestroy(() => {
     unlistenWhisper?.();
     unlistenRender?.();
     if (copiedTimer) clearTimeout(copiedTimer);
+    if (autoSaveTimer) clearTimeout(autoSaveTimer);
   });
 
   async function authorizeMediaPreview(path?: string | null) {
@@ -419,45 +729,61 @@
   }
 
   async function activateProject(imported: ProjectImport, noticePrefix: string) {
-    await Promise.all([
-      authorizeMediaPreview(imported.master_video_path),
-      authorizeMediaPreview(imported.share_video_path),
-    ]);
-    project = imported;
-    projectPathInput = imported.root_dir;
-    renderedClip = null;
-    renderedClips = [];
-    trackKeyframes = [];
-    wordTimestamps = [];
-    audioPeaks = [];
-    subtitleEditorOpen = false;
-    lastPublishedShortId = null;
-    ytThumbPath = '';
-    ytSrtPath = '';
-    ytPlaylistId = '';
-    appliedSlotNotice = null;
-    activeSchedPreset = null;
-    videoWarnings = [];
-    specsCheckedClean = false;
-    dismissedWhisperPrompt = false;
-    aiEnhanced = false;
+    hydratingWorkspace = true;
+    try {
+      await Promise.all([
+        authorizeMediaPreview(imported.master_video_path),
+        authorizeMediaPreview(imported.share_video_path),
+      ]);
+      project = imported;
+      projectPathInput = imported.root_dir;
+      renderedClip = null;
+      renderedClips = [];
+      selectedPresetId = null;
+      publishMediaOverrides = {};
+      previewStageMode = 'source';
+      leftToolTab = 'clips';
+      trackKeyframes = [];
+      manualFocusCount = 0;
+      wordTimestamps = [];
+      audioPeaks = [];
+      subtitleEditorOpen = false;
+      lastPublishedShortId = null;
+      ytThumbPath = '';
+      ytSrtPath = '';
+      ytPlaylistId = '';
+      ytFirstComment = '';
+      shortsFirstComment = '';
+      igFirstComment = '';
+      fbFirstComment = '';
+      appliedSlotNotice = null;
+      activeSchedPreset = null;
+      videoWarnings = [];
+      specsCheckedClean = false;
+      dismissedWhisperPrompt = false;
+      aiEnhanced = false;
 
-    if (imported.narration_text.trim().length > 0) {
-      narrationSource = 'script_file';
-      scriptFileName = null;
-    } else {
-      narrationSource = 'none';
-      scriptFileName = null;
-    }
+      if (imported.narration_text.trim().length > 0) {
+        narrationSource = 'script_file';
+        scriptFileName = null;
+      } else {
+        narrationSource = 'none';
+        scriptFileName = null;
+      }
 
-    const generated = await api.generateSeo(imported);
-    applySeo(generated);
+      const generated = await api.generateSeo(imported);
+      applySeo(generated);
 
-    if (imported.recommended_clips.length > 0) {
-      selectPreset(imported.recommended_clips[0]);
-    } else if (imported.probe) {
-      clipStart = 0;
-      clipEnd = Math.min(45, imported.probe.duration_sec);
+      if (imported.recommended_clips.length > 0) {
+        selectPreset(imported.recommended_clips[0], false);
+      } else if (imported.probe) {
+        clipStart = 0;
+        clipEnd = Math.min(45, imported.probe.duration_sec);
+      }
+      lastSavedFingerprint = '';
+      saveIndicator = 'idle';
+    } finally {
+      hydratingWorkspace = false;
     }
 
     toast = {
@@ -594,12 +920,71 @@
     busyMessage = i18n.t.studio.busyImport;
     toast = null;
     try {
-      await activateProject(saved, i18n.t.studio.importSuccess);
+      const savedRaw = await api.loadStudioWorkspace(saved.id).catch(() => null);
+      const snap = savedRaw ? parseWorkspaceSnapshot(savedRaw) : null;
+      if (snap) {
+        await applyWorkspaceSnapshot(snap);
+        toast = {
+          kind: 'ok',
+          text: `${i18n.t.studio.projectFileLoadedMsg} '${snap.project.name}' (${snap.project.chapters.length} ${i18n.t.studio.chaptersWord}, ${snap.rendered_clips?.length ?? 0} MP4).`,
+        };
+      } else {
+        await activateProject(saved, i18n.t.studio.importSuccess);
+      }
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
     } finally {
       busyAction = null;
       busyMessage = null;
+    }
+  }
+
+  async function saveProjectFile() {
+    const payload = buildWorkspacePayload();
+    if (!payload) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoProject };
+      return;
+    }
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    try {
+      const outPath = await saveProjectFileDialog(payload.project.name);
+      if (!outPath) return;
+      const fullJson = JSON.stringify({ ...payload, saved_at: new Date().toISOString() });
+      const savedPath = await api.saveProjectFile(outPath, fullJson);
+      await api.saveStudioWorkspace(payload.project.id, fullJson);
+      lastSavedFingerprint = JSON.stringify(payload);
+      saveIndicator = 'saved';
+      toast = { kind: 'ok', text: `${i18n.t.studio.projectFileSavedMsg} ${savedPath}` };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    }
+  }
+
+  async function openProjectFile() {
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    try {
+      const filePath = await pickProjectFile();
+      if (!filePath) return;
+      const raw = await api.loadProjectFile(filePath);
+      const snap = parseWorkspaceSnapshot(raw);
+      if (!snap) {
+        toast = { kind: 'err', text: 'Invalid .kanalcast project structure.' };
+        return;
+      }
+      await applyWorkspaceSnapshot(snap);
+      await refreshRecentProjects();
+      toast = {
+        kind: 'ok',
+        text: `${i18n.t.studio.projectFileLoadedMsg} '${snap.project.name}'`,
+      };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
     }
   }
 
@@ -638,14 +1023,17 @@
     }
   }
 
-  function selectPreset(preset: ClipPreset) {
+  async function selectPreset(preset: ClipPreset, autoPlay = false) {
+    selectedPresetId = preset.id;
     clipStart = Math.round(preset.start_sec * 10) / 10;
     clipEnd = Math.round(preset.end_sec * 10) / 10;
-    clipCropMode = preset.crop_mode;
     clipPanX = preset.crop_x_offset;
     burnSubtitles = preset.burn_subtitles;
-    if (preset.auto_track_face !== undefined) {
-      autoTrackFace = preset.auto_track_face;
+    if (preset.auto_track_face === true || autoTrackFace) {
+      autoTrackFace = true;
+      clipCropMode = 'crop';
+    } else {
+      clipCropMode = preset.crop_mode;
     }
     if (preset.karaoke_subtitles !== undefined) {
       karaokeSubtitles = preset.karaoke_subtitles;
@@ -657,14 +1045,123 @@
       hookBannerText = preset.hook_banner_text;
     }
     trackKeyframes = [];
+    manualFocusCount = 0;
+
+    if (autoPlay) {
+      verticalPreviewRef?.pause();
+      previewStageMode = 'source';
+      await tick();
+      videoPreviewRef?.playSegment(clipStart, clipEnd);
+      if (
+        autoTrackFace &&
+        isTauriRuntime() &&
+        (project?.master_video_path || project?.share_video_path)
+      ) {
+        void runFaceTrackPreview();
+      }
+    }
+  }
+
+  function handleCropChange(mode: VerticalCropMode, offset: number) {
+    clipCropMode = mode;
+    clipPanX = offset;
+    if (mode !== 'crop' && autoTrackFace) {
+      autoTrackFace = false;
+      trackKeyframes = [];
+      manualFocusCount = 0;
+    }
   }
 
   function handleToggleAutoTrack(enabled: boolean) {
     autoTrackFace = enabled;
+    manualFocusCount = 0;
     if (enabled) {
       clipCropMode = 'crop';
+      previewStageMode = 'source';
+      if (
+        isTauriRuntime() &&
+        (project?.master_video_path || project?.share_video_path)
+      ) {
+        void runFaceTrackPreview();
+      }
     } else {
       trackKeyframes = [];
+    }
+  }
+
+  function handleManualFocusClick(clipRelSec: number, centerXNorm: number) {
+    trackKeyframes = upsertManualTrackKeyframe(
+      trackKeyframes,
+      clipRelSec,
+      centerXNorm,
+      Math.max(1, clipEnd - clipStart),
+    );
+    manualFocusCount += 1;
+  }
+
+  function handleResetManualFocus() {
+    manualFocusCount = 0;
+    trackKeyframes = [];
+    if (autoTrackFace && isTauriRuntime()) {
+      void runFaceTrackPreview();
+    }
+  }
+
+  async function detectAndApplyChapters(
+    targetProject: ProjectImport,
+    srtText: string,
+    forceSyncDescription: boolean,
+  ): Promise<ProjectImport> {
+    if (!srtText.trim() || !isTauriRuntime()) return targetProject;
+    const detected = await api.detectChapters(targetProject, srtText);
+    if (detected.length >= 2) {
+      const updated = { ...targetProject, chapters: detected };
+      project = updated;
+      const hasPlaceholder =
+        ytDescription.includes('00:00 Pembukaan') ||
+        ytDescription.includes('00:00 Introduction');
+      if (forceSyncDescription || hasPlaceholder || !aiEnhanced) {
+        syncChaptersIntoDescription(detected, false);
+      }
+      return updated;
+    }
+    return targetProject;
+  }
+
+  async function runDetectChapters() {
+    if (!project) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoProject };
+      return;
+    }
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    let srt = seo?.srt_subtitles.trim() ?? '';
+    if (!srt && ytSrtPath.trim()) {
+      try {
+        srt = (await api.readTextFile(ytSrtPath.trim())).trim();
+        if (seo && srt) seo = { ...seo, srt_subtitles: srt };
+      } catch {
+        // Ignore if file missing
+      }
+    }
+    if (!srt) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoSrt };
+      return;
+    }
+    detectingChaptersBusy = true;
+    toast = null;
+    try {
+      const updated = await detectAndApplyChapters(project, srt, true);
+      toast = {
+        kind: 'ok',
+        text: `${i18n.t.studio.chaptersDetectedMsg} ${updated.chapters.length} ${i18n.t.studio.chaptersUnit.toLowerCase()}.`,
+      };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      detectingChaptersBusy = false;
     }
   }
 
@@ -679,6 +1176,7 @@
       return;
     }
     trackingBusy = true;
+    manualFocusCount = 0;
     toast = null;
     try {
       const res = await api.analyzeFaceTrack(src, clipStart, clipEnd);
@@ -730,13 +1228,16 @@
           project = currentProject;
           narrationSource = 'whisper_audio';
         }
+        if (currentProject.chapters.length <= 1) {
+          currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
+        }
       }
 
       busyMessage = i18n.t.studio.busyAiClips;
       const clips = await api.detectAiViralClips(currentProject, currentSrt);
       project = { ...currentProject, recommended_clips: clips };
       if (clips.length > 0) {
-        selectPreset(clips[0]);
+        selectPreset(clips[0], false);
       }
       toast = {
         kind: 'ok',
@@ -861,8 +1362,22 @@
         narrationSource = 'whisper_audio';
       }
       ytSrtPath = srtPath;
+      let extraChapNote = '';
+      if (project && project.chapters.length <= 1) {
+        try {
+          const updated = await detectAndApplyChapters(project, tr.srt, false);
+          if (updated.chapters.length >= 2) {
+            extraChapNote = ` · ${updated.chapters.length} ${i18n.t.studio.chaptersWord}`;
+          }
+        } catch {
+          // Chapter auto-detect is non-fatal after Whisper completes
+        }
+      }
       const wordNote = tr.words.length > 0 ? ` · ${tr.words.length} word-timestamps` : '';
-      toast = { kind: 'ok', text: `${i18n.t.studio.whisperSuccess}${wordNote} (${srtPath})` };
+      toast = {
+        kind: 'ok',
+        text: `${i18n.t.studio.whisperSuccess}${wordNote}${extraChapNote} (${srtPath})`,
+      };
     } catch (err) {
       toast = { kind: 'err', text: String(err), showAiLink: true };
     } finally {
@@ -1019,6 +1534,9 @@
 
       busyMessage = i18n.t.studio.busyAi;
       const enhanced = await api.enhanceSeoAi(currentProject, currentSeo);
+      if (enhanced.chapters && enhanced.chapters.length >= 2) {
+        project = { ...currentProject, chapters: enhanced.chapters };
+      }
       applySeo(enhanced);
       aiEnhanced = true;
       toast = { kind: 'ok', text: i18n.t.studio.aiSuccess };
@@ -1050,6 +1568,33 @@
     }
   }
 
+  async function openRenderedClipInPreview(clip: ClipResult) {
+    videoPreviewRef?.pause();
+    renderedClip = clip;
+    previewStageMode = 'clip';
+    await tick();
+    verticalPreviewRef?.play();
+  }
+
+  function useClipForShortPlatforms(clip: ClipResult) {
+    renderedClip = clip;
+    publishMediaOverrides = {
+      ...publishMediaOverrides,
+      youtube_shorts: clip.output_path,
+      instagram: clip.output_path,
+      tiktok: clip.output_path,
+      facebook: clip.output_path,
+    };
+    if (activeTarget === 'youtube' || activeTarget === 'threads') {
+      activeTarget = 'youtube_shorts';
+    }
+    const shortName = clip.output_path.split(/[\\/]/).pop() ?? clip.output_path;
+    toast = {
+      kind: 'ok',
+      text: `${i18n.t.studio.clipSelectedForPublishMsg} ${shortName}`,
+    };
+  }
+
   function buildClipPresetPayload(
     base: Partial<ClipPreset>,
     srtPath: string | null,
@@ -1059,6 +1604,11 @@
       : (base.crop_mode ?? clipCropMode);
     const trimmedHook = (base.hook_banner_text ?? hookBannerText).trim();
     const trimmedOutro = outroCtaText.trim();
+    const useCustomKfs =
+      autoTrackFace &&
+      resolvedCropMode === 'crop' &&
+      trackKeyframes.length > 0 &&
+      (base.start_sec === undefined || Math.abs(base.start_sec - clipStart) < 0.05);
     return {
       id: base.id ?? 'studio-clip',
       label: base.label ?? 'Studio 9:16 Clip',
@@ -1095,10 +1645,11 @@
       split_face_zoom: splitFaceZoom,
       output_fps: outputFps,
       hw_encoder: hwEncoder,
+      custom_track_keyframes: useCustomKfs ? trackKeyframes : null,
     };
   }
 
-  async function renderVerticalClip() {
+  async function renderVerticalClip(presetOverride: Partial<ClipPreset> = {}) {
     const src = project?.master_video_path ?? project?.share_video_path;
     if (!src) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
@@ -1114,10 +1665,13 @@
     toast = null;
     try {
       const srtPath = await prepareSrtForClip();
-      const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(clipStart)}_${Math.floor(clipEnd)}.mp4`;
-      const preset = buildClipPresetPayload({}, srtPath);
+      const sSec = presetOverride.start_sec ?? clipStart;
+      const eSec = presetOverride.end_sec ?? clipEnd;
+      const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(sSec)}_${Math.floor(eSec)}.mp4`;
+      const preset = buildClipPresetPayload(presetOverride, srtPath);
       const res = await api.renderClip(src, outPath, preset, srtPath);
       registerRenderedClip(res);
+      previewStageMode = 'clip';
       const extraNotes: string[] = [];
       if (res.encoder_used) extraNotes.push(res.encoder_used);
       if ((res.silence_removed_sec ?? 0) > 0) {
@@ -1135,6 +1689,11 @@
       busyMessage = null;
       renderProgress = null;
     }
+  }
+
+  async function renderSpecificPreset(presetItem: ClipPreset) {
+    selectPreset(presetItem, false);
+    await renderVerticalClip(presetItem);
   }
 
   async function renderAllRecommendedClips() {
@@ -1163,6 +1722,9 @@
         const res = await api.renderClip(src, outPath, built, srtPath);
         registerRenderedClip(res);
         okCount += 1;
+      }
+      if (okCount > 0) {
+        previewStageMode = 'clip';
       }
       toast = {
         kind: 'ok',
@@ -1319,7 +1881,7 @@
   function buildTargetDispatch(
     target: StudioTarget,
   ): { payload: PlatformPayload; localVideoPath: string } | { error: string } {
-    const videoPath = videoPathForTarget(target);
+    const videoPath = resolvedMediaForTarget(target).path;
     const needsVideo = !(target === 'threads' && !thAttachVideo);
     if (needsVideo && !videoPath) {
       return { error: i18n.t.studio.errNoVideo };
@@ -1675,6 +2237,19 @@
         >
           <span>{i18n.t.studio.pickScriptBtn}</span>
         </button>
+        <button type="button" class="btn" onclick={openProjectFile} disabled={Boolean(busyMessage)}>
+          <Icon name="folder" size={14} />
+          <span>{i18n.t.studio.openProjectFileBtn}</span>
+        </button>
+        <button
+          type="button"
+          class="btn"
+          onclick={saveProjectFile}
+          disabled={!project || Boolean(busyMessage)}
+        >
+          <Icon name="save" size={14} />
+          <span>{i18n.t.studio.saveProjectFileBtn}</span>
+        </button>
         <button
           type="button"
           class="btn btn-primary"
@@ -1707,6 +2282,13 @@
           >
             <Icon name="close" size={12} />
           </button>
+        {/if}
+        {#if saveIndicator !== 'idle'}
+          <span class="tag {saveIndicator === 'saving' ? 'tag-amber' : 'tag-neutral'} save-badge">
+            {saveIndicator === 'saving'
+              ? i18n.t.studio.workspaceSaving
+              : i18n.t.studio.workspaceAutoSaved}
+          </span>
         {/if}
       </div>
     {/if}
@@ -1856,11 +2438,40 @@
   {/if}
 
   <div class="studio-grid">
-    <!-- Left Column: Video Preview + Auto-Clipper + Face Auto-Track + Karaoke + Clip Bin + Feed Preview -->
+    <!-- Left Column: Unified Dual-Mode Stage (16:9 Source / 9:16 Rendered Clip) + 5 Compact Studio Tool Tabs -->
     <div class="col">
-      <section class="panel">
-        <div class="card-head">
-          <h2 class="section-title">{i18n.t.studio.previewHeading}</h2>
+      <section class="panel preview-stage-panel">
+        <div class="card-head stage-head">
+          <div class="stage-title-group">
+            <h2 class="section-title">{i18n.t.studio.previewHeading}</h2>
+            <div class="stage-mode-switch" role="tablist" aria-label={i18n.t.studio.previewHeading}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={previewStageMode === 'source'}
+                class="stage-mode-btn {previewStageMode === 'source' ? 'active' : ''}"
+                onclick={() => {
+                  verticalPreviewRef?.pause();
+                  previewStageMode = 'source';
+                }}
+              >
+                {i18n.t.studio.previewTabSource}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={previewStageMode === 'clip'}
+                class="stage-mode-btn {previewStageMode === 'clip' ? 'active' : ''}"
+                onclick={() => {
+                  videoPreviewRef?.pause();
+                  previewStageMode = 'clip';
+                }}
+              >
+                {i18n.t.studio.previewTabClip} ({renderedClips.length})
+              </button>
+            </div>
+          </div>
+
           <div class="head-btn-row">
             <button
               type="button"
@@ -1885,7 +2496,7 @@
             <button
               type="button"
               class="btn btn-amber btn-sm"
-              onclick={renderVerticalClip}
+              onclick={() => void renderVerticalClip()}
               disabled={!project || Boolean(busyMessage)}
             >
               <Icon name="scissors" size={14} />
@@ -1894,263 +2505,548 @@
           </div>
         </div>
 
-        <VideoClipPreview
-          videoPath={project?.master_video_path ?? project?.share_video_path ?? null}
-          durationSec={project?.probe?.duration_sec ?? 60}
-          startSec={clipStart}
-          endSec={clipEnd}
-          cropMode={clipCropMode}
-          cropXOffset={clipPanX}
-          {autoTrackFace}
-          {trackKeyframes}
-          {audioPeaks}
-          {trackingBusy}
-          onRangeChange={(s, e) => {
-            clipStart = s;
-            clipEnd = e;
-            trackKeyframes = [];
-          }}
-          onCropChange={(m, o) => {
-            clipCropMode = m;
-            clipPanX = o;
-          }}
-          onToggleAutoTrack={handleToggleAutoTrack}
-          onAnalyzeTrack={runFaceTrackPreview}
-          onCaptureFrame={captureFrameAsThumbnail}
-          onPickVideo={browseVideo}
-          onPickFolder={browseFolder}
-        />
+        <div class="stage-pane" hidden={previewStageMode !== 'source'}>
+          <VideoClipPreview
+            bind:this={videoPreviewRef}
+            isActive={isActive && previewStageMode === 'source'}
+            showFramingControls={false}
+            videoPath={project?.master_video_path ?? project?.share_video_path ?? null}
+            durationSec={project?.probe?.duration_sec ?? 60}
+            startSec={clipStart}
+            endSec={clipEnd}
+            cropMode={clipCropMode}
+            cropXOffset={clipPanX}
+            {autoTrackFace}
+            {trackKeyframes}
+            {audioPeaks}
+            {trackingBusy}
+            {manualFocusCount}
+            onRangeChange={(s, e) => {
+              clipStart = s;
+              clipEnd = e;
+              trackKeyframes = [];
+              manualFocusCount = 0;
+            }}
+            onCropChange={handleCropChange}
+            onToggleAutoTrack={handleToggleAutoTrack}
+            onAnalyzeTrack={runFaceTrackPreview}
+            onManualFocusClick={handleManualFocusClick}
+            onResetManualFocus={handleResetManualFocus}
+            onCaptureFrame={captureFrameAsThumbnail}
+            onPickVideo={browseVideo}
+            onPickFolder={browseFolder}
+          />
+        </div>
+        <div class="stage-pane" hidden={previewStageMode !== 'clip'}>
+          <VerticalFeedPreview
+            bind:this={verticalPreviewRef}
+            embedded={true}
+            platformLabel={activeTarget === 'youtube'
+              ? i18n.t.platformShort.youtube_shorts
+              : i18n.platformName(activeTarget)}
+            caption={activeVerticalCaption}
+            {renderedClip}
+            thumbPath={renderedClip?.thumbnail_path ?? (ytThumbPath.trim() || null)}
+            durationSec={renderedClip?.duration_sec ?? Math.max(1, clipEnd - clipStart)}
+            karaokeEnabled={burnSubtitles && karaokeSubtitles}
+            {subtitleStyle}
+            autoTrackEnabled={autoTrackFace}
+            sampleSubtitleLine={activeSampleSubtitleLine}
+            {hookBannerText}
+            onOpenFolder={(p) => void openRenderedFolder(p)}
+            onUseForPublish={renderedClip
+              ? () => renderedClip && useClipForShortPlatforms(renderedClip)
+              : undefined}
+          />
+        </div>
+      </section>
 
-        <!-- Tabbed Studio Pro Controls (Subtitle/Hook, Audio DSP, Split-Screen/Brand, Export/GPU) -->
-        <StudioProDrawer
-          cropMode={clipCropMode}
-          bind:burnSubtitles
-          bind:karaokeSubtitles
-          bind:subtitleStyle
-          bind:subtitleFont
-          bind:subtitlePosition
-          bind:subtitleFontSize
-          bind:subtitleMaxWords
-          bind:hookBannerText
-          bind:hookBannerSec
-          bind:outroCtaText
-          wordCount={wordTimestamps.length}
-          hasSrt={Boolean(seo?.srt_subtitles.trim())}
-          bind:removeSilence
-          bind:silenceThresholdDb
-          bind:silenceMinSec
-          bind:voiceEnhance
-          bind:bgmPath
-          bind:bgmVolume
-          bind:targetLufs
-          bind:showProgressBar
-          bind:watermarkPath
-          bind:watermarkOpacity
-          bind:watermarkPosition
-          bind:splitFaceZoom
-          bind:splitFaceX
-          bind:splitFaceY
-          bind:outputFps
-          bind:hwEncoder
-          {encoderCaps}
-          {subtitleEditorOpen}
-          onToggleSubtitleEditor={() => (subtitleEditorOpen = !subtitleEditorOpen)}
-          onPickBgm={pickBgmFile}
-          onPickWatermark={pickWatermarkFile}
-        />
-
-        {#if subtitleEditorOpen}
-          <div class="sub-editor-wrap">
-            <SubtitleEditorDrawer
-              srtContent={seo?.srt_subtitles ?? ''}
-              {clipStart}
-              {clipEnd}
-              wordCount={wordTimestamps.length}
-              onSave={saveEditedSrt}
-              onClose={() => (subtitleEditorOpen = false)}
-            />
-          </div>
-        {/if}
-
-        {#if renderedClip}
-          <div class="clip-footer">
-            <span class="tag tag-accent mono">
-              {i18n.t.studio.activeClipBadge}: {renderedClip.width}x{renderedClip.height} ({renderedClip.duration_sec.toFixed(1)}s)
-            </span>
-            {#if renderedClip.encoder_used}
-              <span class="tag tag-neutral mono">{renderedClip.encoder_used}</span>
+      <!-- Compact 5-Tab Studio Tool Deck right underneath the Player -->
+      <section class="panel tools-deck-panel">
+        <div class="tool-tabs" role="tablist" aria-label={i18n.t.studio.proToolsTitle}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftToolTab === 'clips'}
+            class="tool-tab {leftToolTab === 'clips' ? 'active' : ''}"
+            onclick={() => (leftToolTab = 'clips')}
+          >
+            {i18n.t.studio.toolTabClips}
+            {#if renderedClips.length > 0 || (project?.recommended_clips.length ?? 0) > 0}
+              <span class="tag tag-accent mono tool-count">
+                {renderedClips.length > 0
+                  ? renderedClips.length
+                  : (project?.recommended_clips.length ?? 0)}
+              </span>
             {/if}
-            {#if (renderedClip.silence_removed_sec ?? 0) > 0}
-              <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}s dead air</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftToolTab === 'framing'}
+            class="tool-tab {leftToolTab === 'framing' ? 'active' : ''}"
+            onclick={() => (leftToolTab = 'framing')}
+          >
+            {i18n.t.studio.toolTabFraming}
+            {#if autoTrackFace}
+              <span class="tab-dot" aria-hidden="true"></span>
             {/if}
-            <button
-              type="button"
-              class="btn btn-sm"
-              onclick={() => renderedClip && void openRenderedFolder(renderedClip.output_path)}
-            >
-              <Icon name="folder" size={13} />
-              <span>{i18n.t.studio.openExportFolderBtn}</span>
-            </button>
-          </div>
-        {/if}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftToolTab === 'subtitles'}
+            class="tool-tab {leftToolTab === 'subtitles' ? 'active' : ''}"
+            onclick={() => (leftToolTab = 'subtitles')}
+          >
+            {i18n.t.studio.toolTabSubtitles}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftToolTab === 'audio_brand'}
+            class="tool-tab {leftToolTab === 'audio_brand' ? 'active' : ''}"
+            onclick={() => (leftToolTab = 'audio_brand')}
+          >
+            {i18n.t.studio.toolTabAudioBrand}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={leftToolTab === 'chapters'}
+            class="tool-tab {leftToolTab === 'chapters' ? 'active' : ''}"
+            onclick={() => (leftToolTab = 'chapters')}
+          >
+            {i18n.t.studio.toolTabChapters}
+            {#if (project?.chapters.length ?? 0) > 0}
+              <span class="tag tag-neutral mono tool-count">{project?.chapters.length}</span>
+            {/if}
+          </button>
+        </div>
 
-        <!-- AI Auto-Clipper & Recommended Short-Form Presets -->
-        <div class="presets">
-          <div class="presets-head">
-            <span class="field-label presets-label">{i18n.t.studio.presetsHeading}</span>
-            <div class="head-btn-row">
-              <button
-                type="button"
-                class="btn btn-sm"
-                onclick={runAiAutoClip}
-                disabled={!project || Boolean(busyMessage)}
-              >
-                <Icon name="pulse" size={13} />
-                <span>
-                  {busyAction === 'ai_clips'
-                    ? i18n.t.studio.aiAutoClippingBtn
-                    : i18n.t.studio.aiAutoClipBtn}
-                </span>
-              </button>
-              {#if project && project.recommended_clips.length > 1}
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onclick={renderAllRecommendedClips}
-                  disabled={Boolean(busyMessage)}
-                >
-                  <Icon name="scissors" size={13} />
-                  <span>{i18n.t.studio.renderAllClipsBtn} ({project.recommended_clips.length})</span>
-                </button>
+        <div class="tool-body">
+          {#if leftToolTab === 'clips'}
+            <div class="presets embedded-section">
+              <div class="presets-head">
+                <span class="field-label presets-label">{i18n.t.studio.presetsHeading}</span>
+                <div class="head-btn-row">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onclick={runAiAutoClip}
+                    disabled={!project || Boolean(busyMessage)}
+                  >
+                    <Icon name="pulse" size={13} />
+                    <span>
+                      {busyAction === 'ai_clips'
+                        ? i18n.t.studio.aiAutoClippingBtn
+                        : i18n.t.studio.aiAutoClipBtn}
+                    </span>
+                  </button>
+                  {#if project && project.recommended_clips.length > 1}
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={renderAllRecommendedClips}
+                      disabled={Boolean(busyMessage)}
+                    >
+                      <Icon name="scissors" size={13} />
+                      <span>{i18n.t.studio.renderAllClipsBtn} ({project.recommended_clips.length})</span>
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if project && project.recommended_clips.length > 0}
+                <div class="preset-list">
+                  {#each project.recommended_clips as c}
+                    {@const isPresetActive = selectedPresetId === c.id}
+                    <div class="preset-card {isPresetActive ? 'active' : ''}">
+                      <button
+                        type="button"
+                        class="preset-main"
+                        onclick={() => void selectPreset(c, true)}
+                      >
+                        <div class="preset-top">
+                          <Icon name="play" size={12} />
+                          <strong>{c.label}</strong>
+                          {#if c.score != null}
+                            <span class="tag tag-accent mono preset-score">{c.score}/100</span>
+                          {/if}
+                        </div>
+                        <div class="preset-sub">
+                          <span class="mono preset-time">
+                            {formatDuration(c.start_sec)} - {formatDuration(c.end_sec)}
+                          </span>
+                          {#if c.reason}
+                            <span class="preset-reason">{c.reason}</span>
+                          {/if}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm preset-render-btn"
+                        disabled={!project || Boolean(busyMessage)}
+                        onclick={() => void renderSpecificPreset(c)}
+                      >
+                        <Icon name="scissors" size={12} />
+                        <span>{i18n.t.studio.renderThisClipBtn}</span>
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {:else}
+                <p class="deck-empty-hint">{i18n.t.studio.noRecommendedClipsEmpty}</p>
               {/if}
             </div>
-          </div>
 
-          {#if project && project.recommended_clips.length > 0}
-            <div class="preset-row">
-              {#each project.recommended_clips as c}
-                <button
-                  type="button"
-                  class="preset-chip"
-                  title={c.reason}
-                  onclick={() => selectPreset(c)}
-                >
-                  <div class="preset-top">
-                    <strong>{c.label}</strong>
-                    {#if c.score != null}
-                      <span class="tag tag-accent mono preset-score">{c.score}/100</span>
-                    {/if}
+            <div class="clip-bin">
+              <div class="presets-head">
+                <span class="field-label presets-label">
+                  {i18n.t.studio.clipBinHeading} ({renderedClips.length})
+                </span>
+                {#if renderedClip}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    onclick={() => renderedClip && void openRenderedFolder(renderedClip.output_path)}
+                  >
+                    <Icon name="folder" size={13} />
+                    <span>{i18n.t.studio.openExportFolderBtn}</span>
+                  </button>
+                {/if}
+              </div>
+
+              {#if renderedClips.length > 0}
+                <div class="bin-list">
+                  {#each renderedClips as clip (clip.output_path)}
+                    {@const isActive = renderedClip?.output_path === clip.output_path}
+                    {@const shortName = clip.output_path.split(/[\\/]/).pop() ?? clip.output_path}
+                    {@const isAssignedShort =
+                      publishMediaOverrides.youtube_shorts === clip.output_path ||
+                      publishMediaOverrides.instagram === clip.output_path ||
+                      publishMediaOverrides.tiktok === clip.output_path}
+                    <div class="bin-card {isActive ? 'active' : ''}">
+                      <button
+                        type="button"
+                        class="bin-main"
+                        onclick={() => void openRenderedClipInPreview(clip)}
+                      >
+                        <div class="bin-name-row">
+                          <Icon name="play" size={12} />
+                          <span class="bin-name mono">{shortName}</span>
+                        </div>
+                        <div class="bin-meta mono">
+                          <span>{clip.width}x{clip.height} · {clip.duration_sec.toFixed(1)}s</span>
+                          {#if clip.face_tracked}
+                            <span class="tag tag-accent">Auto-Track</span>
+                          {/if}
+                          {#if clip.karaoke_burned}
+                            <span class="tag tag-neutral">Karaoke</span>
+                          {/if}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-sm {isAssignedShort ? 'btn-primary' : ''}"
+                        onclick={() => useClipForShortPlatforms(clip)}
+                      >
+                        <Icon name="send" size={12} />
+                        <span>{i18n.t.studio.useForPublishShortBtn}</span>
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {:else}
+                <p class="deck-empty-hint">{i18n.t.studio.noRenderedClipsEmpty}</p>
+              {/if}
+            </div>
+          {:else if leftToolTab === 'framing'}
+            <div class="framing-tab-stack">
+              <div class="framing-grid">
+                <div class="framing-mode">
+                  <label class="field-label" for="crop-mode">{i18n.t.studio.verticalModeLabel}</label>
+                  <select
+                    id="crop-mode"
+                    class="select"
+                    value={clipCropMode}
+                    onchange={(e) =>
+                      handleCropChange(
+                        (e.currentTarget.value as VerticalCropMode) || 'pad_blur',
+                        clipPanX,
+                      )}
+                  >
+                    <option value="pad_blur">{i18n.t.studio.modePadBlur}</option>
+                    <option value="pad_solid">{i18n.t.studio.modePadSolid}</option>
+                    <option value="crop">{i18n.t.studio.modeCrop}</option>
+                    <option value="split_top_face">{i18n.t.studio.modeSplitTopFace}</option>
+                    <option value="split_top_screen">{i18n.t.studio.modeSplitTopScreen}</option>
+                  </select>
+                </div>
+
+                <div class="framing-pan">
+                  <div class="pan-head">
+                    <label class="field-label" for="pan-x">{i18n.t.studio.panHorizontal}</label>
+                    <span class="mono pan-val">
+                      {autoTrackFace ? 'AUTO' : `${Math.round(clipPanX * 100)}%`}
+                    </span>
                   </div>
-                  <span class="mono preset-time">
-                    {formatDuration(c.start_sec)} - {formatDuration(c.end_sec)}
-                  </span>
-                </button>
-              {/each}
+                  <div class="range-wrap">
+                    <input
+                      id="pan-x"
+                      class="studio-range"
+                      type="range"
+                      min="-1"
+                      max="1"
+                      step="0.05"
+                      disabled={clipCropMode !== 'crop' || autoTrackFace}
+                      value={clipPanX}
+                      oninput={(e) => handleCropChange(clipCropMode, parseFloat(e.currentTarget.value))}
+                    />
+                  </div>
+                </div>
+
+                <div class="range-inputs">
+                  <div>
+                    <label class="field-label nowrap" for="start-sec">
+                      {i18n.t.studio.inSeconds} · <span class="mono">{formatDuration(clipStart)}</span>
+                    </label>
+                    <input
+                      id="start-sec"
+                      class="input mono"
+                      type="number"
+                      min="0"
+                      max={Math.max(1, project?.probe?.duration_sec ?? 60)}
+                      step="0.5"
+                      value={clipStart}
+                      onchange={(e) => {
+                        const val = parseFloat(e.currentTarget.value);
+                        if (Number.isFinite(val) && val >= 0) {
+                          clipStart = val;
+                          if (clipEnd <= val + 1) clipEnd = val + 5;
+                          trackKeyframes = [];
+                          manualFocusCount = 0;
+                        }
+                      }}
+                    />
+                  </div>
+                  <div>
+                    <label class="field-label nowrap" for="end-sec">
+                      {i18n.t.studio.outSeconds} · <span class="mono">{formatDuration(clipEnd)}</span>
+                    </label>
+                    <input
+                      id="end-sec"
+                      class="input mono"
+                      type="number"
+                      min="1"
+                      max={Math.max(1, project?.probe?.duration_sec ?? 60)}
+                      step="0.5"
+                      value={clipEnd}
+                      onchange={(e) => {
+                        const val = parseFloat(e.currentTarget.value);
+                        if (Number.isFinite(val) && val > clipStart + 1) {
+                          clipEnd = val;
+                          trackKeyframes = [];
+                          manualFocusCount = 0;
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div class="track-bar {autoTrackFace ? 'active' : ''}">
+                <div class="track-top-row">
+                  <div class="track-left">
+                    <label class="studio-check track-check">
+                      <input
+                        type="checkbox"
+                        checked={autoTrackFace}
+                        onchange={(e) => handleToggleAutoTrack(e.currentTarget.checked)}
+                      />
+                      <Icon name="target" size={14} />
+                      <span><strong>{i18n.t.studio.autoTrackLabel}</strong></span>
+                    </label>
+                    <span class="track-hint">
+                      {autoTrackFace ? i18n.t.studio.autoTrackClickFocusHint : i18n.t.studio.autoTrackHint}
+                    </span>
+                  </div>
+                  {#if autoTrackFace}
+                    <div class="track-right">
+                      {#if manualFocusCount > 0}
+                        <button type="button" class="btn btn-sm" onclick={handleResetManualFocus}>
+                          {i18n.t.studio.autoTrackResetManualBtn} ({manualFocusCount})
+                        </button>
+                      {/if}
+                      {#if trackKeyframes.length > 0}
+                        <span class="tag tag-accent mono">{trackKeyframes.length} kf</span>
+                      {/if}
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        disabled={!project || trackingBusy}
+                        onclick={runFaceTrackPreview}
+                      >
+                        <Icon name="target" size={13} />
+                        <span>
+                          {trackingBusy
+                            ? i18n.t.studio.previewTrackingBtn
+                            : i18n.t.studio.previewTrackBtn}
+                        </span>
+                      </button>
+                    </div>
+                  {/if}
+                </div>
+                <div class="auto-track-guide">{i18n.t.studio.autoTrackStepGuide}</div>
+              </div>
+            </div>
+          {:else if leftToolTab === 'subtitles'}
+            <StudioProDrawer
+              mode="subtitles"
+              cropMode={clipCropMode}
+              bind:burnSubtitles
+              bind:karaokeSubtitles
+              bind:subtitleStyle
+              bind:subtitleFont
+              bind:subtitlePosition
+              bind:subtitleFontSize
+              bind:subtitleMaxWords
+              bind:hookBannerText
+              bind:hookBannerSec
+              bind:outroCtaText
+              wordCount={wordTimestamps.length}
+              hasSrt={Boolean(seo?.srt_subtitles.trim())}
+              bind:removeSilence
+              bind:silenceThresholdDb
+              bind:silenceMinSec
+              bind:voiceEnhance
+              bind:bgmPath
+              bind:bgmVolume
+              bind:targetLufs
+              bind:showProgressBar
+              bind:watermarkPath
+              bind:watermarkOpacity
+              bind:watermarkPosition
+              bind:splitFaceZoom
+              bind:splitFaceX
+              bind:splitFaceY
+              bind:outputFps
+              bind:hwEncoder
+              {encoderCaps}
+              {subtitleEditorOpen}
+              onToggleSubtitleEditor={() => (subtitleEditorOpen = !subtitleEditorOpen)}
+              onPickBgm={pickBgmFile}
+              onPickWatermark={pickWatermarkFile}
+            />
+
+            {#if subtitleEditorOpen}
+              <div class="sub-editor-wrap">
+                <SubtitleEditorDrawer
+                  srtContent={seo?.srt_subtitles ?? ''}
+                  {clipStart}
+                  {clipEnd}
+                  wordCount={wordTimestamps.length}
+                  onSave={saveEditedSrt}
+                  onClose={() => (subtitleEditorOpen = false)}
+                />
+              </div>
+            {/if}
+          {:else if leftToolTab === 'audio_brand'}
+            <StudioProDrawer
+              mode="audio_brand_export"
+              cropMode={clipCropMode}
+              bind:burnSubtitles
+              bind:karaokeSubtitles
+              bind:subtitleStyle
+              bind:subtitleFont
+              bind:subtitlePosition
+              bind:subtitleFontSize
+              bind:subtitleMaxWords
+              bind:hookBannerText
+              bind:hookBannerSec
+              bind:outroCtaText
+              wordCount={wordTimestamps.length}
+              hasSrt={Boolean(seo?.srt_subtitles.trim())}
+              bind:removeSilence
+              bind:silenceThresholdDb
+              bind:silenceMinSec
+              bind:voiceEnhance
+              bind:bgmPath
+              bind:bgmVolume
+              bind:targetLufs
+              bind:showProgressBar
+              bind:watermarkPath
+              bind:watermarkOpacity
+              bind:watermarkPosition
+              bind:splitFaceZoom
+              bind:splitFaceX
+              bind:splitFaceY
+              bind:outputFps
+              bind:hwEncoder
+              {encoderCaps}
+              {subtitleEditorOpen}
+              onToggleSubtitleEditor={() => (subtitleEditorOpen = !subtitleEditorOpen)}
+              onPickBgm={pickBgmFile}
+              onPickWatermark={pickWatermarkFile}
+            />
+          {:else}
+            <div class="chapters-deck">
+              <div class="presets-head">
+                <span class="field-label presets-label">
+                  {i18n.t.studio.chaptersHeading} ({project?.chapters.length ?? 0} {i18n.t.studio.chaptersUnit})
+                </span>
+                <div class="head-btn-row">
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={!project || detectingChaptersBusy || Boolean(busyMessage)}
+                    onclick={() => void runDetectChapters()}
+                  >
+                    <Icon name="list" size={13} />
+                    <span>
+                      {detectingChaptersBusy
+                        ? i18n.t.studio.detectingChaptersBtn
+                        : i18n.t.studio.detectChaptersBtn}
+                    </span>
+                  </button>
+                  {#if project && project.chapters.length > 0}
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={() =>
+                        project && syncChaptersIntoDescription(project.chapters, true)}
+                    >
+                      <span>{i18n.t.studio.syncChaptersToDescBtn}</span>
+                    </button>
+                  {/if}
+                </div>
+              </div>
+
+              {#if project && project.chapters.length > 0}
+                <p class="deck-empty-hint">{i18n.t.studio.chaptersClickHint}</p>
+                <div class="chapter-list">
+                  {#each project.chapters as ch}
+                    <button
+                      type="button"
+                      class="chapter-row"
+                      onclick={() => {
+                        verticalPreviewRef?.pause();
+                        previewStageMode = 'source';
+                        videoPreviewRef?.seekTo(ch.start_sec);
+                      }}
+                    >
+                      <span class="mono chap-time">{formatDuration(ch.start_sec)}</span>
+                      <span class="chap-title">{ch.title}</span>
+                    </button>
+                  {/each}
+                </div>
+              {:else}
+                <p class="deck-empty-hint">{i18n.t.studio.chaptersEmptyHint}</p>
+              {/if}
             </div>
           {/if}
         </div>
-
-        <!-- Multi-Clip Rendered Bin -->
-        {#if renderedClips.length > 0}
-          <div class="clip-bin">
-            <span class="field-label">{i18n.t.studio.clipBinHeading} ({renderedClips.length})</span>
-            <div class="bin-list">
-              {#each renderedClips as clip (clip.output_path)}
-                {@const isActive = renderedClip?.output_path === clip.output_path}
-                {@const shortName = clip.output_path.split(/[\\/]/).pop() ?? clip.output_path}
-                <button
-                  type="button"
-                  class="bin-card {isActive ? 'active' : ''}"
-                  onclick={() => (renderedClip = clip)}
-                >
-                  <div class="bin-name mono">{shortName}</div>
-                  <div class="bin-meta mono">
-                    <span>{clip.width}x{clip.height} · {clip.duration_sec.toFixed(1)}s</span>
-                    {#if clip.face_tracked}
-                      <span class="tag tag-accent">Auto-Track</span>
-                    {/if}
-                    {#if clip.karaoke_burned}
-                      <span class="tag tag-neutral">Karaoke</span>
-                    {/if}
-                  </div>
-                </button>
-              {/each}
-            </div>
-          </div>
-        {/if}
       </section>
-
-      {#if activeTarget === 'youtube'}
-        <section class="panel">
-          <div class="card-head mobile-prev-head">
-            <h2 class="section-title">{i18n.t.studio.mobilePreviewHeading}</h2>
-            {#if ytTitle.length > 65}
-              <span class="tag tag-amber mono">{ytTitle.length}/65</span>
-            {/if}
-          </div>
-          <div class="yt-mobile-card-row">
-            <div class="yt-mobile-thumb-wrap yt-mobile-thumb-side">
-              {#if ytThumbPreviewUrl}
-                <img
-                  src={ytThumbPreviewUrl}
-                  alt="YouTube thumbnail preview"
-                  width="320"
-                  height="180"
-                  class="yt-mobile-thumb"
-                />
-              {:else}
-                <div class="yt-mobile-empty">
-                  <Icon name="frame" size={18} />
-                  <span>{i18n.t.studio.mobilePreviewNoThumb}</span>
-                </div>
-              {/if}
-              {#if project?.probe?.duration_sec}
-                <span class="yt-mobile-dur mono">{formatDuration(project.probe.duration_sec)}</span>
-              {/if}
-            </div>
-            <div class="yt-mobile-meta">
-              <div class="yt-mobile-title {ytTitle.trim() ? '' : 'placeholder'}">
-                {ytTitle.trim() || i18n.t.studio.ytTitlePlaceholder}
-              </div>
-              {#if ytTitle.length > 65}
-                <div class="hint-warn">{i18n.t.studio.mobileTitleCutWarn}</div>
-              {/if}
-            </div>
-          </div>
-        </section>
-      {:else if showVerticalPreview}
-        <VerticalFeedPreview
-          platformLabel={i18n.platformName(activeTarget)}
-          caption={activeVerticalCaption}
-          {renderedClip}
-          thumbPath={renderedClip?.thumbnail_path ?? (ytThumbPath.trim() || null)}
-          durationSec={renderedClip?.duration_sec ?? Math.max(1, clipEnd - clipStart)}
-          karaokeEnabled={burnSubtitles && karaokeSubtitles}
-          {subtitleStyle}
-          autoTrackEnabled={autoTrackFace}
-          sampleSubtitleLine={activeSampleSubtitleLine}
-          {hookBannerText}
-          onOpenFolder={(p) => void openRenderedFolder(p)}
-        />
-      {/if}
-
-      {#if project && project.chapters.length > 0}
-        <section class="panel">
-          <div class="card-head">
-            <h2 class="section-title">
-              {i18n.t.studio.chaptersHeading} ({project.chapters.length} {i18n.t.studio.chaptersUnit})
-            </h2>
-          </div>
-          <div class="chapter-list">
-            {#each project.chapters as ch}
-              <div class="chapter-row">
-                <span class="mono chap-time">{formatDuration(ch.start_sec)}</span>
-                <span class="chap-title">{ch.title}</span>
-              </div>
-            {/each}
-          </div>
-        </section>
-      {/if}
     </div>
 
     <!-- Right Column: Multi-Platform Composer (6 Targets) & SEO Optimizer -->
@@ -2433,6 +3329,44 @@
                 </div>
               </div>
             </div>
+
+            <div class="yt-mobile-embedded">
+              <div class="card-head mobile-prev-head">
+                <span class="field-label">{i18n.t.studio.mobilePreviewHeading}</span>
+                {#if ytTitle.length > 65}
+                  <span class="tag tag-amber mono">{ytTitle.length}/65</span>
+                {/if}
+              </div>
+              <div class="yt-mobile-card-row">
+                <div class="yt-mobile-thumb-wrap yt-mobile-thumb-side">
+                  {#if ytThumbPreviewUrl}
+                    <img
+                      src={ytThumbPreviewUrl}
+                      alt="YouTube thumbnail preview"
+                      width="320"
+                      height="180"
+                      class="yt-mobile-thumb"
+                    />
+                  {:else}
+                    <div class="yt-mobile-empty">
+                      <Icon name="frame" size={18} />
+                      <span>{i18n.t.studio.mobilePreviewNoThumb}</span>
+                    </div>
+                  {/if}
+                  {#if project?.probe?.duration_sec}
+                    <span class="yt-mobile-dur mono">{formatDuration(project.probe.duration_sec)}</span>
+                  {/if}
+                </div>
+                <div class="yt-mobile-meta">
+                  <div class="yt-mobile-title {ytTitle.trim() ? '' : 'placeholder'}">
+                    {ytTitle.trim() || i18n.t.studio.ytTitlePlaceholder}
+                  </div>
+                  {#if ytTitle.length > 65}
+                    <div class="hint-warn">{i18n.t.studio.mobileTitleCutWarn}</div>
+                  {/if}
+                </div>
+              </div>
+            </div>
           </div>
         {:else if activeTarget === 'youtube_shorts'}
           <div class="form">
@@ -2686,6 +3620,114 @@
                 </select>
               </div>
             </div>
+          </div>
+        {/if}
+
+        {#if !(activeTarget === 'threads' && !thAttachVideo)}
+          {@const masterPath = project?.master_video_path ?? project?.share_video_path ?? null}
+          {@const masterName = masterPath ? (masterPath.split(/[\\/]/).pop() ?? masterPath) : null}
+          {@const selectedSourceVal =
+            activeMediaInfo.sourceKind === 'rendered_clip' && activeMediaInfo.clip
+              ? activeMediaInfo.clip.output_path
+              : activeMediaInfo.sourceKind === 'master_16x9'
+                ? 'master'
+                : ''}
+          {@const activeFileName = activeMediaInfo.path
+            ? (activeMediaInfo.path.split(/[\\/]/).pop() ?? activeMediaInfo.path)
+            : null}
+          <div class="publish-media-card">
+            <div class="publish-media-head">
+              <div class="inline-row">
+                <Icon name="film" size={14} />
+                <strong>{i18n.t.studio.publishMediaHeading}</strong>
+              </div>
+              <div class="publish-media-badges">
+                {#if activeMediaInfo.path}
+                  <span class="tag {activeMediaInfo.isVertical ? 'tag-accent' : 'tag-neutral'} mono">
+                    {activeMediaInfo.isVertical
+                      ? i18n.t.studio.publishMediaVerticalBadge
+                      : i18n.t.studio.publishMediaMasterBadge}
+                  </span>
+                {/if}
+                {#if activeMediaInfo.clip?.face_tracked}
+                  <span class="tag tag-accent">Auto-Track</span>
+                {/if}
+                {#if activeMediaInfo.clip?.karaoke_burned}
+                  <span class="tag tag-neutral">Karaoke</span>
+                {/if}
+              </div>
+            </div>
+
+            {#if activeFileName}
+              <div class="publish-media-meta mono">
+                <span class="publish-media-file">{activeFileName}</span>
+                {#if activeMediaInfo.clip}
+                  <span>
+                    {activeMediaInfo.clip.width}x{activeMediaInfo.clip.height} · {activeMediaInfo.clip.duration_sec.toFixed(1)}s
+                  </span>
+                {:else if project?.probe}
+                  <span>
+                    {project.probe.width}x{project.probe.height} · {formatDuration(project.probe.duration_sec)}
+                  </span>
+                {/if}
+              </div>
+            {/if}
+
+            {#if masterPath || renderedClips.length > 0}
+              <div class="publish-media-select-wrap">
+                <label class="field-label" for="publish-media-select">
+                  {i18n.t.studio.publishMediaSourceLabel}
+                </label>
+                <select
+                  id="publish-media-select"
+                  class="select select-sm mono"
+                  value={selectedSourceVal}
+                  onchange={(e) => {
+                    const nextVal = e.currentTarget.value;
+                    publishMediaOverrides = { ...publishMediaOverrides, [activeTarget]: nextVal };
+                    const pickedClip = renderedClips.find((c) => c.output_path === nextVal);
+                    if (pickedClip) renderedClip = pickedClip;
+                    videoWarnings = [];
+                    specsCheckedClean = false;
+                  }}
+                >
+                  {#if masterName}
+                    <option value="master">
+                      {i18n.t.studio.publishMediaMasterOption} ({masterName}{project?.probe
+                        ? ` · ${project.probe.width}x${project.probe.height}`
+                        : ''})
+                    </option>
+                  {/if}
+                  {#each renderedClips as clip (clip.output_path)}
+                    {@const cname = clip.output_path.split(/[\\/]/).pop() ?? clip.output_path}
+                    <option value={clip.output_path}>
+                      {i18n.t.studio.publishMediaClipOption}: {cname} ({clip.duration_sec.toFixed(1)}s{clip.face_tracked
+                        ? ' · Auto-Track'
+                        : ''})
+                    </option>
+                  {/each}
+                </select>
+              </div>
+            {:else}
+              <p class="publish-media-empty">{i18n.t.studio.publishMediaNoVideoWarn}</p>
+            {/if}
+
+            {#if activeMediaInfo.needsVerticalWarning}
+              <div class="publish-media-warn" role="status">
+                <span>{i18n.t.studio.publishMediaVerticalWarn}</span>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onclick={() => {
+                    leftToolTab = 'clips';
+                    previewStageMode = renderedClips.length > 0 ? 'clip' : 'source';
+                  }}
+                >
+                  <Icon name="scissors" size={12} />
+                  <span>{i18n.t.studio.publishMediaGoClipBtn}</span>
+                </button>
+              </div>
+            {/if}
           </div>
         {/if}
 
@@ -3035,17 +4077,6 @@
     gap: 8px;
   }
 
-  .clip-footer {
-    margin-top: 14px;
-    padding-top: 12px;
-    border-top: 1px solid var(--border);
-    display: flex;
-    justify-content: space-between;
-    align-items: flex-start;
-    flex-wrap: wrap;
-    gap: 10px;
-  }
-
   .presets {
     margin-top: 14px;
     padding-top: 12px;
@@ -3053,6 +4084,129 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .embedded-section {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: none;
+  }
+
+  .save-badge {
+    margin-left: auto;
+  }
+
+  .stage-head {
+    gap: 10px;
+  }
+
+  .stage-title-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .stage-mode-switch {
+    display: inline-flex;
+    padding: 3px;
+    gap: 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+  }
+
+  .stage-mode-btn {
+    min-height: 32px;
+    padding: 4px 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .stage-mode-btn:hover {
+    color: var(--text);
+  }
+
+  .stage-mode-btn.active {
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+  }
+
+  .stage-pane[hidden] {
+    display: none;
+  }
+
+  .tools-deck-panel {
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .tool-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding: 10px 12px 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-surface);
+  }
+
+  .tool-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 11px;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-weight: 600;
+    transition: color 140ms ease, background-color 140ms ease;
+  }
+
+  .tool-tab:hover {
+    color: var(--text);
+  }
+
+  .tool-tab.active {
+    background: var(--bg-elevated);
+    border-color: var(--border);
+    color: var(--accent);
+    font-weight: 700;
+  }
+
+  .tool-count {
+    font-size: 10.5px;
+    padding: 1px 6px;
+  }
+
+  .tab-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+
+  .tool-body {
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .deck-empty-hint {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
   }
 
   .presets-head {
@@ -3067,34 +4221,62 @@
     margin: 0;
   }
 
-  .preset-row {
+  .preset-list {
     display: flex;
-    flex-wrap: wrap;
+    flex-direction: column;
     gap: 8px;
   }
 
-  .preset-chip {
+  .preset-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .preset-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .preset-card.active {
+    border-color: var(--accent);
+    background: var(--accent-soft);
+  }
+
+  .preset-main {
+    flex: 1 1 auto;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
     gap: 4px;
-    padding: 8px 11px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--bg-inset);
-    font-size: 12.5px;
-    transition: border-color 140ms ease, background-color 140ms ease;
-  }
-
-  .preset-chip:hover {
-    border-color: var(--accent);
-    background: var(--bg-elevated);
+    padding: 4px 6px;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
   }
 
   .preset-top {
     display: inline-flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 6px;
+    font-size: 12.5px;
+  }
+
+  .preset-sub {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
   }
 
   .preset-score {
@@ -3104,11 +4286,26 @@
 
   .preset-time {
     font-size: 11px;
+    color: var(--accent);
+    font-weight: 600;
+  }
+
+  .preset-reason {
+    font-size: 11.5px;
     color: var(--text-muted);
+    overflow: hidden;
+    display: -webkit-box;
+    line-clamp: 1;
+    -webkit-line-clamp: 1;
+    -webkit-box-orient: vertical;
+  }
+
+  .preset-render-btn {
+    flex-shrink: 0;
   }
 
   .clip-bin {
-    margin-top: 14px;
+    margin-top: 6px;
     padding-top: 12px;
     border-top: 1px solid var(--border);
     display: flex;
@@ -3118,20 +4315,19 @@
 
   .bin-list {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
     gap: 8px;
   }
 
   .bin-card {
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
-    gap: 5px;
-    padding: 9px 11px;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 10px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border);
     background: var(--bg-inset);
-    text-align: left;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
@@ -3142,6 +4338,28 @@
   .bin-card.active {
     border-color: var(--accent);
     background: var(--accent-soft);
+  }
+
+  .bin-main {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    text-align: left;
+    color: var(--text);
+    min-width: 0;
+    width: 100%;
+  }
+
+  .bin-name-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    color: var(--text);
   }
 
   .bin-name {
@@ -3163,26 +4381,239 @@
     color: var(--text-muted);
   }
 
+  .framing-tab-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .framing-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 12px;
+    align-items: end;
+  }
+
+  .framing-mode {
+    grid-column: 1 / -1;
+  }
+
+  .pan-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+
+  .pan-head .field-label {
+    margin-bottom: 0;
+    white-space: nowrap;
+  }
+
+  .pan-val {
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .range-wrap {
+    height: 40px;
+    display: flex;
+    align-items: center;
+  }
+
+  .studio-range {
+    width: 100%;
+    accent-color: var(--accent);
+  }
+
+  .range-inputs {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+
+  .nowrap {
+    white-space: nowrap;
+  }
+
+  .track-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+  }
+
+  .track-bar.active {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
+  }
+
+  .track-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .track-left {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .track-check {
+    min-height: 28px;
+    color: var(--text);
+  }
+
+  .track-hint {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    padding-left: 27px;
+  }
+
+  .track-right {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .auto-track-guide {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    padding-top: 6px;
+    border-top: 1px dashed var(--border);
+    line-height: 1.45;
+  }
+
+  .chapters-deck {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
   .chapter-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    max-height: 220px;
+    gap: 4px;
+    max-height: 280px;
     overflow: auto;
   }
 
   .chapter-row {
+    width: 100%;
     display: flex;
+    align-items: center;
     gap: 12px;
     font-size: 13px;
-    padding: 6px 0;
-    border-bottom: 1px solid var(--border-subtle);
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    color: var(--text);
+    text-align: left;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .chapter-row:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-elevated);
   }
 
   .chap-time {
     color: var(--accent);
     min-width: 48px;
     font-weight: 600;
+  }
+
+  .chap-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .yt-mobile-embedded {
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+
+  .publish-media-card {
+    padding: 12px 13px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-inset);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .publish-media-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .publish-media-badges {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .publish-media-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .publish-media-file {
+    color: var(--text);
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 100%;
+  }
+
+  .publish-media-select-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .publish-media-empty {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .publish-media-warn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--amber-border);
+    background: var(--amber-soft);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.45;
   }
 
   .composer-panel {
@@ -3476,9 +4907,9 @@
     .segmented-tabs {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
-    .seg-tab {
-      min-height: 44px;
-    }
+    .seg-tab,
+    .stage-mode-btn,
+    .tool-tab,
     .recent-open,
     .recent-del,
     .sched-chip {
@@ -3487,8 +4918,13 @@
     .recent-del {
       width: 38px;
     }
-    .yt-mobile-card-row {
+    .yt-mobile-card-row,
+    .framing-grid {
       grid-template-columns: 1fr;
+    }
+    .preset-card {
+      flex-direction: column;
+      align-items: stretch;
     }
   }
 </style>

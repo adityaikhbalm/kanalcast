@@ -1,5 +1,5 @@
 use crate::captions::{format_cues_to_srt, SubtitleCue};
-use crate::config::{data_dir, AppConfig, SecretStore};
+use crate::config::{data_dir, AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
     download_client, error_snippet, kanalcast_temp_dir, upload_client,
@@ -221,12 +221,16 @@ pub fn whisper_status(cfg: &AppConfig) -> WhisperStatus {
 }
 
 /// Resolves the online OpenAI-compatible `/audio/transcriptions` URL.
-/// Uses dedicated `whisper_base_url` first, inheriting `llm_base_url` ONLY when the active
-/// `llm_provider` is `openai_compatible` (never leaking a hidden stale `llm_base_url` when `openai` is selected).
+/// Uses dedicated `whisper_base_url` first. Inherits `llm_base_url` ONLY when the active
+/// `llm_provider` is `openai_compatible` AND no dedicated `WHISPER_API_KEY` is configured
+/// (preventing a dedicated OpenAI `WHISPER_API_KEY` from being sent to an unrelated LLM proxy).
 pub fn resolve_online_whisper_url(cfg: &AppConfig) -> Result<String> {
     let raw = if !cfg.whisper_base_url.trim().is_empty() {
         cfg.whisper_base_url.trim()
-    } else if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible") {
+    } else if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
+        && !cfg.llm_base_url.trim().is_empty()
+        && SecretStore::get(SecretKey::WhisperApiKey).is_none()
+    {
         cfg.llm_base_url.trim()
     } else {
         ""
@@ -332,11 +336,17 @@ fn extract_whisper_windows_zip(zip_path: &Path, dest_bin_dir: &Path) -> Result<(
     let mut extracted_cli = false;
     let mut total_written: u64 = 0;
 
+    if archive.len() > 256 {
+        return Err(KanalCastError::Media(
+            "whisper.cpp zip archive contains unexpectedly many entries.".into(),
+        ));
+    }
+
     for i in 0..archive.len() {
         let entry = archive
             .by_index(i)
             .map_err(|e| KanalCastError::Media(format!("Failed to inspect zip entry: {e}")))?;
-        if entry.is_dir() {
+        if entry.is_dir() || entry.is_symlink() {
             continue;
         }
         // Extract only safe basenames of `.exe` and `.dll` files into `whisper/bin/`.
@@ -370,6 +380,8 @@ fn extract_whisper_windows_zip(zip_path: &Path, dest_bin_dir: &Path) -> Result<(
         }
         total_written = total_written.saturating_add(written);
         if total_written > MAX_ZIP_TOTAL_BYTES {
+            drop(out_file);
+            let _ = std::fs::remove_file(&out_path);
             return Err(KanalCastError::Media(
                 "whisper.cpp zip archive exceeded total extraction safety limit.".into(),
             ));
@@ -760,7 +772,10 @@ async fn transcribe_video_online_detailed(
     cfg: &AppConfig,
 ) -> Result<TranscriptResult> {
     let endpoint = resolve_online_whisper_url(cfg)?;
-    let api_key = SecretStore::whisper_api_key(cfg);
+    let api_key = SecretStore::whisper_api_key_for_endpoint(cfg, &endpoint);
+    if let Some(ref k) = api_key {
+        SecretStore::validate_secret_value(SecretKey::WhisperApiKey, k)?;
+    }
     if api_key.is_none() && !is_localhost_url(&endpoint) {
         return Err(KanalCastError::Config(
             "WHISPER_API_KEY is not configured. Save your Groq or OpenAI key in Settings -> AI & Whisper.".into(),

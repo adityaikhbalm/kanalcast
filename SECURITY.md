@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Only the latest release in the `0.2.x` line receives active security updates.
+Only the latest release in the `0.3.x` line receives active security updates.
 
 | Version | Supported |
 | --- | --- |
-| Latest `0.2.x` | Yes |
-| Older `0.2.x` / `0.1.x` | No (please update to the latest release) |
+| Latest `0.3.x` | Yes |
+| Older `0.3.x` / `0.2.x` / `0.1.x` | No (please update to the latest release) |
 
 ## Reporting a Vulnerability
 
@@ -33,7 +33,7 @@ Every official KanalCast release built by GitHub Actions includes:
 To verify a downloaded Windows installer locally in PowerShell:
 
 ```powershell
-Get-FileHash .\KanalCast_0.2.8_x64-setup.exe -Algorithm SHA256
+Get-FileHash .\KanalCast_0.3.0_x64-setup.exe -Algorithm SHA256
 ```
 
 Compare the output hash against the matching entry in `SHA256SUMS.txt` from the official GitHub Release page.
@@ -44,8 +44,8 @@ KanalCast is an independent open-source project. While every release is compiled
 
 ## Security Architecture Highlights
 
-- **Local-First Credentials**: Tokens and API keys are stored in Windows Credential Manager (`keyring`) with a Windows DPAPI-encrypted fallback (`KCDPAPI1`), never committed to git.
-- **Per-Provider AI Key Isolation**: LLM API keys are isolated per provider (`LLM_API_KEY_COMPATIBLE`, `LLM_API_KEY_GEMINI`, `LLM_API_KEY_OPENAI`, `LLM_API_KEY_ANTHROPIC`) and validated against accidental URL pasting.
+- **Local-First Credentials**: On Windows, tokens and API keys are stored in Windows Credential Manager (`keyring`) with a Windows DPAPI-encrypted fallback (`KCDPAPI1`), never committed to git. On Linux/macOS headless CLI environments without a keyring daemon, `secrets.local.json` is written with strict `0600` owner-only file permissions (and GitHub Actions cron jobs use encrypted repository Secrets via environment variables).
+- **Per-Provider AI Key Isolation & Strict Reveal Policy**: LLM API keys are isolated per provider (`LLM_API_KEY_COMPATIBLE`, `LLM_API_KEY_GEMINI`, `LLM_API_KEY_OPENAI`, `LLM_API_KEY_ANTHROPIC`), invalidated when custom endpoint origins change, and validated against accidental URL pasting. OAuth tokens, client secrets, R2 secrets, and `KANALCAST_QUEUE_KEY` are strictly write-only over desktop IPC; only user-entered AI/Whisper API keys can be previewed briefly (20s auto-hide + auto-clear on blur/tab switch).
 - **Network & SSRF Hardening**: API/upload HTTP clients disable automatic redirects and enforce DNS-level non-public IP filtering (`SafeDnsResolver`) alongside strict URL validation.
 - **OAuth Anti-CSRF**: Both local loopback OAuth (`127.0.0.1:8765`) and 2-step HTTPS OAuth enforce constant-time `state` verification and short-lived pending sessions.
 - **Encrypted Remote Queue (`KCENC2`)**: Optional Cloudflare R2 staging buckets stay 100% private and encrypt queued payloads with AES-256-GCM bound to the object key via AAD.

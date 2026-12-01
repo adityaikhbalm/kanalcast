@@ -1,14 +1,14 @@
 use chrono::{DateTime, Duration, Utc};
 use kanalcast_core::analytics::build_algorithm_report_with_realtime;
-use kanalcast_core::config::{data_dir, db_path, AppConfig, SecretKey, SecretStore};
+use kanalcast_core::config::{data_dir, db_path, url_origin_key, AppConfig, SecretKey, SecretStore};
 use kanalcast_core::db::Database;
 use kanalcast_core::http::{validate_https_redirect_uri, validate_outbound_api_base_url};
 use kanalcast_core::media::{validate_for_platform_with_short, MediaEngine};
 use kanalcast_core::models::{
-    AlgorithmReport, AudioPeak, ClipPreset, ClipResult, ContentTemplate, EncoderCapabilities,
-    FaceTrackResult, JobStatus, Platform, PlatformCredentialStatus, ProjectImport, ScheduledJob,
-    SeoPackage, TitleScore, TranscriptResult, TrendRadarReport, WhisperStatus,
-    YoutubeTrendingPulse, YoutubeTrendingSample,
+    AlgorithmReport, AudioPeak, ChapterMarker, ClipPreset, ClipResult, ContentTemplate,
+    EncoderCapabilities, FaceTrackResult, JobStatus, Platform, PlatformCredentialStatus,
+    ProjectImport, ScheduledJob, SeoPackage, TitleScore, TranscriptResult, TrendRadarReport,
+    WhisperStatus, YoutubeTrendingPulse, YoutubeTrendingSample,
 };
 use kanalcast_core::platforms::meta::MetaClient;
 use kanalcast_core::platforms::threads::ThreadsClient;
@@ -23,9 +23,9 @@ use kanalcast_core::scheduler::{
     validate_r2_media_key, AnalyticsSyncSummary, QueueRunSummary, ScheduleRequest,
 };
 use kanalcast_core::seo::{
-    detect_ai_viral_clips_with_peaks, enhance_seo_with_llm, fetch_available_models,
-    generate_seo_package, import_project, score_title, test_llm_connection,
-    transcribe_video_to_srt,
+    detect_ai_viral_clips_with_peaks, detect_chapters_from_srt, enhance_seo_with_llm,
+    fetch_available_models, generate_seo_package, import_project, resolve_openai_models_url,
+    score_title, test_llm_connection, transcribe_video_to_srt,
 };
 use kanalcast_core::storage::R2Client;
 use kanalcast_core::trends::{analyze_trends_with_ai, fetch_trend_radar};
@@ -295,6 +295,37 @@ async fn save_app_config(config: AppConfig) -> Result<AppConfig, String> {
         validate_https_redirect_uri(&config.oauth_https_redirect_uri).map_err(map_err)?;
     }
     tokio::task::spawn_blocking(move || {
+        if let Ok(prev) = AppConfig::load() {
+            // Migrate any stored legacy `LLM_API_KEY` into the previous provider's isolated slot
+            // before switching providers so it can never be sent to a new provider/host.
+            SecretStore::migrate_legacy_llm_key_on_provider_change(
+                &prev.llm_provider,
+                &config.llm_provider,
+            );
+            // Invalidate custom OpenAI-Compatible key if the saved custom host origin changed
+            // (SettingsView writes the new key immediately after `save_app_config` when replacing).
+            if prev.llm_provider.eq_ignore_ascii_case("openai_compatible")
+                && config.llm_provider.eq_ignore_ascii_case("openai_compatible")
+                && !prev.llm_base_url.trim().is_empty()
+                && url_origin_key(&prev.llm_base_url) != url_origin_key(&config.llm_base_url)
+            {
+                let _ = SecretStore::delete(SecretKey::LlmApiKeyCompatible);
+            }
+            // Invalidate dedicated Whisper key if the Whisper host origin changed.
+            let prev_w_origin = if prev.whisper_base_url.trim().is_empty() {
+                Some("https://api.openai.com".to_string())
+            } else {
+                url_origin_key(&prev.whisper_base_url)
+            };
+            let next_w_origin = if config.whisper_base_url.trim().is_empty() {
+                Some("https://api.openai.com".to_string())
+            } else {
+                url_origin_key(&config.whisper_base_url)
+            };
+            if prev_w_origin != next_w_origin {
+                let _ = SecretStore::delete(SecretKey::WhisperApiKey);
+            }
+        }
         config.save().map_err(map_err)?;
         AppConfig::load().map_err(map_err)
     })
@@ -320,7 +351,12 @@ async fn save_secret_cmd(
 #[tauri::command]
 async fn reveal_secret_cmd(key: String) -> Result<Option<String>, String> {
     let sk = SecretKey::from_name(&key).ok_or_else(|| format!("Unknown secret key '{key}'"))?;
-    tokio::task::spawn_blocking(move || Ok(SecretStore::get(sk)))
+    if !sk.is_revealable_in_ui() {
+        return Err(format!(
+            "Secret '{key}' is write-only and cannot be revealed via the UI."
+        ));
+    }
+    tokio::task::spawn_blocking(move || Ok(SecretStore::get_stored_only(sk)))
         .await
         .map_err(map_err)?
 }
@@ -932,7 +968,8 @@ async fn fetch_llm_models_cmd(
         } else if (!saved_w.is_empty() && req_base.eq_ignore_ascii_case(saved_w))
             || (saved_w.is_empty() && req_is_openai_default)
         {
-            SecretStore::whisper_api_key(&cfg)
+            let target_url = resolve_openai_models_url(req_base).map_err(map_err)?;
+            SecretStore::whisper_api_key_for_endpoint(&cfg, &target_url)
         } else if saved_w.is_empty()
             && cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
             && !cfg.llm_base_url.trim().is_empty()
@@ -1130,6 +1167,173 @@ async fn list_projects_cmd(
         }
     }
     Ok(list)
+}
+
+const MAX_WORKSPACE_JSON_BYTES: usize = 20 * 1024 * 1024;
+
+fn authorize_workspace_media(app: &tauri::AppHandle, val: &serde_json::Value) {
+    let try_allow = |opt_path: Option<&str>| {
+        if let Some(raw) = opt_path {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if reject_unsafe_ipc_path(p, "workspace media", true).is_ok() && p.is_file() {
+                    allow_asset_if_media(app, trimmed);
+                }
+            }
+        }
+    };
+
+    try_allow(val["project"]["master_video_path"].as_str());
+    try_allow(val["project"]["share_video_path"].as_str());
+    try_allow(val["yt_thumb_path"].as_str());
+    if let Some(clips) = val["rendered_clips"].as_array() {
+        for clip in clips {
+            try_allow(clip["output_path"].as_str());
+            try_allow(clip["thumbnail_path"].as_str());
+        }
+    }
+}
+
+#[tauri::command]
+async fn save_studio_workspace_cmd(
+    db_state: tauri::State<'_, DbState>,
+    project_id: String,
+    state_json: String,
+) -> Result<(), String> {
+    let clean_id = project_id.trim().to_string();
+    if clean_id.is_empty() {
+        return Err("Project ID cannot be empty.".into());
+    }
+    if state_json.len() > MAX_WORKSPACE_JSON_BYTES {
+        return Err("Studio workspace snapshot exceeds 20 MB limit.".into());
+    }
+    let val: serde_json::Value = serde_json::from_str(&state_json)
+        .map_err(|e| format!("Invalid studio workspace JSON: {e}"))?;
+    if !val.is_object() {
+        return Err("Studio workspace snapshot must be a JSON object.".into());
+    }
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || {
+        if let Ok(proj) = serde_json::from_value::<ProjectImport>(val["project"].clone()) {
+            let _ = db.upsert_project(&proj);
+        }
+        db.upsert_studio_workspace(&clean_id, &state_json)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn load_studio_workspace_cmd(
+    app: tauri::AppHandle,
+    db_state: tauri::State<'_, DbState>,
+    project_id: Option<String>,
+) -> Result<Option<String>, String> {
+    let db = db_state.0.clone();
+    let json_opt = tokio::task::spawn_blocking(move || {
+        if let Some(ref pid) = project_id {
+            db.get_studio_workspace(pid.trim()).map_err(map_err)
+        } else {
+            db.get_latest_studio_workspace()
+                .map(|opt| opt.map(|(_, j)| j))
+                .map_err(map_err)
+        }
+    })
+    .await
+    .map_err(map_err)??;
+
+    if let Some(ref raw) = json_opt {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
+            authorize_workspace_media(&app, &val);
+        }
+    }
+    Ok(json_opt)
+}
+
+#[tauri::command]
+async fn save_project_file_cmd(output_path: String, state_json: String) -> Result<String, String> {
+    if state_json.len() > MAX_WORKSPACE_JSON_BYTES {
+        return Err("Project file exceeds 20 MB limit.".into());
+    }
+    let val: serde_json::Value = serde_json::from_str(&state_json)
+        .map_err(|e| format!("Invalid project JSON: {e}"))?;
+    if !val.is_object() {
+        return Err("Project snapshot must be a JSON object.".into());
+    }
+    let pretty = serde_json::to_string_pretty(&val).map_err(map_err)?;
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&output_path);
+        reject_unsafe_ipc_path(p, "project file", true)?;
+        if is_inside_data_dir(p) {
+            return Err("Refusing to write files inside KanalCast config directory.".into());
+        }
+        validate_allowed_extension(p, &["kanalcast"], "project file")?;
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(map_err)?;
+        }
+        std::fs::write(p, pretty).map_err(map_err)?;
+        Ok(output_path)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn load_project_file_cmd(
+    app: tauri::AppHandle,
+    db_state: tauri::State<'_, DbState>,
+    input_path: String,
+) -> Result<String, String> {
+    let db = db_state.0.clone();
+    let (raw, val) = tokio::task::spawn_blocking(move || {
+        let p = Path::new(&input_path);
+        reject_unsafe_ipc_path(p, "project file", true)?;
+        let sym = std::fs::symlink_metadata(p).map_err(map_err)?;
+        if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+            return Err("Refusing to read symlinks or non-files.".into());
+        }
+        let canon = std::fs::canonicalize(p).map_err(map_err)?;
+        if is_inside_data_dir(&canon) {
+            return Err("Refusing to read files inside KanalCast config directory.".into());
+        }
+        validate_allowed_extension(&canon, &["kanalcast"], "project file")?;
+        let meta = std::fs::metadata(&canon).map_err(map_err)?;
+        if meta.len() > MAX_WORKSPACE_JSON_BYTES as u64 {
+            return Err("Project file exceeds 20 MB limit.".into());
+        }
+        let raw = std::fs::read_to_string(&canon).map_err(map_err)?;
+        let val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid .kanalcast file: {e}"))?;
+        if !val.is_object() || val.get("project").is_none() || val["project"].is_null() {
+            return Err("Invalid .kanalcast project file (missing 'project' object).".into());
+        }
+        if let Ok(proj) = serde_json::from_value::<ProjectImport>(val["project"].clone()) {
+            db.upsert_project(&proj).map_err(map_err)?;
+            db.upsert_studio_workspace(&proj.id, &raw).map_err(map_err)?;
+        }
+        Ok::<(String, serde_json::Value), String>((raw, val))
+    })
+    .await
+    .map_err(map_err)??;
+
+    authorize_workspace_media(&app, &val);
+    Ok(raw)
+}
+
+#[tauri::command]
+async fn detect_chapters_cmd(
+    project: ProjectImport,
+    srt_content: String,
+) -> Result<Vec<ChapterMarker>, String> {
+    let cfg = tokio::task::spawn_blocking(AppConfig::load)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+    detect_chapters_from_srt(&project, &srt_content, &cfg)
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1633,6 +1837,11 @@ pub fn run() {
             import_project_cmd,
             list_projects_cmd,
             delete_project_cmd,
+            save_studio_workspace_cmd,
+            load_studio_workspace_cmd,
+            save_project_file_cmd,
+            load_project_file_cmd,
+            detect_chapters_cmd,
             generate_seo_cmd,
             enhance_seo_ai_cmd,
             detect_ai_viral_clips_cmd,

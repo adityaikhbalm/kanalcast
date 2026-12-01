@@ -46,6 +46,13 @@
   let trendIdeaTitle = $state('');
   let trendIdeaIsShort = $state(false);
   let trendIdeaSeq = $state(0);
+  let studioMounted = $state(false);
+
+  $effect(() => {
+    if (activeTab === 'studio') {
+      studioMounted = true;
+    }
+  });
 
   const SOCIAL_PLATFORMS = ['youtube', 'instagram', 'facebook', 'threads', 'tiktok'];
   let connectedPlatformsCount = $derived(
@@ -643,18 +650,6 @@
           onOpenSettings={() => openSettings('accounts')}
           onUseIdeaInStudio={handleUseTrendIdea}
         />
-      {:else if activeTab === 'studio'}
-        <StudioView
-          config={status?.config ?? null}
-          whisperStatus={status?.whisper_status ?? null}
-          suggestedScheduleLocal={suggestedSlot}
-          suggestedScheduleSeq={suggestedSlotSeq}
-          trendIdeaTitle={trendIdeaTitle}
-          trendIdeaIsShort={trendIdeaIsShort}
-          trendIdeaSeq={trendIdeaSeq}
-          onJobCreated={refreshAll}
-          onOpenAiSettings={() => openSettings('ai')}
-        />
       {:else if activeTab === 'calendar'}
         <CalendarView
           {jobs}
@@ -669,7 +664,7 @@
           onRefresh={refreshAll}
           onChangeLanguage={handleLanguageChange}
         />
-      {:else}
+      {:else if activeTab === 'about'}
         <AboutView
           {status}
           {updateState}
@@ -680,11 +675,32 @@
           onOpenSettings={() => openSettings('accounts')}
         />
       {/if}
+
+      {#if studioMounted}
+        <div class="studio-keepalive" hidden={activeTab !== 'studio'}>
+          <StudioView
+            isActive={activeTab === 'studio'}
+            config={status?.config ?? null}
+            whisperStatus={status?.whisper_status ?? null}
+            suggestedScheduleLocal={suggestedSlot}
+            suggestedScheduleSeq={suggestedSlotSeq}
+            trendIdeaTitle={trendIdeaTitle}
+            trendIdeaIsShort={trendIdeaIsShort}
+            trendIdeaSeq={trendIdeaSeq}
+            onJobCreated={refreshAll}
+            onOpenAiSettings={() => openSettings('ai')}
+          />
+        </div>
+      {/if}
     </div>
   </main>
 </div>
 
 <style>
+  .studio-keepalive[hidden] {
+    display: none;
+  }
+
   .shell {
     display: grid;
     grid-template-columns: 248px minmax(0, 1fr);
