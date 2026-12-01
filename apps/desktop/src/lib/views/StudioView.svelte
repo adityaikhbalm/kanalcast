@@ -2,10 +2,13 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import {
     api,
+    buildBrowserPreviewMontagePlans,
+    buildBrowserPreviewVisionStatus,
     formatDuration,
     isTauriRuntime,
     mediaUrlFromPath,
     onClipRenderProgress,
+    onVisionDownloadProgress,
     onWhisperDownloadProgress,
     openExternalUrl,
     pickAudioFile,
@@ -28,7 +31,10 @@
   import VideoClipPreview from '../components/VideoClipPreview.svelte';
   import { i18n } from '../i18n/index.svelte';
   import {
+    computeMontageDurationSec,
     parseWorkspaceSnapshot,
+    reorderMontageSegments,
+    requiredVisionModelsFor,
     resolveTargetMediaChoice,
     upsertManualTrackKeyframe,
   } from '../studioWorkspace';
@@ -36,11 +42,14 @@
     AppConfig,
     AudioPeak,
     ChapterMarker,
+    ClipBuilderMode,
     ClipPreset,
     ClipResult,
     ContentTemplate,
     EncoderCapabilities,
     FaceTrackKeyframe,
+    MontagePlan,
+    MontageSegment,
     Platform,
     PlatformPayload,
     ProjectImport,
@@ -51,6 +60,8 @@
     StudioWorkspaceSnapshot,
     TitleScore,
     VerticalCropMode,
+    VisionDownloadProgress,
+    VisionStatus,
     WhisperDownloadProgress,
     WhisperStatus,
     WordTimestamp,
@@ -164,7 +175,37 @@
   let clipPanX = $state(0);
   let autoTrackFace = $state(false);
   let trackKeyframes = $state.raw<FaceTrackKeyframe[]>([]);
+  let trackEngineUsed = $state<string | null>(null);
   let trackingBusy = $state(false);
+  let visionStatus = $state<VisionStatus | null>(null);
+  let visionSubjectMode = $state('auto');
+  let visionModelTier = $state('light');
+  let autoWhisperOnImport = $state(true);
+  let downloadingVision = $state(false);
+  let deletingVisionModel = $state<string | null>(null);
+  let confirmDeleteVisionModel = $state<string | null>(null);
+  let visionProgress = $state<VisionDownloadProgress | null>(null);
+  let unlistenVision: (() => void) | null = null;
+  let manageVisionModels = $state(false);
+  let retrackTimer: ReturnType<typeof setTimeout> | null = null;
+  let syncedCfgVisionKey = '';
+
+  let clipBuilderMode = $state<ClipBuilderMode>('standalone');
+  let montagePlans = $state.raw<MontagePlan[]>([]);
+  let selectedMontageId = $state<string | null>(null);
+  let montageSegments = $state.raw<MontageSegment[]>([]);
+  let montageTransition = $state<'cut' | 'crossfade'>('cut');
+
+  $effect(() => {
+    if (!config) return;
+    const key = `${config.vision_subject_mode ?? 'auto'}|${config.vision_model_tier ?? 'light'}|${config.auto_whisper_on_import ?? true}`;
+    if (key !== syncedCfgVisionKey) {
+      syncedCfgVisionKey = key;
+      visionSubjectMode = config.vision_subject_mode || 'auto';
+      visionModelTier = config.vision_model_tier || 'light';
+      autoWhisperOnImport = config.auto_whisper_on_import ?? true;
+    }
+  });
   let burnSubtitles = $state(true);
   let karaokeSubtitles = $state(true);
   let subtitleStyle = $state<string>('cobalt');
@@ -263,7 +304,16 @@
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let aiEnhanced = $state(false);
   let busyAction = $state<
-    'import' | 'whisper' | 'ai' | 'ai_clips' | 'render' | 'render_batch' | 'thumb' | 'publish' | null
+    | 'import'
+    | 'whisper'
+    | 'ai'
+    | 'ai_clips'
+    | 'ai_montage'
+    | 'render'
+    | 'render_batch'
+    | 'thumb'
+    | 'publish'
+    | null
   >(null);
   let activeSchedPreset = $state<'plus2h' | 'tomorrow19' | 'weekend19' | null>(null);
 
@@ -304,6 +354,21 @@
     return models.find((m) => m.id === targetId)?.size_mb ?? 547;
   });
 
+  let requiredVisionIds = $derived(requiredVisionModelsFor(visionSubjectMode, visionModelTier));
+  let activeVisionReady = $derived.by(() => {
+    const models = visionStatus?.models ?? [];
+    if (models.length === 0) return false;
+    return requiredVisionIds.every((id) => models.find((m) => m.id === id)?.installed);
+  });
+  let activeVisionMissingMb = $derived.by(() => {
+    const models = visionStatus?.models ?? [];
+    return requiredVisionIds.reduce((sum, id) => {
+      const m = models.find((item) => item.id === id);
+      return sum + (m && !m.installed ? m.size_mb : 0);
+    }, 0);
+  });
+  let montageTotalSec = $derived(computeMontageDurationSec(montageSegments, montageTransition));
+
   let activeContextLabel = $derived.by(() => {
     if (narrationSource === 'script_file') {
       return scriptFileName
@@ -342,6 +407,11 @@
       preview_stage_mode: previewStageMode,
       left_tool_tab: leftToolTab,
       schedule_local: scheduleLocal,
+      clip_builder_mode: clipBuilderMode,
+      montage_plans: montagePlans,
+      selected_montage_id: selectedMontageId,
+      montage_segments: montageSegments,
+      montage_transition: montageTransition,
       clip_start: clipStart,
       clip_end: clipEnd,
       clip_crop_mode: clipCropMode,
@@ -616,7 +686,13 @@
       clipPanX = snap.clip_pan_x ?? 0;
       autoTrackFace = Boolean(snap.auto_track_face);
       trackKeyframes = snap.track_keyframes ?? [];
+      trackEngineUsed = null;
       manualFocusCount = snap.manual_focus_count ?? 0;
+      clipBuilderMode = snap.clip_builder_mode === 'montage' ? 'montage' : 'standalone';
+      montagePlans = snap.montage_plans ?? [];
+      selectedMontageId = snap.selected_montage_id ?? null;
+      montageSegments = snap.montage_segments ?? [];
+      montageTransition = snap.montage_transition === 'crossfade' ? 'crossfade' : 'cut';
       burnSubtitles = snap.burn_subtitles ?? true;
       karaokeSubtitles = snap.karaoke_subtitles ?? true;
       subtitleStyle = snap.subtitle_style ?? 'cobalt';
@@ -696,6 +772,18 @@
     unlistenRender = await onClipRenderProgress((p) => {
       renderProgress = p;
     });
+    unlistenVision = await onVisionDownloadProgress((p) => {
+      visionProgress = p;
+    });
+    if (isTauriRuntime()) {
+      try {
+        visionStatus = await api.getVisionStatus();
+      } catch {
+        // Non-fatal if vision catalog status check fails on mount
+      }
+    } else {
+      visionStatus = buildBrowserPreviewVisionStatus(visionSubjectMode, visionModelTier);
+    }
     if (isTauriRuntime()) {
       try {
         const savedRaw = await api.loadStudioWorkspace(null);
@@ -714,8 +802,10 @@
   onDestroy(() => {
     unlistenWhisper?.();
     unlistenRender?.();
+    unlistenVision?.();
     if (copiedTimer) clearTimeout(copiedTimer);
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
+    if (retrackTimer) clearTimeout(retrackTimer);
   });
 
   async function authorizeMediaPreview(path?: string | null) {
@@ -744,7 +834,13 @@
       previewStageMode = 'source';
       leftToolTab = 'clips';
       trackKeyframes = [];
+      trackEngineUsed = null;
       manualFocusCount = 0;
+      clipBuilderMode = 'standalone';
+      montagePlans = [];
+      selectedMontageId = null;
+      montageSegments = [];
+      montageTransition = 'cut';
       wordTimestamps = [];
       audioPeaks = [];
       subtitleEditorOpen = false;
@@ -902,8 +998,10 @@
     busyAction = 'import';
     busyMessage = i18n.t.studio.busyImport;
     toast = null;
+    let importedProject: ProjectImport | null = null;
     try {
       const imported = await api.importProject(path.trim());
+      importedProject = imported;
       await activateProject(imported, i18n.t.studio.importSuccess);
       await refreshRecentProjects();
     } catch (err) {
@@ -911,6 +1009,45 @@
     } finally {
       busyAction = null;
       busyMessage = null;
+    }
+
+    const mediaSrc = importedProject?.master_video_path ?? importedProject?.share_video_path;
+    if (importedProject && !importedProject.narration_text.trim() && mediaSrc) {
+      let reusedLocal = false;
+      try {
+        const localSrt = await api.readLocalSrtIfExists(importedProject.root_dir, mediaSrc);
+        if (localSrt && localSrt.srt.trim()) {
+          const plain = srtToPlainText(localSrt.srt);
+          let updatedProject: ProjectImport = { ...importedProject, narration_text: plain };
+          const regenerated = await api.generateSeo(updatedProject);
+          regenerated.srt_subtitles = localSrt.srt;
+          project = updatedProject;
+          wordTimestamps = localSrt.words;
+          ytSrtPath = localSrt.path;
+          narrationSource = 'whisper_audio';
+          dismissedWhisperPrompt = true;
+          applySeo(regenerated);
+          if (updatedProject.chapters.length <= 1) {
+            try {
+              updatedProject = await detectAndApplyChapters(updatedProject, localSrt.srt, false);
+            } catch {
+              // Chapter auto-detect is non-fatal when reusing local .SRT
+            }
+          }
+          const baseName = localSrt.path.split(/[\\/]/).pop() ?? localSrt.path;
+          toast = {
+            kind: 'ok',
+            text: `${i18n.t.studio.autoWhisperReusedSrtMsg} ${baseName}`,
+          };
+          reusedLocal = true;
+        }
+      } catch {
+        // Non-fatal local .SRT lookup failure; fall through to Auto-Whisper check
+      }
+
+      if (!reusedLocal && autoWhisperOnImport && whisperStatus?.ready) {
+        await runWhisperTranscribe();
+      }
     }
   }
 
@@ -1062,12 +1199,57 @@
     }
   }
 
+  function persistStudioQuickConfig(patch: Partial<AppConfig>) {
+    if (patch.vision_subject_mode !== undefined) {
+      visionSubjectMode = patch.vision_subject_mode;
+    }
+    if (patch.vision_model_tier !== undefined) {
+      visionModelTier = patch.vision_model_tier;
+    }
+    if (patch.auto_whisper_on_import !== undefined) {
+      autoWhisperOnImport = patch.auto_whisper_on_import;
+    }
+    if (!isTauriRuntime()) {
+      visionStatus = buildBrowserPreviewVisionStatus(visionSubjectMode, visionModelTier);
+      return;
+    }
+    if (!config) return;
+    const nextCfg: AppConfig = {
+      ...config,
+      ...patch,
+    };
+    void api
+      .saveConfig(nextCfg)
+      .then(async () => {
+        try {
+          visionStatus = await api.getVisionStatus();
+        } catch {
+          // Non-fatal vision status refresh failure
+        }
+        await onJobCreated();
+      })
+      .catch(() => {});
+  }
+
+  function scheduleRetrackPreview() {
+    if (!autoTrackFace || !isTauriRuntime()) return;
+    if (!(project?.master_video_path || project?.share_video_path)) return;
+    if (retrackTimer) clearTimeout(retrackTimer);
+    retrackTimer = setTimeout(() => {
+      retrackTimer = null;
+      if (autoTrackFace && !trackingBusy) {
+        void runFaceTrackPreview();
+      }
+    }, 450);
+  }
+
   function handleCropChange(mode: VerticalCropMode, offset: number) {
     clipCropMode = mode;
     clipPanX = offset;
     if (mode !== 'crop' && autoTrackFace) {
       autoTrackFace = false;
       trackKeyframes = [];
+      trackEngineUsed = null;
       manualFocusCount = 0;
     }
   }
@@ -1078,6 +1260,7 @@
     if (enabled) {
       clipCropMode = 'crop';
       previewStageMode = 'source';
+      videoPreviewRef?.seekTo(clipStart);
       if (
         isTauriRuntime() &&
         (project?.master_video_path || project?.share_video_path)
@@ -1086,6 +1269,7 @@
       }
     } else {
       trackKeyframes = [];
+      trackEngineUsed = null;
     }
   }
 
@@ -1179,17 +1363,188 @@
     manualFocusCount = 0;
     toast = null;
     try {
-      const res = await api.analyzeFaceTrack(src, clipStart, clipEnd);
+      const res = await api.analyzeFaceTrack(
+        src,
+        clipStart,
+        clipEnd,
+        visionSubjectMode,
+        visionModelTier,
+      );
       trackKeyframes = res.keyframes;
+      trackEngineUsed = res.engine_used ?? null;
+      const engNote = res.engine_used ? ` [${res.engine_used}]` : '';
       toast = {
         kind: 'ok',
-        text: `${i18n.t.studio.trackReadyMsg} ${res.keyframes.length} keyframe (${res.face_frames}/${res.frames_analyzed} frame).`,
+        text: `${i18n.t.studio.trackReadyMsg} ${res.keyframes.length} keyframe (${res.face_frames}/${res.frames_analyzed} frame)${engNote}.`,
       };
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
     } finally {
       trackingBusy = false;
     }
+  }
+
+  async function handleStudioDownloadVisionPack() {
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    downloadingVision = true;
+    visionProgress = {
+      model_id: requiredVisionIds[0] ?? 'yunet_face',
+      stage: 'download',
+      percent: 0,
+      downloaded_mb: 0,
+      total_mb: activeVisionMissingMb,
+    };
+    toast = null;
+    try {
+      visionStatus = await api.downloadVisionPack(visionSubjectMode, visionModelTier);
+      await onJobCreated();
+      toast = { kind: 'ok', text: i18n.t.studio.visionDownloadDoneMsg };
+      if (autoTrackFace) {
+        void runFaceTrackPreview();
+      }
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      downloadingVision = false;
+      visionProgress = null;
+    }
+  }
+
+  async function handleStudioDeleteVisionModel(modelId: string) {
+    if (confirmDeleteVisionModel !== modelId) {
+      confirmDeleteVisionModel = modelId;
+      return;
+    }
+    confirmDeleteVisionModel = null;
+    if (!isTauriRuntime()) return;
+    deletingVisionModel = modelId;
+    toast = null;
+    try {
+      visionStatus = await api.deleteVisionModel(modelId);
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      deletingVisionModel = null;
+    }
+  }
+
+  function selectMontagePlan(plan: MontagePlan) {
+    selectedMontageId = plan.id;
+    montageSegments = plan.segments.map((s) => ({ ...s }));
+    montageTransition = plan.transition === 'crossfade' ? 'crossfade' : 'cut';
+    if (plan.segments.length > 0) {
+      clipStart = plan.segments[0].start_sec;
+      clipEnd = plan.segments[0].end_sec;
+    }
+  }
+
+  function addCurrentRangeToMontage() {
+    if (clipEnd <= clipStart + 0.5) return;
+    const nextSeg: MontageSegment = {
+      start_sec: Math.round(clipStart * 10) / 10,
+      end_sec: Math.round(clipEnd * 10) / 10,
+      role: `${i18n.t.studio.montageCustomRole} ${montageSegments.length + 1}`,
+      note: `${formatDuration(clipStart)} - ${formatDuration(clipEnd)}`,
+    };
+    montageSegments = [...montageSegments, nextSeg];
+    if (!selectedMontageId) selectedMontageId = 'montage-custom';
+  }
+
+  function moveMontageSegment(index: number, delta: number) {
+    montageSegments = reorderMontageSegments(montageSegments, index, index + delta);
+  }
+
+  function removeMontageSegment(index: number) {
+    montageSegments = montageSegments.filter((_, idx) => idx !== index);
+  }
+
+  async function previewMontagePlayback() {
+    if (montageSegments.length === 0) return;
+    verticalPreviewRef?.pause();
+    previewStageMode = 'source';
+    await tick();
+    videoPreviewRef?.playMontage(montageSegments);
+  }
+
+  async function runAiHighlightMontages() {
+    if (!isTauriRuntime()) {
+      const demoPlans = buildBrowserPreviewMontagePlans(project?.probe?.duration_sec ?? 300);
+      montagePlans = demoPlans;
+      if (demoPlans.length > 0) {
+        selectMontagePlan(demoPlans[0]);
+      }
+      toast = {
+        kind: 'ok',
+        text: `${i18n.t.studio.montagePlansSuccess} ${demoPlans.length}`,
+      };
+      return;
+    }
+    if (!project) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoProject };
+      return;
+    }
+    busyAction = 'ai_montage';
+    toast = null;
+    try {
+      let currentProject = project;
+      let currentSrt = seo?.srt_subtitles ?? '';
+      const src = currentProject.master_video_path ?? currentProject.share_video_path;
+      if (!hasTimedSrtCues(currentSrt) && whisperStatus?.ready && src) {
+        busyMessage = i18n.t.studio.busyAiClipsWhisper;
+        const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
+        const tr = await api.transcribeVideoDetailed(src, srtPath);
+        currentSrt = tr.srt;
+        wordTimestamps = tr.words;
+        ytSrtPath = srtPath;
+        if (seo) {
+          seo = { ...seo, srt_subtitles: tr.srt };
+        }
+        if (narrationSource !== 'script_file') {
+          currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
+          project = currentProject;
+          narrationSource = 'whisper_audio';
+          dismissedWhisperPrompt = true;
+        }
+        if (currentProject.chapters.length <= 1) {
+          currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
+        }
+      }
+      busyMessage = i18n.t.studio.busyAiMontage;
+      const plans = await api.detectAiMontages(currentProject, currentSrt);
+      montagePlans = plans;
+      if (plans.length > 0) {
+        selectMontagePlan(plans[0]);
+      }
+      toast = {
+        kind: 'ok',
+        text: `${i18n.t.studio.montagePlansSuccess} ${plans.length}`,
+      };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err), showAiLink: true };
+    } finally {
+      busyAction = null;
+      busyMessage = null;
+    }
+  }
+
+  async function renderHighlightMontage() {
+    if (montageSegments.length < 2) {
+      toast = { kind: 'err', text: i18n.t.studio.montageMinTwoWarn };
+      return;
+    }
+    const activePlan = montagePlans.find((p) => p.id === selectedMontageId);
+    await renderVerticalClip({
+      id: activePlan?.id ?? 'montage-custom',
+      label: activePlan?.label ?? 'Highlight Montage 9:16',
+      start_sec: montageSegments[0].start_sec,
+      end_sec: montageSegments[montageSegments.length - 1].end_sec,
+      reason: activePlan?.reason ?? 'Highlight Montage 9:16',
+      montage_segments: montageSegments,
+      montage_transition: montageTransition,
+    });
   }
 
   function hasTimedSrtCues(raw: string | undefined | null): boolean {
@@ -1604,7 +1959,10 @@
       : (base.crop_mode ?? clipCropMode);
     const trimmedHook = (base.hook_banner_text ?? hookBannerText).trim();
     const trimmedOutro = outroCtaText.trim();
+    const isMontageRender =
+      Boolean(base.montage_segments && base.montage_segments.length >= 2);
     const useCustomKfs =
+      !isMontageRender &&
       autoTrackFace &&
       resolvedCropMode === 'crop' &&
       trackKeyframes.length > 0 &&
@@ -1646,6 +2004,10 @@
       output_fps: outputFps,
       hw_encoder: hwEncoder,
       custom_track_keyframes: useCustomKfs ? trackKeyframes : null,
+      montage_segments: base.montage_segments ?? null,
+      montage_transition: base.montage_transition ?? null,
+      vision_subject_mode: visionSubjectMode,
+      vision_model_tier: visionModelTier,
     };
   }
 
@@ -1667,7 +2029,12 @@
       const srtPath = await prepareSrtForClip();
       const sSec = presetOverride.start_sec ?? clipStart;
       const eSec = presetOverride.end_sec ?? clipEnd;
-      const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(sSec)}_${Math.floor(eSec)}.mp4`;
+      const isMontage = Boolean(
+        presetOverride.montage_segments && presetOverride.montage_segments.length >= 2,
+      );
+      const outPath = isMontage
+        ? `${project?.root_dir || '.'}/kanalcast_exports/montage_9x16_${Math.floor(sSec)}_${presetOverride.montage_segments!.length}sc.mp4`
+        : `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(sSec)}_${Math.floor(eSec)}.mp4`;
       const preset = buildClipPresetPayload(presetOverride, srtPath);
       const res = await api.renderClip(src, outPath, preset, srtPath);
       registerRenderedClip(res);
@@ -2210,24 +2577,34 @@
     <div class="import-bar">
       <div class="import-left">
         <label class="field-label" for="proj-path">{i18n.t.studio.sourceLabel}</label>
-        <input
-          id="proj-path"
-          class="input mono"
-          placeholder={i18n.t.studio.sourcePlaceholder}
-          bind:value={projectPathInput}
-          onkeydown={(e) => {
-            if (e.key === 'Enter') void importFromPath(projectPathInput);
-          }}
-        />
+        <div class="path-input-row">
+          <input
+            id="proj-path"
+            class="input mono"
+            placeholder={i18n.t.studio.sourcePlaceholder}
+            bind:value={projectPathInput}
+            onkeydown={(e) => {
+              if (e.key === 'Enter') void importFromPath(projectPathInput);
+            }}
+          />
+          <button
+            type="button"
+            class="btn btn-sm load-path-btn"
+            onclick={() => importFromPath(projectPathInput)}
+            disabled={!projectPathInput.trim() || Boolean(busyMessage)}
+          >
+            {i18n.t.studio.loadPathBtn}
+          </button>
+        </div>
       </div>
       <div class="import-actions">
+        <button type="button" class="btn btn-primary" onclick={browseVideo} disabled={Boolean(busyMessage)}>
+          <Icon name="film" size={15} />
+          <span>{i18n.t.studio.pickVideo}</span>
+        </button>
         <button type="button" class="btn" onclick={browseFolder} disabled={Boolean(busyMessage)}>
           <Icon name="folder" size={15} />
           <span>{i18n.t.studio.pickFolder}</span>
-        </button>
-        <button type="button" class="btn" onclick={browseVideo} disabled={Boolean(busyMessage)}>
-          <Icon name="film" size={15} />
-          <span>{i18n.t.studio.pickVideo}</span>
         </button>
         <button
           type="button"
@@ -2250,15 +2627,19 @@
           <Icon name="save" size={14} />
           <span>{i18n.t.studio.saveProjectFileBtn}</span>
         </button>
-        <button
-          type="button"
-          class="btn btn-primary"
-          onclick={() => importFromPath(projectPathInput)}
-          disabled={!projectPathInput.trim() || Boolean(busyMessage)}
-        >
-          {i18n.t.studio.importBtn}
-        </button>
       </div>
+    </div>
+
+    <div class="auto-whisper-row">
+      <label class="studio-check">
+        <input
+          type="checkbox"
+          checked={autoWhisperOnImport}
+          onchange={(e) =>
+            persistStudioQuickConfig({ auto_whisper_on_import: e.currentTarget.checked })}
+        />
+        <span>{i18n.t.studio.autoWhisperToggleLabel}</span>
+      </label>
     </div>
 
     {#if project}
@@ -2518,6 +2899,8 @@
             cropXOffset={clipPanX}
             {autoTrackFace}
             {trackKeyframes}
+            trackEngineLabel={trackEngineUsed}
+            montageSegments={clipBuilderMode === 'montage' ? montageSegments : []}
             {audioPeaks}
             {trackingBusy}
             {manualFocusCount}
@@ -2526,6 +2909,9 @@
               clipEnd = e;
               trackKeyframes = [];
               manualFocusCount = 0;
+              if (autoTrackFace && isTauriRuntime()) {
+                scheduleRetrackPreview();
+              }
             }}
             onCropChange={handleCropChange}
             onToggleAutoTrack={handleToggleAutoTrack}
@@ -2626,79 +3012,265 @@
 
         <div class="tool-body">
           {#if leftToolTab === 'clips'}
-            <div class="presets embedded-section">
-              <div class="presets-head">
-                <span class="field-label presets-label">{i18n.t.studio.presetsHeading}</span>
+            <div class="mode-switch" role="tablist" aria-label={i18n.t.studio.presetsHeading}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={clipBuilderMode === 'standalone'}
+                class="mode-opt {clipBuilderMode === 'standalone' ? 'active' : ''}"
+                onclick={() => (clipBuilderMode = 'standalone')}
+              >
+                {i18n.t.studio.clipModeStandalone}
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={clipBuilderMode === 'montage'}
+                class="mode-opt {clipBuilderMode === 'montage' ? 'active' : ''}"
+                onclick={() => (clipBuilderMode = 'montage')}
+              >
+                {i18n.t.studio.clipModeMontage}
+                {#if montageSegments.length > 0}
+                  <span class="tag tag-neutral mono">{montageSegments.length}</span>
+                {/if}
+              </button>
+            </div>
+
+            {#if clipBuilderMode === 'standalone'}
+              <div class="presets embedded-section">
+                <div class="presets-head">
+                  <span class="field-label presets-label">{i18n.t.studio.presetsHeading}</span>
+                  <div class="head-btn-row">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={runAiAutoClip}
+                      disabled={!project || Boolean(busyMessage)}
+                    >
+                      <Icon name="pulse" size={13} />
+                      <span>
+                        {busyAction === 'ai_clips'
+                          ? i18n.t.studio.aiAutoClippingBtn
+                          : i18n.t.studio.aiAutoClipBtn}
+                      </span>
+                    </button>
+                    {#if project && project.recommended_clips.length > 1}
+                      <button
+                        type="button"
+                        class="btn btn-sm"
+                        onclick={renderAllRecommendedClips}
+                        disabled={Boolean(busyMessage)}
+                      >
+                        <Icon name="scissors" size={13} />
+                        <span>{i18n.t.studio.renderAllClipsBtn} ({project.recommended_clips.length})</span>
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+
+                {#if project && project.recommended_clips.length > 0}
+                  <div class="preset-list">
+                    {#each project.recommended_clips as c}
+                      {@const isPresetActive = selectedPresetId === c.id}
+                      <div class="preset-card {isPresetActive ? 'active' : ''}">
+                        <button
+                          type="button"
+                          class="preset-main"
+                          onclick={() => void selectPreset(c, true)}
+                        >
+                          <div class="preset-top">
+                            <Icon name="play" size={12} />
+                            <strong>{c.label}</strong>
+                            {#if c.score != null}
+                              <span class="tag tag-accent mono preset-score">{c.score}/100</span>
+                            {/if}
+                          </div>
+                          <div class="preset-sub">
+                            <span class="mono preset-time">
+                              {formatDuration(c.start_sec)} - {formatDuration(c.end_sec)}
+                            </span>
+                            {#if c.reason}
+                              <span class="preset-reason">{c.reason}</span>
+                            {/if}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-sm preset-render-btn"
+                          disabled={!project || Boolean(busyMessage)}
+                          onclick={() => void renderSpecificPreset(c)}
+                        >
+                          <Icon name="scissors" size={12} />
+                          <span>{i18n.t.studio.renderThisClipBtn}</span>
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <p class="deck-empty-hint">{i18n.t.studio.noRecommendedClipsEmpty}</p>
+                {/if}
+              </div>
+            {:else}
+              <div class="montage-builder embedded-section">
+                <div class="presets-head">
+                  <span class="field-label presets-label">{i18n.t.studio.montageHeading}</span>
+                  <div class="head-btn-row">
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={runAiHighlightMontages}
+                      disabled={Boolean(busyMessage)}
+                    >
+                      <Icon name="pulse" size={13} />
+                      <span>
+                        {busyAction === 'ai_montage'
+                          ? i18n.t.studio.montageAiBusyBtn
+                          : i18n.t.studio.montageAiBtn}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={addCurrentRangeToMontage}
+                      disabled={clipEnd <= clipStart + 0.5 || Boolean(busyMessage)}
+                    >
+                      {i18n.t.studio.montageAddFromRangeBtn}
+                    </button>
+                  </div>
+                </div>
+
+                {#if montagePlans.length > 0}
+                  <div class="preset-list">
+                    {#each montagePlans as plan}
+                      {@const isPlanActive = selectedMontageId === plan.id}
+                      <div class="preset-card {isPlanActive ? 'active' : ''}">
+                        <button
+                          type="button"
+                          class="preset-main"
+                          onclick={() => selectMontagePlan(plan)}
+                        >
+                          <div class="preset-top">
+                            <strong>{plan.label}</strong>
+                            {#if plan.score != null}
+                              <span class="tag tag-accent mono preset-score">{plan.score}/100</span>
+                            {/if}
+                            <span class="tag tag-neutral mono">
+                              {plan.segments.length} {i18n.t.studio.montageSceneCountUnit}
+                            </span>
+                          </div>
+                          {#if plan.reason}
+                            <span class="preset-reason">{plan.reason}</span>
+                          {/if}
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
+                <div class="montage-toolbar">
+                  <div class="montage-transition-group">
+                    <span class="field-label nowrap">{i18n.t.studio.montageTransitionLabel}</span>
+                    <div class="stage-mode-switch" role="group" aria-label={i18n.t.studio.montageTransitionLabel}>
+                      <button
+                        type="button"
+                        class="stage-mode-btn {montageTransition === 'cut' ? 'active' : ''}"
+                        onclick={() => (montageTransition = 'cut')}
+                      >
+                        {i18n.t.studio.montageTransitionCut}
+                      </button>
+                      <button
+                        type="button"
+                        class="stage-mode-btn {montageTransition === 'crossfade' ? 'active' : ''}"
+                        onclick={() => (montageTransition = 'crossfade')}
+                      >
+                        {i18n.t.studio.montageTransitionCrossfade}
+                      </button>
+                    </div>
+                  </div>
+                  <div class="montage-summary-tags">
+                    <span class="tag {montageTotalSec <= 90 ? 'tag-accent' : 'tag-amber'} mono">
+                      {i18n.t.studio.montageTotalDuration}: {montageTotalSec.toFixed(1)}s
+                    </span>
+                  </div>
+                </div>
+
+                {#if montageSegments.length > 0}
+                  <div class="montage-scene-list">
+                    {#each montageSegments as seg, idx}
+                      <div class="montage-scene-row">
+                        <button
+                          type="button"
+                          class="montage-scene-main"
+                          onclick={() => {
+                            previewStageMode = 'source';
+                            videoPreviewRef?.playSegment(seg.start_sec, seg.end_sec);
+                          }}
+                        >
+                          <span class="tag tag-accent mono">#{idx + 1} · {seg.role || i18n.t.studio.montageCustomRole}</span>
+                          <span class="mono preset-time">
+                            {formatDuration(seg.start_sec)} - {formatDuration(seg.end_sec)}
+                          </span>
+                          {#if seg.note}
+                            <span class="montage-scene-note">{seg.note}</span>
+                          {/if}
+                        </button>
+                        <div class="montage-scene-actions">
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            disabled={idx === 0}
+                            aria-label={i18n.t.studio.montageMoveUpAria}
+                            onclick={() => moveMontageSegment(idx, -1)}
+                          >
+                            ^
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            disabled={idx === montageSegments.length - 1}
+                            aria-label={i18n.t.studio.montageMoveDownAria}
+                            onclick={() => moveMontageSegment(idx, 1)}
+                          >
+                            v
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-ghost"
+                            aria-label={i18n.t.studio.montageRemoveAria}
+                            onclick={() => removeMontageSegment(idx)}
+                          >
+                            <Icon name="close" size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {:else}
+                  <p class="deck-empty-hint">{i18n.t.studio.montageEmptyHint}</p>
+                {/if}
+
                 <div class="head-btn-row">
                   <button
                     type="button"
                     class="btn btn-sm"
-                    onclick={runAiAutoClip}
-                    disabled={!project || Boolean(busyMessage)}
+                    disabled={montageSegments.length === 0 || Boolean(busyMessage)}
+                    onclick={previewMontagePlayback}
                   >
-                    <Icon name="pulse" size={13} />
-                    <span>
-                      {busyAction === 'ai_clips'
-                        ? i18n.t.studio.aiAutoClippingBtn
-                        : i18n.t.studio.aiAutoClipBtn}
-                    </span>
+                    <Icon name="play" size={13} />
+                    <span>{i18n.t.studio.montagePreviewBtn}</span>
                   </button>
-                  {#if project && project.recommended_clips.length > 1}
-                    <button
-                      type="button"
-                      class="btn btn-sm"
-                      onclick={renderAllRecommendedClips}
-                      disabled={Boolean(busyMessage)}
-                    >
-                      <Icon name="scissors" size={13} />
-                      <span>{i18n.t.studio.renderAllClipsBtn} ({project.recommended_clips.length})</span>
-                    </button>
-                  {/if}
+                  <button
+                    type="button"
+                    class="btn btn-amber btn-sm"
+                    disabled={montageSegments.length < 2 || !project || Boolean(busyMessage)}
+                    onclick={renderHighlightMontage}
+                  >
+                    <Icon name="scissors" size={13} />
+                    <span>{i18n.t.studio.montageRenderBtn}</span>
+                  </button>
                 </div>
               </div>
-
-              {#if project && project.recommended_clips.length > 0}
-                <div class="preset-list">
-                  {#each project.recommended_clips as c}
-                    {@const isPresetActive = selectedPresetId === c.id}
-                    <div class="preset-card {isPresetActive ? 'active' : ''}">
-                      <button
-                        type="button"
-                        class="preset-main"
-                        onclick={() => void selectPreset(c, true)}
-                      >
-                        <div class="preset-top">
-                          <Icon name="play" size={12} />
-                          <strong>{c.label}</strong>
-                          {#if c.score != null}
-                            <span class="tag tag-accent mono preset-score">{c.score}/100</span>
-                          {/if}
-                        </div>
-                        <div class="preset-sub">
-                          <span class="mono preset-time">
-                            {formatDuration(c.start_sec)} - {formatDuration(c.end_sec)}
-                          </span>
-                          {#if c.reason}
-                            <span class="preset-reason">{c.reason}</span>
-                          {/if}
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm preset-render-btn"
-                        disabled={!project || Boolean(busyMessage)}
-                        onclick={() => void renderSpecificPreset(c)}
-                      >
-                        <Icon name="scissors" size={12} />
-                        <span>{i18n.t.studio.renderThisClipBtn}</span>
-                      </button>
-                    </div>
-                  {/each}
-                </div>
-              {:else}
-                <p class="deck-empty-hint">{i18n.t.studio.noRecommendedClipsEmpty}</p>
-              {/if}
-            </div>
+            {/if}
 
             <div class="clip-bin">
               <div class="presets-head">
@@ -2826,6 +3398,7 @@
                           if (clipEnd <= val + 1) clipEnd = val + 5;
                           trackKeyframes = [];
                           manualFocusCount = 0;
+                          scheduleRetrackPreview();
                         }
                       }}
                     />
@@ -2848,6 +3421,7 @@
                           clipEnd = val;
                           trackKeyframes = [];
                           manualFocusCount = 0;
+                          scheduleRetrackPreview();
                         }
                       }}
                     />
@@ -2871,8 +3445,18 @@
                       {autoTrackFace ? i18n.t.studio.autoTrackClickFocusHint : i18n.t.studio.autoTrackHint}
                     </span>
                   </div>
-                  {#if autoTrackFace}
-                    <div class="track-right">
+                  <div class="track-right">
+                    <span class="tag {activeVisionReady ? 'tag-accent' : 'tag-amber'}">
+                      {activeVisionReady
+                        ? i18n.t.studio.visionReadyBadge
+                        : i18n.t.studio.visionFallbackBadge}
+                    </span>
+                    {#if trackEngineUsed}
+                      <span class="tag tag-neutral mono">
+                        {i18n.t.studio.visionEngineBadgePrefix} {trackEngineUsed}
+                      </span>
+                    {/if}
+                    {#if autoTrackFace}
                       {#if manualFocusCount > 0}
                         <button type="button" class="btn btn-sm" onclick={handleResetManualFocus}>
                           {i18n.t.studio.autoTrackResetManualBtn} ({manualFocusCount})
@@ -2894,9 +3478,110 @@
                             : i18n.t.studio.previewTrackBtn}
                         </span>
                       </button>
-                    </div>
-                  {/if}
+                    {/if}
+                  </div>
                 </div>
+
+                <div class="vision-select-grid">
+                  <div>
+                    <label class="field-label" for="studio-vision-subject">
+                      {i18n.t.studio.visionSubjectLabel}
+                    </label>
+                    <select
+                      id="studio-vision-subject"
+                      class="select"
+                      value={visionSubjectMode}
+                      onchange={(e) => {
+                        persistStudioQuickConfig({ vision_subject_mode: e.currentTarget.value });
+                        scheduleRetrackPreview();
+                      }}
+                    >
+                      <option value="auto">{i18n.t.studio.visionSubjectAuto}</option>
+                      <option value="human_animal">{i18n.t.studio.visionSubjectHumanAnimal}</option>
+                      <option value="anime_character">{i18n.t.studio.visionSubjectAnime}</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label" for="studio-vision-tier">
+                      {i18n.t.studio.visionTierLabel}
+                    </label>
+                    <select
+                      id="studio-vision-tier"
+                      class="select"
+                      value={visionModelTier}
+                      onchange={(e) => {
+                        persistStudioQuickConfig({ vision_model_tier: e.currentTarget.value });
+                        scheduleRetrackPreview();
+                      }}
+                    >
+                      <option value="light">{i18n.t.studio.visionTierLight}</option>
+                      <option value="medium">{i18n.t.studio.visionTierMedium}</option>
+                      <option value="heavy">{i18n.t.studio.visionTierHeavy}</option>
+                    </select>
+                  </div>
+                </div>
+
+                {#if downloadingVision && visionProgress}
+                  <div class="dl-progress-box" role="status" aria-live="polite">
+                    <div class="label-row">
+                      <span class="mono dl-stage">
+                        {i18n.t.studio.visionDownloadingBtn} ({visionProgress.model_id})
+                      </span>
+                      <span class="mono dl-stage">
+                        {visionProgress.percent}%
+                        {#if visionProgress.total_mb > 0}
+                          ({visionProgress.downloaded_mb.toFixed(1)}/{visionProgress.total_mb.toFixed(0)} MB)
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="dl-track">
+                      <div class="dl-fill" style={`width: ${visionProgress.percent}%;`}></div>
+                    </div>
+                  </div>
+                {:else}
+                  <div class="vision-pack-actions">
+                    {#if !activeVisionReady}
+                      <button
+                        type="button"
+                        class="btn btn-primary btn-sm"
+                        disabled={downloadingVision}
+                        onclick={handleStudioDownloadVisionPack}
+                      >
+                        {i18n.t.studio.visionDownloadPackBtn} (~{Math.max(1, Math.round(activeVisionMissingMb))} MB)
+                      </button>
+                    {/if}
+                    {#if (visionStatus?.models ?? []).some((m) => m.installed)}
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-ghost"
+                        onclick={() => (manageVisionModels = !manageVisionModels)}
+                      >
+                        {i18n.t.studio.visionManageModelsToggle}
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if manageVisionModels && (visionStatus?.models ?? []).some((m) => m.installed)}
+                  <div class="installed-models">
+                    {#each (visionStatus?.models ?? []).filter((m) => m.installed) as vm}
+                      <div class="installed-row">
+                        <span class="mono">{vm.id} (~{vm.size_mb} MB)</span>
+                        <button
+                          type="button"
+                          class="btn btn-sm {confirmDeleteVisionModel === vm.id ? 'btn-danger' : 'btn-ghost'}"
+                          disabled={deletingVisionModel === vm.id}
+                          onclick={() => void handleStudioDeleteVisionModel(vm.id)}
+                        >
+                          {confirmDeleteVisionModel === vm.id
+                            ? i18n.t.studio.visionConfirmDeleteBtn
+                            : i18n.t.studio.visionDeleteModelBtn}
+                        </button>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
+
                 <div class="auto-track-guide">{i18n.t.studio.autoTrackStepGuide}</div>
               </div>
             </div>
@@ -3857,6 +4542,31 @@
     flex-wrap: wrap;
   }
 
+  .path-input-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .path-input-row .input {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .load-path-btn {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .auto-whisper-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
   .context-bar {
     padding-top: 10px;
     border-top: 1px solid var(--border);
@@ -4219,6 +4929,144 @@
 
   .presets-label {
     margin: 0;
+  }
+
+  .mode-switch {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    padding: 4px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+  }
+
+  .mode-opt {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 36px;
+    padding: 6px 10px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+
+  .mode-opt:hover {
+    color: var(--text);
+  }
+
+  .mode-opt.active {
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 700;
+  }
+
+  .montage-builder {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .montage-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .montage-transition-group {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .montage-transition-group .field-label {
+    margin: 0;
+  }
+
+  .montage-summary-tags {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .montage-scene-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .montage-scene-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+  }
+
+  .montage-scene-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 2px 4px;
+    border: none;
+    background: transparent;
+    color: var(--text);
+    text-align: left;
+  }
+
+  .montage-scene-note {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .montage-scene-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+  }
+
+  .vision-select-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .vision-pack-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .installed-models {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding-top: 6px;
+    border-top: 1px dashed var(--border);
+  }
+
+  .installed-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
   }
 
   .preset-list {
@@ -4919,8 +5767,12 @@
       width: 38px;
     }
     .yt-mobile-card-row,
-    .framing-grid {
+    .framing-grid,
+    .vision-select-grid {
       grid-template-columns: 1fr;
+    }
+    .path-input-row {
+      flex-wrap: wrap;
     }
     .preset-card {
       flex-direction: column;

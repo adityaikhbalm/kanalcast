@@ -6,9 +6,10 @@ use kanalcast_core::http::{validate_https_redirect_uri, validate_outbound_api_ba
 use kanalcast_core::media::{validate_for_platform_with_short, MediaEngine};
 use kanalcast_core::models::{
     AlgorithmReport, AudioPeak, ChapterMarker, ClipPreset, ClipResult, ContentTemplate,
-    EncoderCapabilities, FaceTrackResult, JobStatus, Platform, PlatformCredentialStatus,
-    ProjectImport, ScheduledJob, SeoPackage, TitleScore, TranscriptResult, TrendRadarReport,
-    WhisperStatus, YoutubeTrendingPulse, YoutubeTrendingSample,
+    EncoderCapabilities, FaceTrackResult, JobStatus, MontagePlan, Platform,
+    PlatformCredentialStatus, ProjectImport, ScheduledJob, SeoPackage, TitleScore,
+    TranscriptResult, TrendRadarReport, VisionStatus, WhisperStatus, WordTimestamp,
+    YoutubeTrendingPulse, YoutubeTrendingSample,
 };
 use kanalcast_core::platforms::meta::MetaClient;
 use kanalcast_core::platforms::threads::ThreadsClient;
@@ -23,15 +24,20 @@ use kanalcast_core::scheduler::{
     validate_r2_media_key, AnalyticsSyncSummary, QueueRunSummary, ScheduleRequest,
 };
 use kanalcast_core::seo::{
-    detect_ai_viral_clips_with_peaks, detect_chapters_from_srt, enhance_seo_with_llm,
-    fetch_available_models, generate_seo_package, import_project, resolve_openai_models_url,
-    score_title, test_llm_connection, transcribe_video_to_srt,
+    detect_ai_highlight_montages, detect_ai_viral_clips_with_peaks, detect_chapters_from_srt,
+    enhance_seo_with_llm, fetch_available_models, generate_seo_package, import_project,
+    resolve_openai_models_url, score_title, test_llm_connection, transcribe_video_to_srt,
 };
 use kanalcast_core::storage::R2Client;
+use kanalcast_core::tracker::TrackOptions;
 use kanalcast_core::trends::{analyze_trends_with_ai, fetch_trend_radar};
+use kanalcast_core::vision::{
+    delete_vision_model, download_vision_pack, inspect_vision_status, normalize_model_tier,
+    normalize_subject_mode,
+};
 use kanalcast_core::whisper::{
-    delete_offline_model, download_offline_bundle, save_words_sidecar, transcribe_video_detailed,
-    whisper_status,
+    delete_offline_model, download_offline_bundle, load_words_sidecar, save_words_sidecar,
+    transcribe_video_detailed, whisper_status,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -1056,6 +1062,121 @@ async fn delete_whisper_model_cmd(model_id: String) -> Result<WhisperStatus, Str
 }
 
 #[tauri::command]
+async fn get_vision_status_cmd() -> Result<VisionStatus, String> {
+    tokio::task::spawn_blocking(|| {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        Ok(inspect_vision_status(&cfg))
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn download_vision_pack_cmd(
+    app: tauri::AppHandle,
+    subject_mode: Option<String>,
+    model_tier: Option<String>,
+) -> Result<VisionStatus, String> {
+    let cfg = tokio::task::spawn_blocking(move || {
+        let mut cfg = AppConfig::load().map_err(map_err)?;
+        if let Some(m) = subject_mode {
+            cfg.vision_subject_mode = normalize_subject_mode(&m).to_string();
+        }
+        if let Some(t) = model_tier {
+            cfg.vision_model_tier = normalize_model_tier(&t).to_string();
+        }
+        cfg.save().map_err(map_err)?;
+        Ok::<AppConfig, String>(cfg)
+    })
+    .await
+    .map_err(map_err)??;
+
+    let _ = download_vision_pack(&cfg.vision_subject_mode, &cfg.vision_model_tier, |progress| {
+        let _ = app.emit("vision-download-progress", progress);
+    })
+    .await
+    .map_err(map_err)?;
+
+    Ok(inspect_vision_status(&cfg))
+}
+
+#[tauri::command]
+async fn delete_vision_model_cmd(model_id: String) -> Result<VisionStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        delete_vision_model(&model_id).map_err(map_err)?;
+        let cfg = AppConfig::load().map_err(map_err)?;
+        Ok(inspect_vision_status(&cfg))
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[derive(Debug, Serialize)]
+pub struct LocalSrtLookup {
+    pub path: String,
+    pub srt: String,
+    pub words: Vec<WordTimestamp>,
+}
+
+#[tauri::command]
+async fn read_local_srt_if_exists_cmd(
+    root_dir: String,
+    video_path: Option<String>,
+) -> Result<Option<LocalSrtLookup>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let root_trim = root_dir.trim();
+        if !root_trim.is_empty() {
+            let rp = Path::new(root_trim);
+            if reject_unsafe_ipc_path(rp, "project root", false).is_ok() && !is_inside_data_dir(rp) {
+                candidates.push(rp.join("kanalcast_exports").join("subtitles_whisper.srt"));
+            }
+        }
+        if let Some(ref vp_str) = video_path {
+            let vp = Path::new(vp_str.trim());
+            if reject_unsafe_ipc_path(vp, "video", false).is_ok() && !is_inside_data_dir(vp) {
+                if let Some(parent) = vp.parent() {
+                    candidates.push(parent.join("kanalcast_exports").join("subtitles_whisper.srt"));
+                    if let Some(stem) = vp.file_stem().and_then(|s| s.to_str()) {
+                        candidates.push(parent.join(format!("{stem}.srt")));
+                    }
+                }
+            }
+        }
+        for cand in candidates {
+            let Ok(meta) = std::fs::symlink_metadata(&cand) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            if meta.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(canon) = std::fs::canonicalize(&cand) else {
+                continue;
+            };
+            if is_inside_data_dir(&canon) {
+                continue;
+            }
+            if let Ok(srt) = std::fs::read_to_string(&canon) {
+                if srt.contains("-->") {
+                    let words = load_words_sidecar(&canon).unwrap_or_default();
+                    return Ok(Some(LocalSrtLookup {
+                        path: canon.to_string_lossy().into_owned(),
+                        srt,
+                        words,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
 async fn read_text_file_cmd(path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         let p = Path::new(&path);
@@ -1133,7 +1254,10 @@ async fn import_project_cmd(
     let db = db_state.0.clone();
     let project = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
-        let project = import_project(&in_p, &cfg).map_err(map_err)?;
+        let mut project = import_project(&in_p, &cfg).map_err(map_err)?;
+        if let Ok(Some(existing)) = db.find_project_by_source(&project) {
+            project.id = existing.id;
+        }
         db.upsert_project(&project).map_err(map_err)?;
         Ok::<ProjectImport, String>(project)
     })
@@ -1435,12 +1559,19 @@ async fn render_vertical_clip_cmd(
     let app_emit = app.clone();
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
+        let mut effective_preset = preset;
+        if effective_preset.vision_subject_mode.is_none() {
+            effective_preset.vision_subject_mode = Some(cfg.vision_subject_mode.clone());
+        }
+        if effective_preset.vision_model_tier.is_none() {
+            effective_preset.vision_model_tier = Some(cfg.vision_model_tier.clone());
+        }
         let media = MediaEngine::from_config(&cfg);
         media
             .render_vertical_clip_with_progress(
                 &in_p,
                 &out_p,
-                &preset,
+                &effective_preset,
                 srt_path.as_deref().map(Path::new),
                 None,
                 |progress| {
@@ -1459,6 +1590,26 @@ async fn render_vertical_clip_cmd(
     Ok(result)
 }
 
+async fn scan_project_audio_peaks(project: &ProjectImport, cfg: &AppConfig) -> Vec<AudioPeak> {
+    let video_path_opt = project
+        .master_video_path
+        .clone()
+        .or_else(|| project.share_video_path.clone());
+    if let Some(vp_str) = video_path_opt {
+        let vp = PathBuf::from(&vp_str);
+        if !is_inside_data_dir(&vp) && vp.is_file() {
+            let cfg_clone = cfg.clone();
+            return tokio::task::spawn_blocking(move || {
+                let media = MediaEngine::from_config(&cfg_clone);
+                media.detect_audio_peaks(&vp).unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+        }
+    }
+    Vec::new()
+}
+
 #[tauri::command]
 async fn detect_ai_viral_clips_cmd(
     project: ProjectImport,
@@ -1468,30 +1619,23 @@ async fn detect_ai_viral_clips_cmd(
         .await
         .map_err(map_err)?
         .map_err(map_err)?;
-
-    // Run lightweight audio-energy peak scan in parallel/ahead to boost laughter & climax detection.
-    let video_path_opt = project
-        .master_video_path
-        .clone()
-        .or_else(|| project.share_video_path.clone());
-    let peaks = if let Some(vp_str) = video_path_opt {
-        let vp = PathBuf::from(&vp_str);
-        if !is_inside_data_dir(&vp) && vp.is_file() {
-            let cfg_clone = cfg.clone();
-            tokio::task::spawn_blocking(move || {
-                let media = MediaEngine::from_config(&cfg_clone);
-                media.detect_audio_peaks(&vp).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
+    let peaks = scan_project_audio_peaks(&project, &cfg).await;
     detect_ai_viral_clips_with_peaks(&project, &srt_content, &peaks, &cfg)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn detect_ai_montages_cmd(
+    project: ProjectImport,
+    srt_content: String,
+) -> Result<Vec<MontagePlan>, String> {
+    let cfg = tokio::task::spawn_blocking(AppConfig::load)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+    let peaks = scan_project_audio_peaks(&project, &cfg).await;
+    detect_ai_highlight_montages(&project, &srt_content, &peaks, &cfg)
         .await
         .map_err(map_err)
 }
@@ -1501,6 +1645,8 @@ async fn analyze_face_track_cmd(
     video_path: String,
     start_sec: f64,
     end_sec: f64,
+    subject_mode: Option<String>,
+    model_tier: Option<String>,
 ) -> Result<FaceTrackResult, String> {
     let vp = PathBuf::from(&video_path);
     if is_inside_data_dir(&vp) {
@@ -1509,7 +1655,13 @@ async fn analyze_face_track_cmd(
     tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
-        media.analyze_face_track(&vp, start_sec, end_sec).map_err(map_err)
+        let opts = TrackOptions {
+            subject_mode: subject_mode.unwrap_or_else(|| cfg.vision_subject_mode.clone()),
+            model_tier: model_tier.unwrap_or_else(|| cfg.vision_model_tier.clone()),
+        };
+        media
+            .analyze_face_track_with_options(&vp, start_sec, end_sec, &opts)
+            .map_err(map_err)
     })
     .await
     .map_err(map_err)?
@@ -1827,6 +1979,10 @@ pub fn run() {
             get_whisper_status_cmd,
             download_whisper_offline_cmd,
             delete_whisper_model_cmd,
+            get_vision_status_cmd,
+            download_vision_pack_cmd,
+            delete_vision_model_cmd,
+            read_local_srt_if_exists_cmd,
             read_text_file_cmd,
             transcribe_video_srt_cmd,
             transcribe_video_detailed_cmd,
@@ -1845,6 +2001,7 @@ pub fn run() {
             generate_seo_cmd,
             enhance_seo_ai_cmd,
             detect_ai_viral_clips_cmd,
+            detect_ai_montages_cmd,
             analyze_face_track_cmd,
             lint_title_cmd,
             write_srt_file_cmd,

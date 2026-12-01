@@ -1,6 +1,8 @@
 use crate::captions::TimeRemapper;
+use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
 use crate::models::{FaceTrackKeyframe, FaceTrackResult};
+use crate::vision::{self, DetectionKind, VisionDetection};
 use std::path::Path;
 use std::process::Command;
 
@@ -12,7 +14,24 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SAMPLE_W: usize = 240;
 const SAMPLE_H: usize = 135;
+const SAMPLE_AI_W: usize = 640;
+const SAMPLE_AI_H: usize = 360;
 const SAMPLE_FPS: f64 = 4.0;
+
+#[derive(Debug, Clone)]
+pub struct TrackOptions {
+    pub subject_mode: String,
+    pub model_tier: String,
+}
+
+impl Default for TrackOptions {
+    fn default() -> Self {
+        Self {
+            subject_mode: "auto".to_string(),
+            model_tier: "light".to_string(),
+        }
+    }
+}
 
 #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
 fn new_command(bin: &str) -> Command {
@@ -40,7 +59,38 @@ pub fn analyze_subject_trajectory(
     start_sec: f64,
     end_sec: f64,
 ) -> Result<FaceTrackResult> {
+    analyze_subject_trajectory_with_options(
+        ffmpeg_bin,
+        video_path,
+        start_sec,
+        end_sec,
+        &TrackOptions::default(),
+    )
+}
+
+/// Analyzes `[start_sec, end_sec]` using installed ONNX detectors when available (`640x360 @ 4 fps`)
+/// or falls back cleanly to pure-Rust multi-cue saliency (`240x135 @ 4 fps`).
+pub fn analyze_subject_trajectory_with_options(
+    ffmpeg_bin: &str,
+    video_path: &Path,
+    start_sec: f64,
+    end_sec: f64,
+    opts: &TrackOptions,
+) -> Result<FaceTrackResult> {
     crate::media::validate_local_video_path(video_path)?;
+    let cfg_probe = AppConfig {
+        vision_subject_mode: opts.subject_mode.clone(),
+        vision_model_tier: opts.model_tier.clone(),
+        ..AppConfig::default()
+    };
+    let status = vision::inspect_vision_status(&cfg_probe);
+    let use_ai = status.ready_for_active;
+    let (sample_w, sample_h) = if use_ai {
+        (SAMPLE_AI_W, SAMPLE_AI_H)
+    } else {
+        (SAMPLE_W, SAMPLE_H)
+    };
+
     let duration = (end_sec - start_sec).clamp(0.5, 180.0);
     let out = new_command(ffmpeg_bin)
         .args([
@@ -57,7 +107,7 @@ pub fn analyze_subject_trajectory(
         .arg(video_path)
         .args([
             "-vf",
-            &format!("fps={SAMPLE_FPS},scale={SAMPLE_W}:{SAMPLE_H}:flags=fast_bilinear"),
+            &format!("fps={SAMPLE_FPS},scale={sample_w}:{sample_h}:flags=fast_bilinear"),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -75,7 +125,7 @@ pub fn analyze_subject_trajectory(
         )));
     }
 
-    let frame_bytes = SAMPLE_W * SAMPLE_H * 3;
+    let frame_bytes = sample_w * sample_h * 3;
     if out.stdout.len() < frame_bytes {
         return Ok(FaceTrackResult {
             keyframes: vec![FaceTrackKeyframe {
@@ -87,14 +137,223 @@ pub fn analyze_subject_trajectory(
             frames_analyzed: 0,
             face_frames: 0,
             scene_cuts: 0,
+            engine_used: if use_ai {
+                format!("ai_{}_{}", status.subject_mode, status.model_tier)
+            } else {
+                "heuristic_fallback".into()
+            },
         });
     }
 
-    let frames: Vec<&[u8]> = out
-        .stdout
-        .chunks_exact(frame_bytes)
-        .collect();
-    Ok(analyze_rgb_frames(&frames, SAMPLE_W, SAMPLE_H, SAMPLE_FPS))
+    let frames: Vec<&[u8]> = out.stdout.chunks_exact(frame_bytes).collect();
+    if use_ai {
+        Ok(analyze_rgb_frames_with_ai(
+            &frames,
+            sample_w,
+            sample_h,
+            SAMPLE_FPS,
+            &status.subject_mode,
+            &status.model_tier,
+        ))
+    } else {
+        Ok(analyze_rgb_frames(&frames, sample_w, sample_h, SAMPLE_FPS))
+    }
+}
+
+fn compute_frame_diff_mean(frame: &[u8], prev: &[u8], w: usize, h: usize) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut cnt = 0usize;
+    for y in (4..h.saturating_sub(4)).step_by(4) {
+        let row_off = y * w * 3;
+        for x in (4..w.saturating_sub(4)).step_by(4) {
+            let p = row_off + x * 3;
+            sum += ((frame[p] as f64 - prev[p] as f64).abs()
+                + (frame[p + 1] as f64 - prev[p + 1] as f64).abs()
+                + (frame[p + 2] as f64 - prev[p + 2] as f64).abs())
+                / 3.0;
+            cnt += 1;
+        }
+    }
+    sum / cnt.max(1) as f64
+}
+
+fn roi_motion_norm(frame: &[u8], prev: Option<&[u8]>, w: usize, h: usize, roi: [f32; 4]) -> f32 {
+    let Some(pf) = prev else {
+        return 0.0;
+    };
+    let [x1_norm, y1_norm, x2_norm, y2_norm] = roi;
+    let x0 = ((x1_norm.clamp(0.0, 1.0) * w as f32).floor() as usize).min(w.saturating_sub(1));
+    let x1 = ((x2_norm.clamp(0.0, 1.0) * w as f32).ceil() as usize).min(w);
+    let y0 = ((y1_norm.clamp(0.0, 1.0) * h as f32).floor() as usize).min(h.saturating_sub(1));
+    let y1 = ((y2_norm.clamp(0.0, 1.0) * h as f32).ceil() as usize).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let step = if (x1 - x0) > 80 { 3 } else { 1 };
+    let mut diff_sum = 0.0_f64;
+    let mut cnt = 0usize;
+    for y in (y0..y1).step_by(step) {
+        let row_off = y * w * 3;
+        for x in (x0..x1).step_by(step) {
+            let p = row_off + x * 3;
+            diff_sum += ((frame[p] as f64 - pf[p] as f64).abs()
+                + (frame[p + 1] as f64 - pf[p + 1] as f64).abs()
+                + (frame[p + 2] as f64 - pf[p + 2] as f64).abs())
+                / 3.0;
+            cnt += 1;
+        }
+    }
+    ((diff_sum / cnt.max(1) as f64) / 40.0).clamp(0.0, 1.0) as f32
+}
+
+/// Scores candidate ONNX detections using subject priority, Active Speaker mouth motion, box motion,
+/// and temporal continuity, returning `(center_x_norm, confidence, has_subject_face)`.
+pub fn select_primary_detection_center(
+    frame: &[u8],
+    prev: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    detections: &[VisionDetection],
+    prev_center_x: f32,
+    scene_cut: bool,
+) -> Option<(f32, f32, bool)> {
+    if detections.is_empty() {
+        return None;
+    }
+    let mut best_score = -1.0_f32;
+    let mut best_center = 0.5_f32;
+    let mut best_conf = 0.0_f32;
+    let mut best_is_face = false;
+
+    for det in detections {
+        let bw = (det.x2_norm - det.x1_norm).max(0.02);
+        let bh = (det.y2_norm - det.y1_norm).max(0.02);
+        let area_factor = (bw * bh).sqrt().clamp(0.08, 0.55) * 2.2;
+        let base_weight = match det.kind {
+            DetectionKind::HumanFace => 1.38,
+            DetectionKind::AnimeHead => 1.35,
+            DetectionKind::Animal => 1.12,
+            DetectionKind::PersonBody => 1.08,
+            DetectionKind::GenericObject => 0.45,
+        };
+        let box_motion = roi_motion_norm(
+            frame,
+            prev,
+            w,
+            h,
+            [det.x1_norm, det.y1_norm, det.x2_norm, det.y2_norm],
+        );
+        let mouth_motion = match (det.mouth_x_norm, det.mouth_y_norm) {
+            (Some(mx), Some(my)) => {
+                roi_motion_norm(frame, prev, w, h, [mx - 0.03, my - 0.025, mx + 0.03, my + 0.025])
+            }
+            _ => 0.0,
+        };
+        let continuity = if scene_cut {
+            0.0
+        } else {
+            1.0 - (det.focus_x_norm - prev_center_x).abs().min(1.0)
+        };
+        let total = det.score * base_weight * area_factor
+            + mouth_motion * 1.15
+            + box_motion * 0.40
+            + continuity * 0.25;
+
+        if total > best_score {
+            best_score = total;
+            best_center = det.focus_x_norm.clamp(0.16, 0.84);
+            best_conf = det.score.clamp(0.45, 0.99);
+            best_is_face = matches!(
+                det.kind,
+                DetectionKind::HumanFace | DetectionKind::AnimeHead | DetectionKind::Animal
+            );
+        }
+    }
+
+    if best_score >= 0.0 {
+        Some((best_center, best_conf, best_is_face))
+    } else {
+        None
+    }
+}
+
+fn analyze_rgb_frames_with_ai(
+    frames: &[&[u8]],
+    w: usize,
+    h: usize,
+    fps: f64,
+    subject_mode: &str,
+    model_tier: &str,
+) -> FaceTrackResult {
+    let mut raw_points: Vec<FaceTrackKeyframe> = Vec::with_capacity(frames.len());
+    let mut face_frames = 0usize;
+    let mut scene_cuts = 0usize;
+    let mut prev_center = 0.5_f32;
+    let mut hold_frames = 0usize;
+    let mut active_engine = format!("ai_{}_{}", subject_mode, model_tier);
+
+    for (idx, frame) in frames.iter().enumerate() {
+        let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
+        let time_sec = (idx as f64) / fps.max(0.5);
+        let mean_diff = prev
+            .map(|pf| compute_frame_diff_mean(frame, pf, w, h))
+            .unwrap_or(0.0);
+        let scene_cut = prev.is_some() && mean_diff > 28.0;
+        if scene_cut {
+            scene_cuts += 1;
+            hold_frames = 0;
+        }
+
+        let (dets, active_ids) =
+            vision::infer_on_rgb_frame(frame, w, h, subject_mode, model_tier)
+                .unwrap_or_default();
+        if active_ids.is_empty() && idx == 0 {
+            active_engine = "heuristic_fallback".into();
+        }
+
+        let (center_norm, confidence) = if let Some((cx, conf, is_subject)) =
+            select_primary_detection_center(frame, prev, w, h, &dets, prev_center, scene_cut)
+        {
+            if is_subject {
+                face_frames += 1;
+            }
+            hold_frames = 0;
+            prev_center = cx;
+            (cx, conf)
+        } else if !scene_cut && idx > 0 && hold_frames < 3 {
+            hold_frames += 1;
+            (prev_center, 0.45)
+        } else {
+            // Fall back cleanly to multi-cue heuristic on frames with zero AI detections.
+            let slice: Vec<&[u8]> = if let Some(pf) = prev {
+                vec![pf, *frame]
+            } else {
+                vec![*frame]
+            };
+            let h_res = analyze_rgb_frames(&slice, w, h, fps);
+            let last = h_res.keyframes.last();
+            let cx = last.map(|k| k.center_x_norm).unwrap_or(prev_center);
+            let conf = last.map(|k| k.confidence * 0.7).unwrap_or(0.3);
+            prev_center = cx;
+            (cx, conf)
+        };
+
+        raw_points.push(FaceTrackKeyframe {
+            time_sec,
+            center_x_norm: center_norm,
+            confidence,
+            scene_cut,
+        });
+    }
+
+    let smoothed = smooth_and_simplify_trajectory(&raw_points);
+    FaceTrackResult {
+        keyframes: smoothed,
+        frames_analyzed: frames.len(),
+        face_frames,
+        scene_cuts,
+        engine_used: active_engine,
+    }
 }
 
 /// Core pure-Rust multi-cue face & moving-subject trajectory tracker operating on RGB24 frames.
@@ -115,6 +374,7 @@ pub fn analyze_rgb_frames(
             frames_analyzed: 0,
             face_frames: 0,
             scene_cuts: 0,
+            engine_used: "heuristic_fallback".into(),
         };
     }
 
@@ -383,6 +643,7 @@ pub fn analyze_rgb_frames(
         frames_analyzed: frames.len(),
         face_frames,
         scene_cuts,
+        engine_used: "heuristic_fallback".into(),
     }
 }
 
@@ -427,8 +688,8 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
     let mut cur = raw[0].center_x_norm;
     smooth.push(raw[0].clone());
 
-    const DEADBAND: f32 = 0.035;
-    const MAX_STEP_PER_SEC: f32 = 0.42;
+    const DEADBAND: f32 = 0.022;
+    const MAX_STEP_PER_SEC: f32 = 1.15;
 
     for i in 1..raw.len() {
         let pt = &raw[i];
@@ -439,9 +700,9 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
             cur = pt.center_x_norm;
         } else {
             let delta = pt.center_x_norm - cur;
-            // Multi-speaker podcast snap: if confident subject jumps across frame (>0.34),
+            // Multi-speaker podcast snap: if confident subject jumps across frame (>0.26),
             // treat as active speaker switch rather than drifting across the middle background.
-            if delta.abs() > 0.34 && pt.confidence >= 0.62 {
+            if delta.abs() > 0.26 && pt.confidence >= 0.58 {
                 cur = pt.center_x_norm;
                 smooth.push(FaceTrackKeyframe {
                     time_sec: pt.time_sec,
@@ -452,7 +713,8 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
                 continue;
             }
             if delta.abs() > DEADBAND {
-                let alpha = (0.38 * pt.confidence.clamp(0.3, 1.0)).clamp(0.15, 0.45);
+                let speed_boost = if delta.abs() > 0.14 { 0.72 } else { 0.52 };
+                let alpha = (speed_boost * pt.confidence.clamp(0.4, 1.0)).clamp(0.32, 0.78);
                 let desired_step = delta * alpha;
                 let max_step = MAX_STEP_PER_SEC * dt;
                 cur = (cur + desired_step.clamp(-max_step, max_step)).clamp(0.16, 0.84);
@@ -468,18 +730,18 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
     }
 
     // Simplify trajectory while strictly preserving first, last, and scene-cut keyframes.
-    if smooth.len() <= 32 {
+    if smooth.len() <= 40 {
         return smooth;
     }
 
-    let mut out = Vec::with_capacity(48);
+    let mut out = Vec::with_capacity(64);
     out.push(smooth[0].clone());
     let mut last_kept = &smooth[0];
 
     for i in 1..(smooth.len() - 1) {
         let p = &smooth[i];
         let next = &smooth[i + 1];
-        let changed = (p.center_x_norm - last_kept.center_x_norm).abs() >= 0.025;
+        let changed = (p.center_x_norm - last_kept.center_x_norm).abs() >= 0.020;
         let next_is_cut = next.scene_cut;
         if p.scene_cut || next_is_cut || changed {
             out.push(p.clone());
@@ -490,10 +752,10 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
         out.push(last.clone());
     }
 
-    // Cap total keyframes to 48 so FFmpeg expression nesting stays compact and ultra-fast.
-    if out.len() > 48 {
-        let step = (out.len() as f64 / 46.0).ceil() as usize;
-        let mut capped = Vec::with_capacity(48);
+    // Cap total keyframes to 64 so FFmpeg expression nesting stays compact and ultra-fast.
+    if out.len() > 64 {
+        let step = (out.len() as f64 / 62.0).ceil() as usize;
+        let mut capped = Vec::with_capacity(64);
         for (idx, kf) in out.iter().enumerate() {
             if idx == 0 || idx + 1 == out.len() || kf.scene_cut || idx % step.max(1) == 0 {
                 capped.push(kf.clone());
@@ -702,5 +964,94 @@ mod tests {
         let last = res.keyframes.last().unwrap().center_x_norm;
         assert!(first < 0.42, "expected night character on left initially, got {first}");
         assert!(last > first + 0.08, "expected tracker to follow animated character right: {first} -> {last}");
+    }
+
+    #[test]
+    fn active_speaker_mouth_motion_wins_between_two_human_faces() {
+        let w = 200usize;
+        let h = 100usize;
+        let prev = vec![20u8; w * h * 3];
+        let mut cur = prev.clone();
+        // Animate mouth movement ONLY around the right speaker at (x = 0.75, y = 0.48).
+        for y in 44..52 {
+            for x in 144..156 {
+                let p = (y * w + x) * 3;
+                cur[p] = 220;
+                cur[p + 1] = 200;
+                cur[p + 2] = 190;
+            }
+        }
+        let dets = vec![
+            VisionDetection {
+                x1_norm: 0.15,
+                y1_norm: 0.25,
+                x2_norm: 0.35,
+                y2_norm: 0.55,
+                focus_x_norm: 0.25,
+                focus_y_norm: 0.40,
+                score: 0.88,
+                class_id: 0,
+                kind: DetectionKind::HumanFace,
+                mouth_x_norm: Some(0.25),
+                mouth_y_norm: Some(0.48),
+            },
+            VisionDetection {
+                x1_norm: 0.65,
+                y1_norm: 0.25,
+                x2_norm: 0.85,
+                y2_norm: 0.55,
+                focus_x_norm: 0.75,
+                focus_y_norm: 0.40,
+                score: 0.85,
+                class_id: 0,
+                kind: DetectionKind::HumanFace,
+                mouth_x_norm: Some(0.75),
+                mouth_y_norm: Some(0.48),
+            },
+        ];
+        // Even if previous center was at left speaker (0.25), right speaker talking wins cleanly.
+        let picked = select_primary_detection_center(&cur, Some(&prev), w, h, &dets, 0.25, false)
+            .expect("should pick speaker");
+        assert!(picked.0 > 0.68, "expected active speaker at 0.75, got {}", picked.0);
+        assert!(picked.2);
+    }
+
+    #[test]
+    fn anime_head_beats_generic_background_object() {
+        let w = 160usize;
+        let h = 90usize;
+        let frame = vec![30u8; w * h * 3];
+        let dets = vec![
+            VisionDetection {
+                x1_norm: 0.45,
+                y1_norm: 0.10,
+                x2_norm: 0.65,
+                y2_norm: 0.50,
+                focus_x_norm: 0.55,
+                focus_y_norm: 0.30,
+                score: 0.90,
+                class_id: 74,
+                kind: DetectionKind::GenericObject,
+                mouth_x_norm: None,
+                mouth_y_norm: None,
+            },
+            VisionDetection {
+                x1_norm: 0.08,
+                y1_norm: 0.18,
+                x2_norm: 0.32,
+                y2_norm: 0.62,
+                focus_x_norm: 0.20,
+                focus_y_norm: 0.40,
+                score: 0.84,
+                class_id: 0,
+                kind: DetectionKind::AnimeHead,
+                mouth_x_norm: None,
+                mouth_y_norm: None,
+            },
+        ];
+        let picked = select_primary_detection_center(&frame, None, w, h, &dets, 0.5, false)
+            .expect("should pick anime head");
+        assert!(picked.0 < 0.30, "expected AnimeHead at 0.20, got {}", picked.0);
+        assert!(picked.2);
     }
 }

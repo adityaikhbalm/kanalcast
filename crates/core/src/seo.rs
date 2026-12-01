@@ -3,7 +3,8 @@ use crate::error::{KanalCastError, Result};
 use crate::http::{api_client, error_snippet, validate_outbound_api_base_url};
 use crate::media::MediaEngine;
 use crate::models::{
-    AudioPeak, ChapterMarker, ClipPreset, ProjectImport, SeoPackage, TitleScore, VerticalCropMode,
+    AudioPeak, ChapterMarker, ClipPreset, MontagePlan, MontageSegment, ProjectImport, SeoPackage,
+    TitleScore, VerticalCropMode,
 };
 use chrono::Utc;
 use regex::Regex;
@@ -1710,6 +1711,286 @@ pub async fn detect_ai_viral_clips_with_peaks(
     Ok(suggest_clips(&project.chapters, total_dur))
 }
 
+/// Sanitizes Highlight Montage segments cleanly within `[0..total_dur]` enforcing sane durations.
+pub fn sanitize_montage_segments(
+    raw: &[MontageSegment],
+    total_dur: f64,
+) -> Vec<MontageSegment> {
+    let max_d = total_dur.max(5.0);
+    let mut out = Vec::new();
+    let mut cum_dur = 0.0_f64;
+    for seg in raw {
+        if !seg.start_sec.is_finite() || !seg.end_sec.is_finite() {
+            continue;
+        }
+        let s = (seg.start_sec.clamp(0.0, (max_d - 2.5).max(0.0)) * 10.0).round() / 10.0;
+        let e = (seg.end_sec.clamp(s + 2.5, max_d) * 10.0).round() / 10.0;
+        let dur = e - s;
+        if dur < 2.4 {
+            continue;
+        }
+        if cum_dur + dur > 88.0 && out.len() >= 2 {
+            break;
+        }
+        out.push(MontageSegment {
+            start_sec: s,
+            end_sec: e,
+            role: if seg.role.trim().is_empty() {
+                format!("Scene {}", out.len() + 1)
+            } else {
+                seg.role.trim().to_string()
+            },
+            note: seg.note.trim().to_string(),
+        });
+        cum_dur += dur;
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    out
+}
+
+/// Deterministic offline Highlight Montage builder selecting 3-5 varied moments (Hook -> Core -> Climax).
+pub fn suggest_montages_offline(
+    project: &ProjectImport,
+    srt_content: &str,
+    audio_peaks: &[AudioPeak],
+) -> Vec<MontagePlan> {
+    let total_dur = project
+        .probe
+        .as_ref()
+        .map(|p| p.duration_sec)
+        .or_else(|| project.chapters.last().map(|c| c.end_sec))
+        .unwrap_or(60.0)
+        .max(12.0);
+    let cues = crate::captions::parse_srt(srt_content);
+    let mut plans = Vec::new();
+
+    // Plan 1: Hook -> Core -> Climax across audio peaks or chapters/cues
+    let mut story_segs: Vec<MontageSegment> = Vec::new();
+    let anchor_points: Vec<(f64, String, String)> = if !cues.is_empty() {
+        let mut pts = Vec::new();
+        let n = cues.len();
+        let picks = [0, n / 3, (n * 2) / 3, n.saturating_sub(2)];
+        let roles = ["Hook", "Poin Inti", "Fakta Kunci", "Klimaks"];
+        for (k, &idx) in picks.iter().enumerate() {
+            if let Some(c) = cues.get(idx) {
+                let s = c.start_sec.max(0.0);
+                let e = (s + 9.5).min(total_dur);
+                if e - s >= 3.0 {
+                    pts.push((s, roles[k].to_string(), c.text.chars().take(55).collect()));
+                }
+            }
+        }
+        pts
+    } else if project.chapters.len() >= 2 {
+        project
+            .chapters
+            .iter()
+            .take(4)
+            .enumerate()
+            .map(|(k, ch)| {
+                let role = if k == 0 {
+                    "Hook".to_string()
+                } else {
+                    format!("Bab {}", k + 1)
+                };
+                (ch.start_sec, role, ch.title.clone())
+            })
+            .collect()
+    } else {
+        vec![
+            (0.0, "Hook".into(), "Pembuka cepat".into()),
+            ((total_dur * 0.35).min(total_dur - 4.0), "Inti".into(), "Bagian tengah".into()),
+            ((total_dur * 0.72).min(total_dur - 4.0), "Klimaks".into(), "Poin utama".into()),
+        ]
+    };
+
+    for (s, role, note) in anchor_points {
+        let s_clamped = s.clamp(0.0, (total_dur - 3.5).max(0.0));
+        let e_clamped = (s_clamped + 10.0).min(total_dur);
+        if story_segs
+            .iter()
+            .any(|ex| (ex.start_sec - s_clamped).abs() < 4.0)
+        {
+            continue;
+        }
+        story_segs.push(MontageSegment {
+            start_sec: (s_clamped * 10.0).round() / 10.0,
+            end_sec: (e_clamped * 10.0).round() / 10.0,
+            role,
+            note,
+        });
+    }
+    let clean_story = sanitize_montage_segments(&story_segs, total_dur);
+    if clean_story.len() >= 2 {
+        plans.push(MontagePlan {
+            id: "montage-story".into(),
+            label: "Montage 1: Hook, Inti & Klimaks".into(),
+            reason: "Menggabungkan pembuka menarik, poin tengah, dan klimaks akhir ke 1 video pendek.".into(),
+            score: Some(89),
+            transition: "cut".into(),
+            segments: clean_story,
+        });
+    }
+
+    // Plan 2: Peak-first fast montage (if >= 2 spaced audio peaks exist)
+    if audio_peaks.len() >= 2 {
+        let mut peak_segs = Vec::new();
+        for (i, pk) in audio_peaks.iter().take(4).enumerate() {
+            let s = (pk.time_sec - 3.5).max(0.0);
+            let e = (s + 9.0).min(total_dur);
+            if e - s < 3.0
+                || peak_segs
+                    .iter()
+                    .any(|ex: &MontageSegment| (ex.start_sec - s).abs() < 4.0)
+            {
+                continue;
+            }
+            peak_segs.push(MontageSegment {
+                start_sec: (s * 10.0).round() / 10.0,
+                end_sec: (e * 10.0).round() / 10.0,
+                role: if i == 0 {
+                    "Hook Energi".into()
+                } else {
+                    format!("Puncak #{}", i + 1)
+                },
+                note: format!("Energi vokal {:.1} dB ({})", pk.rms_db, format_youtube_timestamp(pk.time_sec)),
+            });
+        }
+        let clean_peaks = sanitize_montage_segments(&peak_segs, total_dur);
+        if clean_peaks.len() >= 2 {
+            plans.push(MontagePlan {
+                id: "montage-peaks".into(),
+                label: "Montage 2: Kompilasi Puncak Audio".into(),
+                reason: "Menjahit momen intonasi tertinggi secara berurutan dengan transisi cepat.".into(),
+                score: Some(86),
+                transition: "crossfade".into(),
+                segments: clean_peaks,
+            });
+        }
+    }
+
+    plans
+}
+
+/// Uses AI (+ full-timeline `.SRT` & audio peaks) to propose 2-3 cohesive multi-scene Highlight
+/// Montages (`Hook -> Inti -> Klimaks -> Penutup`), falling back cleanly offline if unconfigured.
+pub async fn detect_ai_highlight_montages(
+    project: &ProjectImport,
+    srt_content: &str,
+    audio_peaks: &[AudioPeak],
+    cfg: &AppConfig,
+) -> Result<Vec<MontagePlan>> {
+    let total_dur = project
+        .probe
+        .as_ref()
+        .map(|p| p.duration_sec)
+        .or_else(|| project.chapters.last().map(|c| c.end_sec))
+        .unwrap_or(60.0)
+        .max(12.0);
+    let sampled_srt = build_sampled_srt_for_llm(srt_content, 13_000);
+    if sampled_srt.trim().is_empty() && project.chapters.len() < 2 {
+        return Ok(suggest_montages_offline(project, srt_content, audio_peaks));
+    }
+
+    let lang_hint = if cfg.ui_language.eq_ignore_ascii_case("en") {
+        "Write montage labels, reasons, roles, and notes in crisp English."
+    } else {
+        "Tulis label, alasan, peran scene, dan catatan dalam Bahasa Indonesia singkat tanpa em dash."
+    };
+    let peaks_hint = if audio_peaks.is_empty() {
+        String::new()
+    } else {
+        let stamps: Vec<String> = audio_peaks
+            .iter()
+            .take(10)
+            .map(|p| format!("{:.1}s ({:.1} dB)", p.time_sec, p.rms_db))
+            .collect();
+        format!("\nAudio energy peaks: {}\n", stamps.join(", "))
+    };
+    let source_text = if !sampled_srt.trim().is_empty() {
+        sampled_srt
+    } else {
+        project
+            .chapters
+            .iter()
+            .map(|c| format!("[{:.1}s-{:.1}s] {}", c.start_sec, c.end_sec, c.title))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let prompt = format!(
+        "You are an expert short-form Highlight Montage editor (YouTube Shorts, TikTok, Reels).\n\
+         Video title: {}\nTotal duration: {:.1}s.\n{lang_hint}{peaks_hint}\n\
+         Timeline context:\n{source_text}\n\n\
+         Design 2 or 3 distinct Highlight Montage compilations.\n\
+         Each montage MUST stitch 3 to 5 non-contiguous scenes (each scene 4 to 16 seconds long, total 25 to 58 seconds, within 0..{:.1}s) \
+         that flow together as a cohesive story (Hook -> Core Point -> Climax -> Closing).\n\
+         Return STRICT JSON ONLY:\n\
+         {{\"montages\": [{{\"label\": \"Short montage title\", \"reason\": \"Why this arc retains viewers\", \"score\": 94, \"transition\": \"cut\", \"segments\": [{{\"start_sec\": 42.0, \"end_sec\": 51.0, \"role\": \"Hook\", \"note\": \"Strong opening question\"}}]}}]}}",
+        project.name, total_dur, total_dur
+    );
+
+    if let Ok(raw) = call_configured_llm(cfg, &prompt, true).await {
+        let json_str = extract_json_object(&raw);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+            if let Some(arr) = val["montages"].as_array() {
+                let mut out = Vec::new();
+                for (m_idx, item) in arr.iter().enumerate().take(4) {
+                    let Some(segs_arr) = item["segments"].as_array() else {
+                        continue;
+                    };
+                    let mut raw_segs = Vec::new();
+                    for seg in segs_arr {
+                        let s = seg["start_sec"].as_f64().unwrap_or(-1.0);
+                        let e = seg["end_sec"].as_f64().unwrap_or(-1.0);
+                        if s >= 0.0 && e > s + 2.0 {
+                            raw_segs.push(MontageSegment {
+                                start_sec: s,
+                                end_sec: e,
+                                role: seg["role"].as_str().unwrap_or("").to_string(),
+                                note: seg["note"].as_str().unwrap_or("").to_string(),
+                            });
+                        }
+                    }
+                    let clean_segs = sanitize_montage_segments(&raw_segs, total_dur);
+                    if clean_segs.len() < 2 {
+                        continue;
+                    }
+                    let trans = match item["transition"].as_str().unwrap_or("cut").trim() {
+                        "crossfade" => "crossfade".to_string(),
+                        _ => "cut".to_string(),
+                    };
+                    out.push(MontagePlan {
+                        id: format!("ai-montage-{}", out.len() + 1),
+                        label: item["label"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("AI Highlight Montage #{}", m_idx + 1)),
+                        reason: item["reason"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(String::from)
+                            .unwrap_or_else(|| "Kompilasi adegan terbaik otomatis dari AI.".into()),
+                        score: item["score"].as_u64().map(|v| v.clamp(60, 99) as u8),
+                        transition: trans,
+                        segments: clean_segs,
+                    });
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    Ok(suggest_montages_offline(project, srt_content, audio_peaks))
+}
+
 /// Sends a lightweight probe request to verify the configured AI provider, model, base URL, and key.
 pub async fn test_llm_connection(cfg: &AppConfig) -> Result<String> {
     let started = std::time::Instant::now();
@@ -2387,5 +2668,55 @@ mod tests {
         assert!(sampled.len() <= 1200);
         assert!(sampled.contains("[00:00]"));
         assert!(sampled.contains("[13:10]"));
+    }
+
+    #[test]
+    fn offline_highlight_montage_generates_valid_non_empty_plans() {
+        let mut srt = String::new();
+        for i in 0..12usize {
+            let s = i * 8;
+            srt.push_str(&format!(
+                "{}\n{} --> {}\nPoin menarik segmen {i} tentang tidur dan otak.\n\n",
+                i + 1,
+                format_srt_time(s as f64),
+                format_srt_time((s + 7) as f64)
+            ));
+        }
+        let proj = ProjectImport {
+            id: "test-montage".into(),
+            name: "Tes Montage".into(),
+            root_dir: ".".into(),
+            master_video_path: None,
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters: vec![],
+            recommended_clips: vec![],
+            probe: Some(crate::models::VideoProbe {
+                path: "x.mp4".into(),
+                width: 1920,
+                height: 1080,
+                duration_sec: 100.0,
+                fps: 30.0,
+                video_codec: "h264".into(),
+                audio_codec: Some("aac".into()),
+                size_bytes: 1000,
+                bitrate_kbps: 2000,
+            }),
+            created_at: Utc::now(),
+        };
+        let peaks = vec![
+            AudioPeak { time_sec: 18.0, rms_db: -11.0 },
+            AudioPeak { time_sec: 64.0, rms_db: -9.5 },
+            AudioPeak { time_sec: 88.0, rms_db: -10.2 },
+        ];
+        let plans = suggest_montages_offline(&proj, &srt, &peaks);
+        assert!(plans.len() >= 2);
+        for plan in &plans {
+            assert!(plan.segments.len() >= 2);
+            for seg in &plan.segments {
+                assert!(seg.end_sec > seg.start_sec + 2.0);
+                assert!(seg.end_sec <= 100.0);
+            }
+        }
     }
 }

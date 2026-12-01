@@ -27,9 +27,13 @@ import type {
   ScheduleRequest,
   SeoPackage,
   SystemStatus,
+  LocalSrtLookup,
+  MontagePlan,
   TitleScore,
   TranscriptResult,
   TrendRadarReport,
+  VisionDownloadProgress,
+  VisionStatus,
   WhisperDownloadProgress,
   WhisperStatus,
 } from './types';
@@ -149,6 +153,15 @@ export async function onWhisperDownloadProgress(
   });
 }
 
+export async function onVisionDownloadProgress(
+  handler: (progress: VisionDownloadProgress) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<VisionDownloadProgress>('vision-download-progress', (ev) => {
+    handler(ev.payload);
+  });
+}
+
 export async function onClipRenderProgress(
   handler: (progress: RenderProgressEvent) => void,
 ): Promise<() => void> {
@@ -239,8 +252,29 @@ export const api = {
     invoke<SeoPackage>('enhance_seo_ai_cmd', { project, base }),
   detectAiViralClips: (project: ProjectImport, srtContent: string) =>
     invoke<ClipPreset[]>('detect_ai_viral_clips_cmd', { project, srtContent }),
-  analyzeFaceTrack: (videoPath: string, startSec: number, endSec: number) =>
-    invoke<FaceTrackResult>('analyze_face_track_cmd', { videoPath, startSec, endSec }),
+  detectAiMontages: (project: ProjectImport, srtContent: string) =>
+    invoke<MontagePlan[]>('detect_ai_montages_cmd', { project, srtContent }),
+  analyzeFaceTrack: (
+    videoPath: string,
+    startSec: number,
+    endSec: number,
+    subjectMode?: string | null,
+    modelTier?: string | null,
+  ) =>
+    invoke<FaceTrackResult>('analyze_face_track_cmd', {
+      videoPath,
+      startSec,
+      endSec,
+      subjectMode,
+      modelTier,
+    }),
+  getVisionStatus: () => invoke<VisionStatus>('get_vision_status_cmd'),
+  downloadVisionPack: (subjectMode?: string | null, modelTier?: string | null) =>
+    invoke<VisionStatus>('download_vision_pack_cmd', { subjectMode, modelTier }),
+  deleteVisionModel: (modelId: string) =>
+    invoke<VisionStatus>('delete_vision_model_cmd', { modelId }),
+  readLocalSrtIfExists: (rootDir: string, videoPath?: string | null) =>
+    invoke<LocalSrtLookup | null>('read_local_srt_if_exists_cmd', { rootDir, videoPath }),
   lintTitle: (title: string) => invoke<TitleScore>('lint_title_cmd', { title }),
   writeSrt: (outputPath: string, srtContent: string) =>
     invoke<string>('write_srt_file_cmd', { outputPath, srtContent }),
@@ -341,6 +375,9 @@ export function buildBrowserPreviewState(): {
       threads_token_expires_at: null,
       tiktok_token_expires_at: null,
       auto_update_enabled: true,
+      vision_subject_mode: 'auto',
+      vision_model_tier: 'light',
+      auto_whisper_on_import: true,
     },
     whisper_status: {
       mode: 'offline',
@@ -530,6 +567,153 @@ export function buildBrowserPreviewState(): {
   };
 
   return { status, report, jobs: [] };
+}
+
+export function buildBrowserPreviewVisionStatus(
+  subjectMode = 'auto',
+  modelTier = 'light',
+): VisionStatus {
+  return {
+    subject_mode: subjectMode,
+    model_tier: modelTier,
+    ready_for_active: false,
+    models_dir: 'preview://AppData/Roaming/KanalCast/models/vision',
+    models: [
+      {
+        id: 'yunet_face',
+        label: 'YuNet Face & Speaker ROI (2023)',
+        category: 'human_animal',
+        tier: 'light',
+        size_mb: 0.2,
+        license: 'MIT',
+        installed: false,
+        path: '',
+      },
+      {
+        id: 'yolox_nano',
+        label: 'YOLOX Nano (Universal Human/Animal/Obj)',
+        category: 'human_animal',
+        tier: 'light',
+        size_mb: 3.5,
+        license: 'Apache-2.0',
+        installed: false,
+        path: '',
+      },
+      {
+        id: 'yolox_s',
+        label: 'YOLOX S (Balanced Human/Animal/Obj)',
+        category: 'human_animal',
+        tier: 'medium',
+        size_mb: 35,
+        license: 'Apache-2.0',
+        installed: false,
+        path: '',
+      },
+      {
+        id: 'yolox_m',
+        label: 'YOLOX M (High-Accuracy Human/Animal/Obj)',
+        category: 'human_animal',
+        tier: 'heavy',
+        size_mb: 99,
+        license: 'Apache-2.0',
+        installed: false,
+        path: '',
+      },
+      {
+        id: 'anime_head_n',
+        label: 'DeepGHS AnimeHead v2.0 Nano (2D/3D)',
+        category: 'anime_character',
+        tier: 'light',
+        size_mb: 12,
+        license: 'MIT',
+        installed: false,
+        path: '',
+      },
+      {
+        id: 'anime_head_s',
+        label: 'DeepGHS AnimeHead v2.0 Small (2D/3D)',
+        category: 'anime_character',
+        tier: 'medium',
+        size_mb: 43,
+        license: 'MIT',
+        installed: false,
+        path: '',
+      },
+      {
+        id: 'anime_head_m',
+        label: 'DeepGHS AnimeHead v2.0 Medium (2D/3D)',
+        category: 'anime_character',
+        tier: 'heavy',
+        size_mb: 99,
+        license: 'MIT',
+        installed: false,
+        path: '',
+      },
+    ],
+  };
+}
+
+export function buildBrowserPreviewMontagePlans(durationSec = 300): MontagePlan[] {
+  const safeDur = Math.max(40, durationSec);
+  const s1End = Math.min(safeDur * 0.14, 12);
+  const s2Start = Math.max(s1End + 2, safeDur * 0.28);
+  const s2End = Math.min(safeDur * 0.55, s2Start + 16);
+  const s3Start = Math.max(s2End + 2, safeDur * 0.65);
+  const s3End = Math.min(safeDur * 0.85, s3Start + 14);
+  const s4Start = Math.max(s3End + 1, safeDur * 0.88);
+  const s4End = Math.min(safeDur, s4Start + 9);
+  return [
+    {
+      id: 'montage-preview-arc',
+      label: 'Alur Naratif Viral (Hook -> Inti -> Klimaks -> Penutup)',
+      reason: 'Preview Highlight Montage 4 babak otomatis.',
+      score: 94,
+      transition: 'cut',
+      segments: [
+        { start_sec: 0, end_sec: Number(s1End.toFixed(1)), role: 'Hook', note: 'Pembuka kontras' },
+        {
+          start_sec: Number(s2Start.toFixed(1)),
+          end_sec: Number(s2End.toFixed(1)),
+          role: 'Inti',
+          note: 'Penjelasan utama',
+        },
+        {
+          start_sec: Number(s3Start.toFixed(1)),
+          end_sec: Number(s3End.toFixed(1)),
+          role: 'Klimaks',
+          note: 'Puncak dampak & fakta',
+        },
+        {
+          start_sec: Number(s4Start.toFixed(1)),
+          end_sec: Number(s4End.toFixed(1)),
+          role: 'Penutup',
+          note: 'Kesimpulan cepat',
+        },
+      ],
+    },
+    {
+      id: 'montage-preview-peaks',
+      label: 'Kompilasi Momen Paling Ramai (Crossfade)',
+      reason: 'Gabungan 3 scene dengan transisi halus 0.2s.',
+      score: 88,
+      transition: 'crossfade',
+      segments: [
+        { start_sec: 2, end_sec: Number((s1End + 2).toFixed(1)), role: 'Hook', note: 'Intro cepat' },
+        {
+          start_sec: Number((s2Start + 3).toFixed(1)),
+          end_sec: Number((s2End + 2).toFixed(1)),
+          role: 'Highlight',
+          note: 'Fakta paling menarik',
+        },
+        {
+          start_sec: Number(s3Start.toFixed(1)),
+          end_sec: Number(s3End.toFixed(1)),
+          role: 'Penutup',
+          note: 'Callout penutup',
+        },
+      ],
+    },
+  ];
 }
 
 /**

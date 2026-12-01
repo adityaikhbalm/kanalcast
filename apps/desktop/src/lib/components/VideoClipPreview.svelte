@@ -2,7 +2,12 @@
   import { onDestroy } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
-  import type { AudioPeak, FaceTrackKeyframe, VerticalCropMode } from '../types';
+  import type {
+    AudioPeak,
+    FaceTrackKeyframe,
+    MontageSegment,
+    VerticalCropMode,
+  } from '../types';
   import Icon from './Icon.svelte';
 
   interface Props {
@@ -14,6 +19,8 @@
     cropXOffset: number;
     autoTrackFace?: boolean;
     trackKeyframes?: FaceTrackKeyframe[];
+    trackEngineLabel?: string | null;
+    montageSegments?: MontageSegment[];
     audioPeaks?: AudioPeak[];
     trackingBusy?: boolean;
     isActive?: boolean;
@@ -39,6 +46,8 @@
     cropXOffset,
     autoTrackFace = false,
     trackKeyframes = [],
+    trackEngineLabel = null,
+    montageSegments = [],
     audioPeaks = [],
     trackingBusy = false,
     isActive = true,
@@ -60,6 +69,8 @@
   let showSafeZone = $state(true);
   let isPlaying = $state(false);
   let segmentPlayEnd = $state<number | null>(null);
+  let montageQueue = $state.raw<MontageSegment[]>([]);
+  let montageIndex = $state(0);
   let pendingPlayRange: { start: number; end: number } | null = null;
   let rafId: number | null = null;
 
@@ -97,11 +108,19 @@
     Math.min(100 - startPct, Math.max(2, (clipLength / safeDuration) * 100)),
   );
   let playheadPct = $derived(Math.min(100, Math.max(0, (currentTime / safeDuration) * 100)));
+  let isOutsideClipRange = $derived(
+    Boolean(videoSrc) &&
+      autoTrackFace &&
+      montageQueue.length === 0 &&
+      (currentTime < startSec - 0.15 || currentTime > endSec + 0.15),
+  );
 
   $effect(() => {
     void videoPath;
     currentTime = 0;
     segmentPlayEnd = null;
+    montageQueue = [];
+    montageIndex = 0;
     pendingPlayRange = null;
     stopRafLoop();
   });
@@ -123,16 +142,36 @@
     }
   }
 
+  function advancePlaybackOnEnd(): boolean {
+    if (!videoEl || segmentPlayEnd === null || currentTime < segmentPlayEnd - 0.04) {
+      return true;
+    }
+    if (montageQueue.length > 0 && montageIndex + 1 < montageQueue.length) {
+      const nextIdx = montageIndex + 1;
+      montageIndex = nextIdx;
+      const nextSeg = montageQueue[nextIdx];
+      const nextStart = Math.max(0, Math.min(nextSeg.start_sec, safeDuration));
+      const nextEnd = Math.max(nextStart + 0.4, Math.min(nextSeg.end_sec, safeDuration));
+      segmentPlayEnd = nextEnd;
+      currentTime = nextStart;
+      videoEl.currentTime = nextStart;
+      return true;
+    }
+    videoEl.pause();
+    segmentPlayEnd = null;
+    montageQueue = [];
+    montageIndex = 0;
+    isPlaying = false;
+    return false;
+  }
+
   function tickRaf() {
     if (!videoEl) {
       rafId = null;
       return;
     }
     currentTime = videoEl.currentTime;
-    if (segmentPlayEnd !== null && currentTime >= segmentPlayEnd) {
-      videoEl.pause();
-      segmentPlayEnd = null;
-      isPlaying = false;
+    if (!advancePlaybackOnEnd()) {
       rafId = null;
       return;
     }
@@ -152,6 +191,8 @@
     const clamped = Math.max(0, Math.min(sec, safeDuration));
     currentTime = clamped;
     segmentPlayEnd = null;
+    montageQueue = [];
+    montageIndex = 0;
     if (videoEl) {
       videoEl.currentTime = clamped;
     }
@@ -160,6 +201,27 @@
   export function playSegment(start: number, end: number) {
     const clampedStart = Math.max(0, Math.min(start, safeDuration));
     const clampedEnd = Math.max(clampedStart + 0.5, Math.min(end, safeDuration));
+    montageQueue = [];
+    montageIndex = 0;
+    currentTime = clampedStart;
+    segmentPlayEnd = clampedEnd;
+    if (!videoEl) return;
+    if (videoEl.readyState < 1) {
+      pendingPlayRange = { start: clampedStart, end: clampedEnd };
+      return;
+    }
+    pendingPlayRange = null;
+    videoEl.currentTime = clampedStart;
+    void videoEl.play().catch(() => {});
+  }
+
+  export function playMontage(segments: MontageSegment[]) {
+    const valid = segments.filter((s) => s.end_sec > s.start_sec + 0.2);
+    if (valid.length === 0) return;
+    montageQueue = valid;
+    montageIndex = 0;
+    const clampedStart = Math.max(0, Math.min(valid[0].start_sec, safeDuration));
+    const clampedEnd = Math.max(clampedStart + 0.4, Math.min(valid[0].end_sec, safeDuration));
     currentTime = clampedStart;
     segmentPlayEnd = clampedEnd;
     if (!videoEl) return;
@@ -174,6 +236,8 @@
 
   export function pause() {
     segmentPlayEnd = null;
+    montageQueue = [];
+    montageIndex = 0;
     pendingPlayRange = null;
     isPlaying = false;
     stopRafLoop();
@@ -269,10 +333,7 @@
         ontimeupdate={() => {
           if (videoEl) {
             currentTime = videoEl.currentTime;
-            if (segmentPlayEnd !== null && currentTime >= segmentPlayEnd) {
-              videoEl.pause();
-              segmentPlayEnd = null;
-            }
+            advancePlaybackOnEnd();
           }
         }}
       >
@@ -295,7 +356,7 @@
           style={`left: ${cropBoxLeftPct.toFixed(2)}%; width: 31.64%;`}
           aria-label="9:16 vertical crop frame"
         >
-          <span class="crop-tag mono">
+          <span class="crop-tag {showSafeZone ? 'below-safe' : ''} mono">
             {autoTrackFace ? (isPlaying ? '9:16 TRACKING LIVE' : '9:16 AUTO-TRACK') : '9:16 CROP'}
           </span>
           {#if autoTrackFace}
@@ -350,9 +411,15 @@
     <div class="timeline-meta mono">
       <span>{formatDuration(startSec)}</span>
       <span class="timeline-center">
-        {i18n.t.studio.clipDuration}: <strong>{clipLength.toFixed(1)}s</strong>
-        {#if segmentPlayEnd !== null && isPlaying}
-          <span class="seg-live-pill">· {i18n.t.studio.playingSegmentBadge}</span>
+        {#if montageQueue.length > 0 && isPlaying}
+          <span class="seg-live-pill">
+            {i18n.t.studio.montagePlayingBadge} ({montageIndex + 1}/{montageQueue.length} · {montageQueue[montageIndex]?.role || i18n.t.studio.montageCustomRole})
+          </span>
+        {:else}
+          {i18n.t.studio.clipDuration}: <strong>{clipLength.toFixed(1)}s</strong>
+          {#if segmentPlayEnd !== null && isPlaying}
+            <span class="seg-live-pill">· {i18n.t.studio.playingSegmentBadge}</span>
+          {/if}
         {/if}
       </span>
       <span>{formatDuration(endSec)} / {formatDuration(safeDuration)}</span>
@@ -364,10 +431,24 @@
       disabled={!videoSrc}
       aria-label={i18n.t.studio.timelineLabel}
     >
-      <span
-        class="timeline-range"
-        style={`left: ${startPct.toFixed(2)}%; width: ${widthPct.toFixed(2)}%;`}
-      ></span>
+      {#if montageSegments.length > 0}
+        {#each montageSegments as mseg, idx}
+          {@const mStart = Math.min(99, Math.max(0, (mseg.start_sec / safeDuration) * 100))}
+          {@const mWidth = Math.min(
+            100 - mStart,
+            Math.max(1.5, ((Math.max(0.5, mseg.end_sec - mseg.start_sec)) / safeDuration) * 100),
+          )}
+          <span
+            class="timeline-montage-seg {montageQueue.length > 0 && idx === montageIndex && isPlaying ? 'active' : ''}"
+            style={`left: ${mStart.toFixed(2)}%; width: ${mWidth.toFixed(2)}%;`}
+          ></span>
+        {/each}
+      {:else}
+        <span
+          class="timeline-range"
+          style={`left: ${startPct.toFixed(2)}%; width: ${widthPct.toFixed(2)}%;`}
+        ></span>
+      {/if}
       {#each audioPeaks as pk}
         {@const pkPct = Math.min(99, Math.max(1, (pk.time_sec / safeDuration) * 100))}
         <span
@@ -410,6 +491,12 @@
         <span class="tag {clipLength <= 90 ? 'tag-accent' : 'tag-amber'} mono">
           {clipLength.toFixed(1)}s · {clipLength <= 90 ? i18n.t.studio.reelsOk : i18n.t.studio.reelsOver}
         </span>
+        {#if isOutsideClipRange}
+          <span class="tag tag-amber">{i18n.t.studio.outOfRangeHint}</span>
+          <button type="button" class="btn btn-sm" onclick={() => seekTo(startSec)}>
+            {i18n.t.studio.jumpToIn}
+          </button>
+        {/if}
         <label class="studio-check">
           <input type="checkbox" bind:checked={showSafeZone} />
           <span>{i18n.t.studio.safeZoneToggle}</span>
@@ -604,12 +691,18 @@
     position: absolute;
     top: 8px;
     left: 8px;
+    z-index: 3;
     background: var(--accent);
     color: var(--accent-ink);
     font-size: 10px;
     font-weight: 700;
     padding: 2px 6px;
     border-radius: 4px;
+    transition: top 140ms ease;
+  }
+
+  .crop-tag.below-safe {
+    top: calc(12% + 6px);
   }
 
   .safe-top {
@@ -756,6 +849,21 @@
     border-radius: 999px;
     background: var(--accent);
     opacity: 0.72;
+  }
+
+  .timeline-montage-seg {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    border-radius: 999px;
+    background: var(--accent);
+    opacity: 0.55;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+  }
+
+  .timeline-montage-seg.active {
+    opacity: 0.95;
+    box-shadow: 0 0 0 1px var(--amber);
   }
 
   .timeline-playhead {

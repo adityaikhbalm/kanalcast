@@ -234,6 +234,54 @@ pub fn shift_srt_with_remapper(
     format_cues_to_srt(&remapped)
 }
 
+/// Computes `(out_start_sec, usable_span_sec)` for each stitched Highlight Montage segment.
+pub fn montage_output_layout(segments: &[(f64, f64)], crossfade_sec: f64) -> (Vec<(f64, f64)>, f64) {
+    let n = segments.len();
+    if n == 0 {
+        return (Vec::new(), 0.0);
+    }
+    let mut layout = Vec::with_capacity(n);
+    let mut cursor = 0.0_f64;
+    for (idx, &(s, e)) in segments.iter().enumerate() {
+        let dur = (e - s).max(0.1);
+        layout.push((cursor, dur));
+        let fade_after = if idx + 1 < n {
+            crossfade_sec.clamp(0.0, dur * 0.45)
+        } else {
+            0.0
+        };
+        cursor += dur - fade_after;
+    }
+    (layout, cursor.max(0.1))
+}
+
+/// Shifts `.SRT` cues across multiple ordered (or out-of-order) Highlight Montage segments.
+pub fn shift_srt_for_segments(
+    srt: &str,
+    segments: &[(f64, f64)],
+    crossfade_sec: f64,
+) -> String {
+    let parsed = parse_srt(srt);
+    let (layout, _) = montage_output_layout(segments, crossfade_sec);
+    let mut out = Vec::new();
+    for (idx, &(seg_s, seg_e)) in segments.iter().enumerate() {
+        let (out_offset, _) = layout[idx];
+        let is_last = idx + 1 == segments.len();
+        let seg_dur = (seg_e - seg_s).max(0.1);
+        let safe_end = if is_last {
+            seg_e
+        } else {
+            (seg_e - crossfade_sec.clamp(0.0, seg_dur * 0.45)).max(seg_s + 0.1)
+        };
+        for mut cue in slice_cues_for_clip(&parsed, seg_s, safe_end) {
+            cue.start_sec += out_offset;
+            cue.end_sec += out_offset;
+            out.push(cue);
+        }
+    }
+    format_cues_to_srt(&out)
+}
+
 /// Legacy signature kept for backward compatibility.
 pub fn srt_to_karaoke_ass(
     srt: &str,
@@ -344,7 +392,47 @@ pub fn build_clip_ass(
         .map(|r| r.output_duration())
         .unwrap_or(raw_dur)
         .max(0.1);
+    build_ass_core(
+        srt_opt,
+        words_opt,
+        &[(clip_start_sec, clip_end_sec, 0.0)],
+        effective_dur,
+        remapper,
+        opts,
+    )
+}
 
+/// Builds synced 1080x1920 `.ASS` karaoke/classic subtitles and banners across stitched Highlight Montage segments.
+pub fn build_clip_ass_for_segments(
+    srt_opt: Option<&str>,
+    words_opt: Option<&[WordTimestamp]>,
+    segments: &[(f64, f64)],
+    crossfade_sec: f64,
+    opts: &AssRenderOptions,
+) -> (String, bool) {
+    let (layout, total_dur) = montage_output_layout(segments, crossfade_sec);
+    let mut slices = Vec::with_capacity(segments.len());
+    for (idx, &(s, e)) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let dur = (e - s).max(0.1);
+        let safe_end = if is_last {
+            e
+        } else {
+            (e - crossfade_sec.clamp(0.0, dur * 0.45)).max(s + 0.1)
+        };
+        slices.push((s, safe_end, layout[idx].0));
+    }
+    build_ass_core(srt_opt, words_opt, &slices, total_dur, None, opts)
+}
+
+fn build_ass_core(
+    srt_opt: Option<&str>,
+    words_opt: Option<&[WordTimestamp]>,
+    slices: &[(f64, f64, f64)],
+    effective_dur: f64,
+    remapper: Option<&TimeRemapper>,
+    opts: &AssRenderOptions,
+) -> (String, bool) {
     let font = sanitize_ass_font(&opts.font_name);
     let font_size = opts.font_size.clamp(36, 92);
     let max_words = (opts.max_words.clamp(1, 6)) as usize;
@@ -397,139 +485,141 @@ pub fn build_clip_ass(
             let parsed_cues = parse_srt(srt);
             let all_words = words_opt.unwrap_or(&[]);
 
-            for raw_cue in &parsed_cues {
-                if raw_cue.end_sec <= clip_start_sec || raw_cue.start_sec >= clip_end_sec {
-                    continue;
-                }
-                let words: Vec<&str> = raw_cue.text.split_whitespace().collect();
-                if words.is_empty() {
-                    continue;
-                }
-
-                let rel_start = (raw_cue.start_sec - clip_start_sec).max(0.0);
-                let rel_end = (raw_cue.end_sec - clip_start_sec).min(raw_dur);
-                if rel_end - rel_start < 0.08 {
-                    continue;
-                }
-
-                // Try exact word-level timestamps first; fall back smoothly if edited or missing.
-                let matched_word_spans = match_cue_words(
-                    &words,
-                    raw_cue.start_sec,
-                    raw_cue.end_sec,
-                    clip_start_sec,
-                    clip_end_sec,
-                    all_words,
-                );
-                if matched_word_spans.is_some() {
-                    used_word_level = true;
-                }
-
-                let total_chars: usize = words
-                    .iter()
-                    .map(|w| w.chars().count().max(1))
-                    .sum::<usize>()
-                    .max(1);
-                let cue_span = (rel_end - rel_start).max(0.2);
-
-                let mut word_offset = 0usize;
-                let mut cursor_sec = rel_start;
-
-                for chunk in words.chunks(max_words) {
-                    let chunk_len = chunk.len();
-                    let (chunk_start_raw, chunk_end_raw) = if let Some(ref spans) = matched_word_spans
-                    {
-                        let first = spans[word_offset].0;
-                        let last = spans[word_offset + chunk_len - 1].1;
-                        (first, last.max(first + 0.12))
-                    } else {
-                        let chunk_chars: usize =
-                            chunk.iter().map(|w| w.chars().count().max(1)).sum();
-                        let chunk_dur =
-                            (cue_span * (chunk_chars as f64 / total_chars as f64)).max(0.15);
-                        let s = cursor_sec;
-                        let e = (s + chunk_dur).min(rel_end);
-                        cursor_sec = e;
-                        (s, e)
-                    };
-
-                    if !is_karaoke || chunk_len == 1 {
-                        let mapped = match remapper {
-                            Some(rm) => rm.map_span(chunk_start_raw, chunk_end_raw),
-                            None => Some((chunk_start_raw, chunk_end_raw)),
-                        };
-                        if let Some((ms, me)) = mapped {
-                            let text = escape_ass_text(&chunk.join(" "));
-                            out.push_str(&format!(
-                                "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                                format_ass_timestamp(ms),
-                                format_ass_timestamp(me),
-                                text
-                            ));
-                        }
-                    } else {
-                        let chunk_chars_f = chunk
-                            .iter()
-                            .map(|w| w.chars().count().max(1))
-                            .sum::<usize>()
-                            .max(1) as f64;
-                        let mut w_cursor = chunk_start_raw;
-
-                        for (active_idx, word) in chunk.iter().enumerate() {
-                            let (ws_raw, we_raw) = if let Some(ref spans) = matched_word_spans {
-                                let (s0, e0) = spans[word_offset + active_idx];
-                                // Bridge tiny inter-word silence within the same chunk so caption does not flicker.
-                                let next_s = if active_idx + 1 < chunk_len {
-                                    spans[word_offset + active_idx + 1].0.max(e0)
-                                } else {
-                                    e0
-                                };
-                                (s0, next_s.max(s0 + 0.05))
-                            } else {
-                                let w_dur = (chunk_end_raw - chunk_start_raw)
-                                    * (word.chars().count().max(1) as f64 / chunk_chars_f);
-                                let we = if active_idx + 1 == chunk_len {
-                                    chunk_end_raw
-                                } else {
-                                    (w_cursor + w_dur.max(0.06)).min(chunk_end_raw)
-                                };
-                                let pair = (w_cursor, we);
-                                w_cursor = we;
-                                pair
-                            };
-
-                            let mapped = match remapper {
-                                Some(rm) => rm.map_span(ws_raw, we_raw),
-                                None if we_raw > ws_raw => Some((ws_raw, we_raw)),
-                                None => None,
-                            };
-
-                            if let Some((ms, me)) = mapped {
-                                let mut line = String::new();
-                                for (j, w) in chunk.iter().enumerate() {
-                                    if j > 0 {
-                                        line.push(' ');
-                                    }
-                                    let escaped = escape_ass_text(w);
-                                    if j == active_idx {
-                                        line.push_str(&format!(
-                                            "{{\\c{highlight_bgr}\\fscx109\\fscy109}}{escaped}{{\\r}}"
-                                        ));
-                                    } else {
-                                        line.push_str(&escaped);
-                                    }
-                                }
-                                out.push_str(&format!(
-                                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                                    format_ass_timestamp(ms),
-                                    format_ass_timestamp(me),
-                                    line
-                                ));
-                            }
-                        }
+            for &(clip_start_sec, clip_end_sec, out_offset_sec) in slices {
+                let slice_dur = (clip_end_sec - clip_start_sec).max(0.1);
+                for raw_cue in &parsed_cues {
+                    if raw_cue.end_sec <= clip_start_sec || raw_cue.start_sec >= clip_end_sec {
+                        continue;
+                    }
+                    let words: Vec<&str> = raw_cue.text.split_whitespace().collect();
+                    if words.is_empty() {
+                        continue;
                     }
 
-                    word_offset += chunk_len;
+                    let rel_start = (raw_cue.start_sec - clip_start_sec).max(0.0);
+                    let rel_end = (raw_cue.end_sec - clip_start_sec).min(slice_dur);
+                    if rel_end - rel_start < 0.08 {
+                        continue;
+                    }
+
+                    // Try exact word-level timestamps first; fall back smoothly if edited or missing.
+                    let matched_word_spans = match_cue_words(
+                        &words,
+                        raw_cue.start_sec,
+                        raw_cue.end_sec,
+                        clip_start_sec,
+                        clip_end_sec,
+                        all_words,
+                    );
+                    if matched_word_spans.is_some() {
+                        used_word_level = true;
+                    }
+
+                    let total_chars: usize = words
+                        .iter()
+                        .map(|w| w.chars().count().max(1))
+                        .sum::<usize>()
+                        .max(1);
+                    let cue_span = (rel_end - rel_start).max(0.2);
+
+                    let mut word_offset = 0usize;
+                    let mut cursor_sec = rel_start;
+
+                    for chunk in words.chunks(max_words) {
+                        let chunk_len = chunk.len();
+                        let (chunk_start_raw, chunk_end_raw) =
+                            if let Some(ref spans) = matched_word_spans {
+                                let first = spans[word_offset].0;
+                                let last = spans[word_offset + chunk_len - 1].1;
+                                (first, last.max(first + 0.12))
+                            } else {
+                                let chunk_chars: usize =
+                                    chunk.iter().map(|w| w.chars().count().max(1)).sum();
+                                let chunk_dur =
+                                    (cue_span * (chunk_chars as f64 / total_chars as f64)).max(0.15);
+                                let s = cursor_sec;
+                                let e = (s + chunk_dur).min(rel_end);
+                                cursor_sec = e;
+                                (s, e)
+                            };
+
+                        if !is_karaoke || chunk_len == 1 {
+                            let mapped = match remapper {
+                                Some(rm) => rm.map_span(chunk_start_raw, chunk_end_raw),
+                                None => Some((chunk_start_raw, chunk_end_raw)),
+                            };
+                            if let Some((ms, me)) = mapped {
+                                let text = escape_ass_text(&chunk.join(" "));
+                                out.push_str(&format!(
+                                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                                    format_ass_timestamp(ms + out_offset_sec),
+                                    format_ass_timestamp(me + out_offset_sec),
+                                    text
+                                ));
+                            }
+                        } else {
+                            let chunk_chars_f = chunk
+                                .iter()
+                                .map(|w| w.chars().count().max(1))
+                                .sum::<usize>()
+                                .max(1) as f64;
+                            let mut w_cursor = chunk_start_raw;
+
+                            for (active_idx, word) in chunk.iter().enumerate() {
+                                let (ws_raw, we_raw) = if let Some(ref spans) = matched_word_spans {
+                                    let (s0, e0) = spans[word_offset + active_idx];
+                                    let next_s = if active_idx + 1 < chunk_len {
+                                        spans[word_offset + active_idx + 1].0.max(e0)
+                                    } else {
+                                        e0
+                                    };
+                                    (s0, next_s.max(s0 + 0.05))
+                                } else {
+                                    let w_dur = (chunk_end_raw - chunk_start_raw)
+                                        * (word.chars().count().max(1) as f64 / chunk_chars_f);
+                                    let we = if active_idx + 1 == chunk_len {
+                                        chunk_end_raw
+                                    } else {
+                                        (w_cursor + w_dur.max(0.06)).min(chunk_end_raw)
+                                    };
+                                    let pair = (w_cursor, we);
+                                    w_cursor = we;
+                                    pair
+                                };
+
+                                let mapped = match remapper {
+                                    Some(rm) => rm.map_span(ws_raw, we_raw),
+                                    None if we_raw > ws_raw => Some((ws_raw, we_raw)),
+                                    None => None,
+                                };
+
+                                if let Some((ms, me)) = mapped {
+                                    let mut line = String::new();
+                                    for (j, w) in chunk.iter().enumerate() {
+                                        if j > 0 {
+                                            line.push(' ');
+                                        }
+                                        let escaped = escape_ass_text(w);
+                                        if j == active_idx {
+                                            line.push_str(&format!(
+                                                "{{\\c{highlight_bgr}\\fscx109\\fscy109}}{escaped}{{\\r}}"
+                                            ));
+                                        } else {
+                                            line.push_str(&escaped);
+                                        }
+                                    }
+                                    out.push_str(&format!(
+                                        "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                                        format_ass_timestamp(ms + out_offset_sec),
+                                        format_ass_timestamp(me + out_offset_sec),
+                                        line
+                                    ));
+                                }
+                            }
+                        }
+
+                        word_offset += chunk_len;
+                    }
                 }
             }
         }
@@ -700,5 +790,44 @@ Sesudah klip selesai
         let shifted = shift_srt_for_clip(srt, 10.0, 20.0);
         assert!(shifted.contains("00:00:00,000 --> 00:00:05,000"));
         assert!(shifted.contains("Halo dunia"));
+    }
+
+    #[test]
+    fn montage_segments_remap_out_of_order_cues_and_karaoke_monotonically() {
+        let srt = "\
+1
+00:00:02,000 --> 00:00:05,000
+Awalan scene pertama
+
+2
+00:00:31,000 --> 00:00:34,000
+Klimaks hook utama
+
+3
+00:00:15,000 --> 00:00:18,000
+Penjelasan inti tengah
+";
+        // Out-of-order Hook-first montage: [30..35] -> [14..19] -> [1..6] with 0.2s crossfade
+        let segs = vec![(30.0, 35.0), (14.0, 19.0), (1.0, 6.0)];
+        let shifted = shift_srt_for_segments(srt, &segs, 0.2);
+        let cues = parse_srt(&shifted);
+        assert_eq!(cues.len(), 3);
+        assert_eq!(cues[0].text, "Klimaks hook utama");
+        assert!((cues[0].start_sec - 1.0).abs() < 0.05);
+        assert_eq!(cues[1].text, "Penjelasan inti tengah");
+        assert!((cues[1].start_sec - 5.8).abs() < 0.05);
+        assert_eq!(cues[2].text, "Awalan scene pertama");
+        assert!((cues[2].start_sec - 10.6).abs() < 0.05);
+
+        let words = vec![
+            WordTimestamp { word: "Klimaks".into(), start_sec: 31.1, end_sec: 31.8 },
+            WordTimestamp { word: "hook".into(), start_sec: 31.9, end_sec: 32.5 },
+            WordTimestamp { word: "utama".into(), start_sec: 32.6, end_sec: 33.4 },
+        ];
+        let (ass, used_words) =
+            build_clip_ass_for_segments(Some(srt), Some(&words), &segs, 0.2, &AssRenderOptions::default());
+        assert!(used_words);
+        assert!(ass.contains("Klimaks"));
+        assert!(ass.contains("0:00:01.10"));
     }
 }

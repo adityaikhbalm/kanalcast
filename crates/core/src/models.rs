@@ -319,6 +319,18 @@ pub struct ClipPreset {
     /// Optional pre-analyzed or user-adjusted 9:16 Auto-Track keyframes (clip-relative seconds).
     #[serde(default)]
     pub custom_track_keyframes: Option<Vec<FaceTrackKeyframe>>,
+    /// Optional non-contiguous Highlight Montage segments stitched in order.
+    #[serde(default)]
+    pub montage_segments: Option<Vec<MontageSegment>>,
+    /// Montage transition style: `"cut"` | `"crossfade"`.
+    #[serde(default)]
+    pub montage_transition: Option<String>,
+    /// Optional override for ONNX subject mode: `"auto"` | `"human_animal"` | `"anime_character"`.
+    #[serde(default)]
+    pub vision_subject_mode: Option<String>,
+    /// Optional override for ONNX tier: `"light"` | `"medium"` | `"heavy"`.
+    #[serde(default)]
+    pub vision_model_tier: Option<String>,
 }
 
 impl Default for ClipPreset {
@@ -360,8 +372,34 @@ impl Default for ClipPreset {
             output_fps: default_output_fps(),
             hw_encoder: default_hw_encoder(),
             custom_track_keyframes: None,
+            montage_segments: None,
+            montage_transition: None,
+            vision_subject_mode: None,
+            vision_model_tier: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MontageSegment {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MontagePlan {
+    pub id: String,
+    pub label: String,
+    pub reason: String,
+    #[serde(default)]
+    pub score: Option<u8>,
+    #[serde(default)]
+    pub transition: String,
+    pub segments: Vec<MontageSegment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -378,6 +416,8 @@ pub struct FaceTrackResult {
     pub frames_analyzed: usize,
     pub face_frames: usize,
     pub scene_cuts: usize,
+    #[serde(default)]
+    pub engine_used: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -814,4 +854,38 @@ pub struct WhisperStatus {
     pub active_model_installed: bool,
     pub online_configured: bool,
     pub models: Vec<WhisperOfflineModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VisionModelInfo {
+    pub id: String,
+    pub label: String,
+    /// `"human_animal"` | `"anime_character"`
+    pub category: String,
+    /// `"all"` | `"light"` | `"medium"` | `"heavy"`
+    pub tier: String,
+    pub size_mb: u32,
+    pub license: String,
+    pub installed: bool,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct VisionStatus {
+    /// `"auto"` | `"human_animal"` | `"anime_character"`
+    pub subject_mode: String,
+    /// `"light"` | `"medium"` | `"heavy"`
+    pub model_tier: String,
+    pub ready_for_active: bool,
+    pub models_dir: String,
+    pub models: Vec<VisionModelInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VisionDownloadProgress {
+    pub model_id: String,
+    pub stage: String,
+    pub percent: u8,
+    pub downloaded_mb: f64,
+    pub total_mb: f64,
 }

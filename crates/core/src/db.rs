@@ -4,9 +4,36 @@ use crate::models::{
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+fn normalize_path_key(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let collapsed = trimmed.trim_end_matches('/');
+    if cfg!(windows) {
+        collapsed.to_ascii_lowercase()
+    } else {
+        collapsed.to_string()
+    }
+}
+
+pub fn canonical_project_key(project: &ProjectImport) -> String {
+    if let Some(ref mp) = project.master_video_path {
+        let k = normalize_path_key(mp);
+        if !k.is_empty() {
+            return format!("file:{k}");
+        }
+    }
+    if let Some(ref sp) = project.share_video_path {
+        let k = normalize_path_key(sp);
+        if !k.is_empty() {
+            return format!("file:{k}");
+        }
+    }
+    format!("dir:{}", normalize_path_key(&project.root_dir))
+}
 
 pub struct Database {
     conn: Mutex<Connection>,
@@ -104,16 +131,84 @@ impl Database {
             );
             "#,
         )?;
+        Self::deduplicate_projects_internal(&conn)?;
         Ok(())
+    }
+
+    fn deduplicate_projects_internal(conn: &Connection) -> Result<()> {
+        let mut stmt =
+            conn.prepare("SELECT id, data_json FROM projects ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut duplicates: Vec<String> = Vec::new();
+        for row in rows {
+            let (id, json) = row?;
+            if let Ok(proj) = serde_json::from_str::<ProjectImport>(&json) {
+                let key = canonical_project_key(&proj);
+                if !seen.insert(key) {
+                    duplicates.push(id);
+                }
+            }
+        }
+        drop(stmt);
+        for dup_id in duplicates {
+            conn.execute("DELETE FROM projects WHERE id = ?1", params![dup_id])?;
+            conn.execute(
+                "DELETE FROM studio_workspaces WHERE project_id = ?1",
+                params![dup_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn find_project_by_source(&self, probe: &ProjectImport) -> Result<Option<ProjectImport>> {
+        let target_key = canonical_project_key(probe);
+        let conn = self.lock_conn()?;
+        let mut stmt =
+            conn.prepare("SELECT data_json FROM projects ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let json = row?;
+            if let Ok(proj) = serde_json::from_str::<ProjectImport>(&json) {
+                if canonical_project_key(&proj) == target_key {
+                    return Ok(Some(proj));
+                }
+            }
+        }
+        Ok(None)
     }
 
     pub fn upsert_project(&self, project: &ProjectImport) -> Result<()> {
         let json = serde_json::to_string(project)?;
+        let target_key = canonical_project_key(project);
         let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT id, data_json FROM projects")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut stale_ids = Vec::new();
+        for row in rows {
+            let (id, existing_json) = row?;
+            if id != project.id {
+                if let Ok(existing) = serde_json::from_str::<ProjectImport>(&existing_json) {
+                    if canonical_project_key(&existing) == target_key {
+                        stale_ids.push(id);
+                    }
+                }
+            }
+        }
+        drop(stmt);
+        for stale in stale_ids {
+            conn.execute("DELETE FROM projects WHERE id = ?1", params![stale])?;
+        }
+
         conn.execute(
             "INSERT INTO projects (id, name, root_dir, data_json, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_dir = excluded.root_dir, data_json = excluded.data_json",
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_dir = excluded.root_dir, data_json = excluded.data_json, created_at = excluded.created_at",
             params![
                 project.id,
                 project.name,
@@ -495,5 +590,30 @@ mod tests {
         db.delete_project("proj-1").unwrap();
         assert!(db.get_studio_workspace("proj-1").unwrap().is_none());
         assert!(db.get_latest_studio_workspace().unwrap().is_none());
+    }
+
+    #[test]
+    fn upsert_project_deduplicates_same_source_path() {
+        let db = Database::open_in_memory().unwrap();
+        let make = |id: &str, vid: &str, name: &str| ProjectImport {
+            id: id.into(),
+            name: name.into(),
+            root_dir: "D:\\Videos".into(),
+            master_video_path: Some(vid.into()),
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters: Vec::new(),
+            recommended_clips: Vec::new(),
+            probe: None,
+            created_at: Utc::now(),
+        };
+        db.upsert_project(&make("id-1", "D:\\Videos\\Ep1.mp4", "Ep 1 Draft"))
+            .unwrap();
+        db.upsert_project(&make("id-2", "D:/Videos/Ep1.mp4", "Ep 1 Final"))
+            .unwrap();
+        let all = db.list_projects().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].id, "id-2");
+        assert_eq!(all[0].name, "Ep 1 Final");
     }
 }

@@ -12,6 +12,7 @@ pub mod seo;
 pub mod storage;
 pub mod tracker;
 pub mod trends;
+pub mod vision;
 pub mod whisper;
 
 pub use config::{AppConfig, SecretKey, SecretStore};

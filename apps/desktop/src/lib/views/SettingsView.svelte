@@ -2,7 +2,9 @@
   import { onDestroy, onMount } from 'svelte';
   import {
     api,
+    buildBrowserPreviewVisionStatus,
     isTauriRuntime,
+    onVisionDownloadProgress,
     onWhisperDownloadProgress,
     openExternalUrl,
     pickExecutable,
@@ -13,11 +15,14 @@
   import ModelPickerField from '../components/ModelPickerField.svelte';
   import { i18n, type Locale } from '../i18n/index.svelte';
   import { isApiKeySecretName, llmSecretKeyForProvider, looksLikeUrl } from '../security';
+  import { requiredVisionModelsFor } from '../studioWorkspace';
   import { theme, type ThemeMode } from '../theme.svelte';
   import type {
     AppConfig,
     OAuthManualStart,
     SystemStatus,
+    VisionDownloadProgress,
+    VisionStatus,
     WhisperDownloadProgress,
   } from '../types';
 
@@ -79,6 +84,14 @@
   let whisperProgress = $state<WhisperDownloadProgress | null>(null);
   let unlistenWhisper: (() => void) | null = null;
   let aiTestOk = $state<string | null>(null);
+
+  // Local AI Vision ONNX pack state
+  let visionStatus = $state<VisionStatus | null>(null);
+  let downloadingVision = $state(false);
+  let deletingVisionModel = $state<string | null>(null);
+  let confirmDeleteVisionModel = $state<string | null>(null);
+  let visionProgress = $state<VisionDownloadProgress | null>(null);
+  let unlistenVision: (() => void) | null = null;
 
   // Direct GUI OAuth state
   let oauthLocalBusy = $state<'youtube' | 'meta' | null>(null);
@@ -261,6 +274,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
       brand_default_tags: cfg.brand_default_tags ?? '',
       brand_short_cta: cfg.brand_short_cta ?? '',
       brand_ai_instructions: cfg.brand_ai_instructions ?? '',
+      vision_subject_mode: cfg.vision_subject_mode || 'auto',
+      vision_model_tier: cfg.vision_model_tier || 'light',
+      auto_whisper_on_import: cfg.auto_whisper_on_import ?? true,
     };
   }
 
@@ -284,11 +300,27 @@ gh secret set KANALCAST_QUEUE_KEY`;
     unlistenWhisper = await onWhisperDownloadProgress((p) => {
       whisperProgress = p;
     });
+    unlistenVision = await onVisionDownloadProgress((p) => {
+      visionProgress = p;
+    });
+    if (isTauriRuntime()) {
+      try {
+        visionStatus = await api.getVisionStatus();
+      } catch {
+        // Non-fatal if vision catalog status check fails on startup
+      }
+    } else {
+      visionStatus = buildBrowserPreviewVisionStatus(
+        draft?.vision_subject_mode ?? 'auto',
+        draft?.vision_model_tier ?? 'light',
+      );
+    }
   });
 
   onDestroy(() => {
     settingsMounted = false;
     unlistenWhisper?.();
+    unlistenVision?.();
     if (vaultAutoHideTimer) {
       clearTimeout(vaultAutoHideTimer);
       vaultAutoHideTimer = null;
@@ -909,6 +941,67 @@ gh secret set KANALCAST_QUEUE_KEY`;
       msg = { kind: 'err', text: String(e) };
     } finally {
       deletingWhisperModel = null;
+    }
+  }
+
+  let activeVisionMode = $derived(draft?.vision_subject_mode || 'auto');
+  let activeVisionTier = $derived(draft?.vision_model_tier || 'light');
+  let requiredVisionIds = $derived(requiredVisionModelsFor(activeVisionMode, activeVisionTier));
+  let activeVisionReady = $derived.by(() => {
+    const models = visionStatus?.models ?? [];
+    if (models.length === 0) return false;
+    return requiredVisionIds.every((id) => models.find((m) => m.id === id)?.installed);
+  });
+  let activeVisionMissingMb = $derived.by(() => {
+    const models = visionStatus?.models ?? [];
+    return requiredVisionIds.reduce((sum, id) => {
+      const m = models.find((item) => item.id === id);
+      return sum + (m && !m.installed ? m.size_mb : 0);
+    }, 0);
+  });
+
+  async function handleDownloadVisionPack() {
+    if (!draft) return;
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    downloadingVision = true;
+    visionProgress = {
+      model_id: requiredVisionIds[0] ?? 'yunet_face',
+      stage: 'download',
+      percent: 0,
+      downloaded_mb: 0,
+      total_mb: activeVisionMissingMb,
+    };
+    msg = null;
+    try {
+      visionStatus = await api.downloadVisionPack(activeVisionMode, activeVisionTier);
+      await onRefresh();
+      msg = { kind: 'ok', text: i18n.t.settings.visionDownloadDoneMsg };
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+    } finally {
+      downloadingVision = false;
+      visionProgress = null;
+    }
+  }
+
+  async function handleDeleteVisionModel(modelId: string) {
+    if (confirmDeleteVisionModel !== modelId) {
+      confirmDeleteVisionModel = modelId;
+      return;
+    }
+    confirmDeleteVisionModel = null;
+    if (!isTauriRuntime()) return;
+    deletingVisionModel = modelId;
+    msg = null;
+    try {
+      visionStatus = await api.deleteVisionModel(modelId);
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+    } finally {
+      deletingVisionModel = null;
     }
   }
 
@@ -1983,6 +2076,134 @@ gh secret set KANALCAST_QUEUE_KEY`;
               }}
               onFetch={() => void handleFetchWhisperModels()}
             />
+          {/if}
+        </div>
+      </section>
+
+      <!-- Card C: Local AI Vision ONNX Auto-Track & Auto-Whisper Defaults -->
+      <section class="panel">
+        <div class="panel-head-row">
+          <div>
+            <h2 class="section-title">{i18n.t.settings.visionCardTitle}</h2>
+            <p class="sub-note">{i18n.t.settings.visionCardDesc}</p>
+          </div>
+          <span class="tag {activeVisionReady ? 'tag-accent' : 'tag-amber'}">
+            {activeVisionReady
+              ? i18n.t.studio.visionReadyBadge
+              : i18n.t.studio.visionFallbackBadge}
+          </span>
+        </div>
+
+        <div class="form">
+          <div class="form-row">
+            <div>
+              <label class="field-label" for="cfg-vision-subject">
+                {i18n.t.settings.visionDefaultSubjectLabel}
+              </label>
+              <select
+                id="cfg-vision-subject"
+                class="select"
+                bind:value={draft.vision_subject_mode}
+              >
+                <option value="auto">{i18n.t.studio.visionSubjectAuto}</option>
+                <option value="human_animal">{i18n.t.studio.visionSubjectHumanAnimal}</option>
+                <option value="anime_character">{i18n.t.studio.visionSubjectAnime}</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label" for="cfg-vision-tier">
+                {i18n.t.settings.visionDefaultTierLabel}
+              </label>
+              <select
+                id="cfg-vision-tier"
+                class="select"
+                bind:value={draft.vision_model_tier}
+              >
+                <option value="light">{i18n.t.studio.visionTierLight}</option>
+                <option value="medium">{i18n.t.studio.visionTierMedium}</option>
+                <option value="heavy">{i18n.t.studio.visionTierHeavy}</option>
+              </select>
+            </div>
+          </div>
+
+          <label class="check-row" for="cfg-auto-whisper">
+            <input
+              id="cfg-auto-whisper"
+              type="checkbox"
+              bind:checked={draft.auto_whisper_on_import}
+            />
+            <span>{i18n.t.settings.autoWhisperDefaultLabel}</span>
+          </label>
+          <p class="sub-note">{i18n.t.settings.autoWhisperDefaultHint}</p>
+
+          {#if downloadingVision && visionProgress}
+            <div class="dl-progress-box" role="status" aria-live="polite">
+              <div class="label-row">
+                <span class="mono dl-stage">
+                  {i18n.t.studio.visionDownloadingBtn} ({visionProgress.model_id})
+                </span>
+                <span class="mono dl-stage">
+                  {visionProgress.percent}%
+                  {#if visionProgress.total_mb > 0}
+                    ({visionProgress.downloaded_mb.toFixed(1)}/{visionProgress.total_mb.toFixed(0)} MB)
+                  {/if}
+                </span>
+              </div>
+              <div class="dl-track">
+                <div class="dl-fill" style={`width: ${visionProgress.percent}%;`}></div>
+              </div>
+            </div>
+          {/if}
+
+          <div class="oauth-btn-row">
+            {#if activeVisionReady}
+              <button type="button" class="btn btn-sm" disabled>
+                <Icon name="check" size={14} />
+                <span>{i18n.t.settings.visionPackReadyBtn}</span>
+              </button>
+            {:else}
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                onclick={() => void handleDownloadVisionPack()}
+                disabled={downloadingVision}
+              >
+                <span>
+                  {downloadingVision
+                    ? i18n.t.studio.visionDownloadingBtn
+                    : `${i18n.t.settings.visionDownloadPackBtn} (~${Math.max(1, Math.round(activeVisionMissingMb))} MB)`}
+                </span>
+              </button>
+            {/if}
+          </div>
+
+          {#if (visionStatus?.models ?? []).some((m) => m.installed)}
+            <div class="installed-models">
+              <span class="field-label">{i18n.t.settings.visionModelsHeading}</span>
+              {#each (visionStatus?.models ?? []).filter((m) => m.installed) as vm}
+                {@const isInPack = requiredVisionIds.includes(vm.id)}
+                <div class="installed-row">
+                  <div>
+                    <strong class="mono installed-name">{vm.id}</strong>
+                    <span class="tag {isInPack ? 'tag-accent' : 'tag-neutral'}">
+                      {vm.label} (~{vm.size_mb} MB)
+                    </span>
+                  </div>
+                  <div class="installed-actions">
+                    <button
+                      type="button"
+                      class="btn btn-sm {confirmDeleteVisionModel === vm.id ? 'btn-danger' : 'btn-ghost'}"
+                      disabled={deletingVisionModel === vm.id}
+                      onclick={() => void handleDeleteVisionModel(vm.id)}
+                    >
+                      {confirmDeleteVisionModel === vm.id
+                        ? i18n.t.studio.visionConfirmDeleteBtn
+                        : i18n.t.studio.visionDeleteModelBtn}
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            </div>
           {/if}
         </div>
       </section>
