@@ -1,0 +1,43 @@
+name: Feature Request
+description: Suggest a new capability or workflow improvement for KanalCast
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow Gap
+      description: What creator workflow problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how you envision this feature working in KanalCast.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Target Area
+      options:
+        - Studio & Auto-Clip
+        - Analytics & Heatmap
+        - Trend Radar
+        - Scheduling & Publishing Platforms
+        - AI & Whisper
+        - Settings & Security
+        - Headless CLI / Automation
+    validations:
+      required: false
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional Context
+      description: Any screenshots, examples, or references.
+    validations:
+      required: false

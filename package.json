@@ -6,6 +6,7 @@
     "dev:ui": "pnpm --filter @kanalcast/desktop dev",
     "build:ui": "pnpm --filter @kanalcast/desktop build",
     "check:ui": "pnpm --filter @kanalcast/desktop check",
+    "test:ui": "pnpm --filter @kanalcast/desktop test",
     "tauri:dev": "pnpm --filter @kanalcast/desktop tauri dev",
     "tauri:build": "pnpm --filter @kanalcast/desktop tauri build"
   }

@@ -12,6 +12,7 @@
   import Icon from '../components/Icon.svelte';
   import ModelPickerField from '../components/ModelPickerField.svelte';
   import { i18n, type Locale } from '../i18n/index.svelte';
+  import { isApiKeySecretName, llmSecretKeyForProvider, looksLikeUrl } from '../security';
   import { theme, type ThemeMode } from '../theme.svelte';
   import type {
     AppConfig,
@@ -425,30 +426,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
   let savedSecretSet = $derived(new Set(status?.saved_secret_keys ?? []));
   let savedSecretHints = $derived<Record<string, string>>(status?.saved_secret_hints ?? {});
-
-  function llmSecretKeyForProvider(provider: string | undefined): string {
-    switch ((provider ?? '').trim().toLowerCase()) {
-      case 'gemini':
-        return 'LLM_API_KEY_GEMINI';
-      case 'openai':
-        return 'LLM_API_KEY_OPENAI';
-      case 'openai_compatible':
-        return 'LLM_API_KEY_COMPATIBLE';
-      case 'anthropic':
-        return 'LLM_API_KEY_ANTHROPIC';
-      default:
-        return 'LLM_API_KEY';
-    }
-  }
-
-  function isApiKeySecretName(key: string): boolean {
-    return key.startsWith('LLM_API_KEY') || key === 'WHISPER_API_KEY';
-  }
-
-  function looksLikeUrl(val: string): boolean {
-    const lower = val.trim().toLowerCase();
-    return lower.startsWith('http://') || lower.startsWith('https://');
-  }
 
   let activeLlmSecretKey = $derived(llmSecretKeyForProvider(draft?.llm_provider));
 
