@@ -1,14 +1,9 @@
 <script lang="ts">
   import { i18n } from '../i18n/index.svelte';
+  import type { StudioTarget } from '../types';
   import Icon from './Icon.svelte';
 
-  export type StudioTarget =
-    | 'youtube'
-    | 'youtube_shorts'
-    | 'instagram'
-    | 'tiktok'
-    | 'facebook'
-    | 'threads';
+  export type { StudioTarget };
 
   interface Props {
     targets: readonly StudioTarget[];

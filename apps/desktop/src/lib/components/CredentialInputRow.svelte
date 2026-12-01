@@ -4,6 +4,7 @@
   import Icon from './Icon.svelte';
 
   const MASKED_SENTINEL = '\u2022'.repeat(24);
+  const AUTO_HIDE_MS = 20_000;
 
   interface Props {
     id: string;
@@ -54,6 +55,34 @@
   let revealed = $state(false);
   let revealing = $state(false);
   let revealedSavedValue = $state<string | null>(null);
+  let autoHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let mounted = true;
+
+  function clearAutoHideTimer() {
+    if (autoHideTimer) {
+      clearTimeout(autoHideTimer);
+      autoHideTimer = null;
+    }
+  }
+
+  function hideRevealedSaved() {
+    clearAutoHideTimer();
+    if (revealedSavedValue !== null) {
+      revealedSavedValue = null;
+      revealed = false;
+    }
+  }
+
+  function scheduleAutoHide() {
+    clearAutoHideTimer();
+    autoHideTimer = setTimeout(() => {
+      autoHideTimer = null;
+      if (mounted && revealedSavedValue !== null) {
+        revealedSavedValue = null;
+        revealed = false;
+      }
+    }, AUTO_HIDE_MS);
+  }
 
   let hasPendingValue = $derived(value.trim().length > 0);
   let pendingLooksLikeUrl = $derived(
@@ -88,21 +117,26 @@
   $effect(() => {
     void secretKeyId;
     if (!saved) {
+      clearAutoHideTimer();
       revealedSavedValue = null;
       if (!hasPendingValue) revealed = false;
     } else if (!hasPendingValue) {
+      clearAutoHideTimer();
       revealedSavedValue = null;
       revealed = false;
     }
   });
 
   onDestroy(() => {
+    mounted = false;
+    clearAutoHideTimer();
     revealed = false;
     revealedSavedValue = null;
   });
 
   async function handleToggleReveal() {
     if (revealed) {
+      clearAutoHideTimer();
       revealed = false;
       revealedSavedValue = null;
       return;
@@ -112,15 +146,20 @@
       return;
     }
     if (saved && onRevealSaved) {
+      const requestedKey = secretKeyId;
       revealing = true;
       try {
         const fetched = await onRevealSaved();
+        if (!mounted || requestedKey !== secretKeyId || hasPendingValue) {
+          return;
+        }
         if (fetched !== null && fetched.length > 0) {
           revealedSavedValue = fetched;
           revealed = true;
+          scheduleAutoHide();
         }
       } finally {
-        revealing = false;
+        if (mounted) revealing = false;
       }
     }
   }
@@ -128,12 +167,14 @@
   function handleInputChange(raw: string) {
     if (showingSavedMask || raw.includes('\u2022')) {
       const cleaned = raw.replace(/\u2022/g, '');
+      clearAutoHideTimer();
       revealedSavedValue = null;
       onInput(cleaned);
       return;
     }
     if (revealed && revealedSavedValue !== null) {
       if (raw === revealedSavedValue) return;
+      clearAutoHideTimer();
       revealedSavedValue = null;
       onInput(raw);
       return;
@@ -141,6 +182,8 @@
     onInput(raw);
   }
 </script>
+
+<svelte:window onblur={hideRevealedSaved} />
 
 <div class="secret-row">
   <div class="label-row">

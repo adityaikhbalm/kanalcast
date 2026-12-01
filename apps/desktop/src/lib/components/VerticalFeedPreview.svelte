@@ -15,7 +15,9 @@
     autoTrackEnabled: boolean;
     sampleSubtitleLine?: string;
     hookBannerText?: string;
+    embedded?: boolean;
     onOpenFolder?: (path: string) => void;
+    onUseForPublish?: () => void;
   }
 
   let {
@@ -29,10 +31,26 @@
     autoTrackEnabled,
     sampleSubtitleLine = '',
     hookBannerText = '',
+    embedded = false,
     onOpenFolder,
+    onUseForPublish,
   }: Props = $props();
 
   let showOverlay = $state(true);
+  let videoEl: HTMLVideoElement | null = $state(null);
+
+  export function pause() {
+    if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+  }
+
+  export function play() {
+    if (videoEl) {
+      videoEl.currentTime = 0;
+      void videoEl.play().catch(() => {});
+    }
+  }
 
   let videoUrl = $derived(mediaUrlFromPath(renderedClip?.output_path ?? null));
   let thumbUrl = $derived(mediaUrlFromPath(thumbPath));
@@ -48,7 +66,7 @@
   });
 </script>
 
-<section class="panel vprev-panel">
+<section class={embedded ? 'vprev-embedded' : 'panel vprev-panel'}>
   <div class="vprev-head">
     <div class="vprev-title-row">
       <h2 class="section-title">{i18n.t.studio.verticalPreviewHeading}</h2>
@@ -61,6 +79,12 @@
         <input type="checkbox" bind:checked={showOverlay} />
         <span>{i18n.t.studio.safeZoneToggle}</span>
       </label>
+      {#if renderedClip && onUseForPublish}
+        <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
+          <Icon name="send" size={13} />
+          <span>{i18n.t.studio.useClipForPublishBtn}</span>
+        </button>
+      {/if}
       {#if renderedClip && onOpenFolder}
         <button
           type="button"
@@ -74,18 +98,28 @@
     </div>
   </div>
 
-  <div class="vprev-layout">
-    <div class="phone-frame" aria-label={i18n.t.studio.verticalPreviewHeading}>
-      {#if videoUrl}
-        <video
-          src={videoUrl}
-          poster={thumbUrl ?? undefined}
-          controls
-          playsinline
-          class="phone-video"
-        >
-          <track kind="captions" />
-        </video>
+  {#if embedded && !videoUrl}
+    <div class="clip-empty-box">
+      <Icon name="film" size={22} />
+      <strong>{i18n.t.studio.clipPreviewEmptyTitle}</strong>
+      <p>{i18n.t.studio.clipPreviewEmptyBody}</p>
+    </div>
+  {:else}
+    <div class="vprev-layout">
+      <div class="phone-frame {embedded ? 'embedded-frame' : ''}" aria-label={i18n.t.studio.verticalPreviewHeading}>
+        {#if videoUrl}
+          <video
+            bind:this={videoEl}
+            src={videoUrl}
+            poster={thumbUrl ?? undefined}
+            controls
+            playsinline
+            width="180"
+            height="320"
+            class="phone-video"
+          >
+            <track kind="captions" />
+          </video>
       {:else if thumbUrl}
         <img src={thumbUrl} alt="Vertical preview" class="phone-img" width="180" height="320" />
       {:else}
@@ -174,15 +208,48 @@
           <span class="tag tag-neutral">BGM Ducking</span>
         {/if}
       </div>
+      </div>
     </div>
-  </div>
+  {/if}
 </section>
 
 <style>
-  .vprev-panel {
+  .vprev-panel,
+  .vprev-embedded {
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .clip-empty-box {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+    gap: 6px;
+    padding: 36px 20px;
+    border-radius: var(--radius-lg);
+    border: 1px dashed var(--border-strong);
+    background: var(--bg-inset);
+    color: var(--text-secondary);
+  }
+
+  .clip-empty-box strong {
+    color: var(--text);
+    font-size: 14px;
+  }
+
+  .clip-empty-box p {
+    margin: 0;
+    max-width: 44ch;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .phone-frame.embedded-frame {
+    width: 220px;
   }
 
   .vprev-head {

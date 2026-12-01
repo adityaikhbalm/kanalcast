@@ -12,7 +12,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const SAMPLE_W: usize = 240;
 const SAMPLE_H: usize = 135;
-const SAMPLE_FPS: f64 = 2.0;
+const SAMPLE_FPS: f64 = 4.0;
 
 #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
 fn new_command(bin: &str) -> Command {
@@ -24,11 +24,13 @@ fn new_command(bin: &str) -> Command {
     cmd
 }
 
-/// Analyzes a video clip `[start_sec, end_sec]` by sampling 2 fps RGB24 frames through FFmpeg
-/// and combining three lightweight computer-vision cues in pure Rust:
-/// 1. YCbCr skin-tone + local contrast face cluster detection (real human speakers)
-/// 2. Temporal frame-to-frame motion energy (active speaker & moving 3D/animated characters)
-/// 3. Horizontal edge saliency weighted toward upper-center rule-of-thirds (stationary foreground)
+/// Analyzes a video clip `[start_sec, end_sec]` by sampling 4 fps RGB24 frames through FFmpeg
+/// and combining five lightweight computer-vision cues in pure Rust:
+/// 1. Border-background foreground saliency (isolates characters in flat 2D/3D & night scenes)
+/// 2. Multi-illumination YCbCr skin/face cluster detection (real human & animated speakers)
+/// 3. Global-motion-compensated temporal motion energy (active speaker & moving subjects)
+/// 4. Spatial horizontal smoothing so cohesive faces/heads beat thin wall edges
+/// 5. Horizontal edge saliency weighted toward upper-center rule-of-thirds
 ///
 /// Produces a scene-cut-aware, deadband-stabilized, velocity-clamped trajectory suitable for
 /// smooth 9:16 vertical auto-reframing with zero external Python/OpenCV dependencies.
@@ -128,7 +130,66 @@ pub fn analyze_rgb_frames(
         let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
         let time_sec = (idx as f64) / fps.max(0.5);
 
+        // Quick strided pre-pass for scene lighting, global frame motion floor, and outer-border background colors.
+        let mut pre_r = 0.0_f64;
+        let mut pre_b = 0.0_f64;
+        let mut pre_luma = 0.0_f64;
+        let mut pre_diff = 0.0_f64;
+        let mut pre_cnt = 0usize;
+        for py in (2..h.saturating_sub(2)).step_by(4) {
+            let row_off = py * w * 3;
+            for px in (2..w.saturating_sub(2)).step_by(4) {
+                let p = row_off + px * 3;
+                let r = frame[p] as f64;
+                let g = frame[p + 1] as f64;
+                let b = frame[p + 2] as f64;
+                pre_r += r;
+                pre_b += b;
+                pre_luma += 0.299 * r + 0.587 * g + 0.114 * b;
+                if let Some(pf) = prev {
+                    pre_diff += ((r - pf[p] as f64).abs()
+                        + (g - pf[p + 1] as f64).abs()
+                        + (b - pf[p + 2] as f64).abs())
+                        / 3.0;
+                }
+                pre_cnt += 1;
+            }
+        }
+        let pre_div = pre_cnt.max(1) as f64;
+        let est_mean_r = pre_r / pre_div;
+        let est_mean_b = pre_b / pre_div;
+        let est_mean_luma = pre_luma / pre_div;
+        let est_mean_diff = pre_diff / pre_div;
+        let cool_lighting = est_mean_b > est_mean_r * 1.04 || est_mean_luma < 90.0;
+        let motion_floor = if prev.is_some() {
+            (est_mean_diff * 0.72).max(12.0)
+        } else {
+            12.0
+        };
+
+        let sample_rgb = |sx: usize, sy: usize| -> (f64, f64, f64) {
+            let cx = sx.min(w - 1);
+            let cy = sy.min(h - 1);
+            let p = (cy * w + cx) * 3;
+            (frame[p] as f64, frame[p + 1] as f64, frame[p + 2] as f64)
+        };
+        let border_x_l = 2.min(w - 1);
+        let border_x_r = w.saturating_sub(3).min(w - 1);
+        let border_y_t = 2.min(h - 1);
+        let bg_samples = [
+            sample_rgb(border_x_l, h / 5),
+            sample_rgb(border_x_l, h / 2),
+            sample_rgb(border_x_l, (h * 4) / 5),
+            sample_rgb(border_x_r, h / 5),
+            sample_rgb(border_x_r, h / 2),
+            sample_rgb(border_x_r, (h * 4) / 5),
+            sample_rgb(w / 3, border_y_t),
+            sample_rgb((w * 2) / 3, border_y_t),
+        ];
+
         let mut col_skin = vec![0.0_f64; w];
+        let mut col_skin_rows = vec![0usize; w];
+        let mut col_fg = vec![0.0_f64; w];
         let mut col_motion = vec![0.0_f64; w];
         let mut col_skin_motion = vec![0.0_f64; w];
         let mut col_edge = vec![0.0_f64; w];
@@ -139,6 +200,7 @@ pub fn analyze_rgb_frames(
         // Inspect rows from 4% to 88% height (avoids letterbox bars & lower thirds).
         let y_start = (h * 4) / 100;
         let y_end = ((h * 88) / 100).max(y_start + 1);
+        let band_h = (y_end - y_start).max(1) as f64;
 
         for y in y_start..y_end {
             // Faces & characters typically occupy the upper-middle 8%..68% vertical band.
@@ -166,18 +228,39 @@ pub fn analyze_rgb_frames(
                 let edge = (luma_r - luma_l).abs();
                 col_edge[x] += edge * face_y_weight;
 
-                // YCbCr skin-tone cluster with local detail boost (suppresses flat beige/wood walls).
+                // Foreground contrast against outer-border background palette (strong for 2D/3D animation & dark sets).
+                let mut min_bg_dist = f64::MAX;
+                for bg in &bg_samples {
+                    let d = ((r - bg.0).abs() + (g - bg.1).abs() + (b - bg.2).abs()) / 3.0;
+                    if d < min_bg_dist {
+                        min_bg_dist = d;
+                    }
+                }
+                if min_bg_dist > 14.0 {
+                    col_fg[x] += (min_bg_dist - 10.0) * face_y_weight;
+                }
+
+                // Multi-illumination YCbCr skin cluster (tolerates cool/night tint when scene is dim/blue).
                 let cb = 128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b;
                 let cr = 128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b;
-                let is_skin = luma > 42.0
-                    && luma < 240.0
-                    && (77.0..=127.0).contains(&cb)
-                    && (133.0..=173.0).contains(&cr)
+                let is_warm_skin = luma > 38.0
+                    && luma < 245.0
+                    && (75.0..=130.0).contains(&cb)
+                    && (132.0..=175.0).contains(&cr)
                     && r > g
-                    && (r - g) > 12.0;
+                    && (r - g) > 10.0;
+                let is_cool_skin = cool_lighting
+                    && luma > 36.0
+                    && luma < 235.0
+                    && (82.0..=132.0).contains(&cb)
+                    && (126.0..=165.0).contains(&cr)
+                    && r >= g * 0.92
+                    && (r + g) > b * 1.45;
+                let is_skin = is_warm_skin || is_cool_skin;
                 if is_skin {
-                    let texture_boost = 0.35 + (edge / 22.0).min(1.65);
+                    let texture_boost = 0.85 + (edge / 45.0).min(0.45);
                     col_skin[x] += face_y_weight * texture_boost;
+                    col_skin_rows[x] += 1;
                     total_skin_hits += 1;
                 }
 
@@ -187,8 +270,8 @@ pub fn analyze_rgb_frames(
                     let db = (b - prev_f[p + 2] as f64).abs();
                     let diff = (dr + dg + db) / 3.0;
                     total_diff += diff;
-                    if diff > 14.0 {
-                        col_motion[x] += diff * face_y_weight;
+                    if diff > motion_floor {
+                        col_motion[x] += (diff - motion_floor * 0.5) * face_y_weight;
                         // Active-speaker cue: talking head / mouth / gesture movement inside a face region.
                         if is_skin && (0.08..=0.72).contains(&y_norm) {
                             col_skin_motion[x] += diff * 1.8;
@@ -196,6 +279,13 @@ pub fn analyze_rgb_frames(
                         }
                     }
                 }
+            }
+        }
+
+        // Down-weight full-height warm walls/curtains spanning >72% vertically.
+        for x in 0..w {
+            if (col_skin_rows[x] as f64) > band_h * 0.72 {
+                col_skin[x] *= 0.25;
             }
         }
 
@@ -210,6 +300,7 @@ pub fn analyze_rgb_frames(
         normalize_profile(&mut col_skin);
         normalize_profile(&mut col_motion);
         normalize_profile(&mut col_skin_motion);
+        normalize_profile(&mut col_fg);
         normalize_profile(&mut col_edge);
 
         let skin_ratio = total_skin_hits as f64 / sampled_pixels;
@@ -221,14 +312,15 @@ pub fn analyze_rgb_frames(
         let has_active_speaker =
             has_face_signal && has_motion && (total_skin_motion_hits as f64 / sampled_pixels) > 0.0012;
 
-        let (w_skin, w_motion, w_active, w_edge) = match (has_active_speaker, has_face_signal, has_motion) {
-            // Active talking face overrides static warm backgrounds & idle co-hosts in 2-person podcasts.
-            (true, _, _) => (0.28, 0.17, 0.45, 0.10),
-            (false, true, true) => (0.50, 0.35, 0.0, 0.15),
-            (false, true, false) => (0.68, 0.0, 0.0, 0.32),
-            (false, false, true) => (0.0, 0.65, 0.0, 0.35),
-            (false, false, false) => (0.0, 0.0, 0.0, 1.0),
-        };
+        let (w_skin, w_active, w_motion, w_fg, w_edge) =
+            match (has_active_speaker, has_face_signal, has_motion) {
+                // Active talking face overrides static warm backgrounds & idle co-hosts in 2-person podcasts.
+                (true, _, _) => (0.25, 0.38, 0.15, 0.16, 0.06),
+                (false, true, true) => (0.40, 0.0, 0.28, 0.22, 0.10),
+                (false, true, false) => (0.48, 0.0, 0.0, 0.34, 0.18),
+                (false, false, true) => (0.0, 0.0, 0.48, 0.38, 0.14),
+                (false, false, false) => (0.0, 0.0, 0.0, 0.68, 0.32),
+            };
 
         let mut combined = vec![0.0_f64; w];
         for x in 0..w {
@@ -236,11 +328,13 @@ pub fn analyze_rgb_frames(
             let dist_center = ((x as f64 / w as f64) - 0.5).abs();
             let center_prior = 1.0 - dist_center * 0.14;
             combined[x] = (col_skin[x] * w_skin
-                + col_motion[x] * w_motion
                 + col_skin_motion[x] * w_active
+                + col_motion[x] * w_motion
+                + col_fg[x] * w_fg
                 + col_edge[x] * w_edge)
                 * center_prior;
         }
+        smooth_profile(&mut combined, 5);
 
         // Sliding 9:16 window search: find the horizontal crop window maximizing total saliency.
         let mut best_center_x = w as f64 * 0.5;
@@ -301,6 +395,28 @@ fn normalize_profile(v: &mut [f64]) {
     }
 }
 
+fn smooth_profile(v: &mut [f64], radius: usize) {
+    if v.len() < 3 || radius == 0 {
+        return;
+    }
+    let src = v.to_vec();
+    let n = src.len();
+    for (i, slot) in v.iter_mut().enumerate() {
+        let mut sum = 0.0_f64;
+        let mut w_sum = 0.0_f64;
+        let lo = i.saturating_sub(radius);
+        let hi = (i + radius).min(n - 1);
+        for (j, &val) in src.iter().enumerate().take(hi + 1).skip(lo) {
+            let weight = (radius + 1 - i.abs_diff(j)) as f64;
+            sum += val * weight;
+            w_sum += weight;
+        }
+        if w_sum > 0.0 {
+            *slot = sum / w_sum;
+        }
+    }
+}
+
 /// Applies shot-aware deadband stabilization + velocity-clamped EMA smoothing, then compresses
 /// collinear points so the FFmpeg crop expression stays fast and concise.
 fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKeyframe> {
@@ -352,11 +468,11 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
     }
 
     // Simplify trajectory while strictly preserving first, last, and scene-cut keyframes.
-    if smooth.len() <= 24 {
+    if smooth.len() <= 32 {
         return smooth;
     }
 
-    let mut out = Vec::with_capacity(28);
+    let mut out = Vec::with_capacity(48);
     out.push(smooth[0].clone());
     let mut last_kept = &smooth[0];
 
@@ -374,10 +490,10 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
         out.push(last.clone());
     }
 
-    // Cap total keyframes to 28 so FFmpeg expression nesting stays compact and ultra-fast.
-    if out.len() > 28 {
-        let step = (out.len() as f64 / 26.0).ceil() as usize;
-        let mut capped = Vec::with_capacity(28);
+    // Cap total keyframes to 48 so FFmpeg expression nesting stays compact and ultra-fast.
+    if out.len() > 48 {
+        let step = (out.len() as f64 / 46.0).ceil() as usize;
+        let mut capped = Vec::with_capacity(48);
         for (idx, kf) in out.iter().enumerate() {
             if idx == 0 || idx + 1 == out.len() || kf.scene_cut || idx % step.max(1) == 0 {
                 capped.push(kf.clone());
@@ -529,5 +645,62 @@ mod tests {
         assert!(expr.starts_with("clip("));
         assert!(expr.contains("if(lt(t\\,4.00)"));
         assert!(expr.ends_with("\\,0\\,1312)"));
+    }
+
+    #[test]
+    fn tracker_follows_cool_lit_flat_animated_character_via_foreground_saliency() {
+        // Dark blue night room backdrop with a wall clock near right edge and flat-shaded character moving on left->center.
+        let make_night_scene = |char_cx: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; SAMPLE_W * SAMPLE_H * 3];
+            for y in 0..SAMPLE_H {
+                for x in 0..SAMPLE_W {
+                    let p = (y * SAMPLE_W + x) * 3;
+                    buf[p] = 24;
+                    buf[p + 1] = 30;
+                    buf[p + 2] = 48;
+                }
+            }
+            // Faint circular wall clock near right edge (x = 195, y = 24)
+            for y in 18..30usize {
+                for x in 189..201usize {
+                    if (x == 195 || y == 24) && (x.abs_diff(195) + y.abs_diff(24) <= 6) {
+                        let p = (y * SAMPLE_W + x) * 3;
+                        buf[p] = 90;
+                        buf[p + 1] = 95;
+                        buf[p + 2] = 115;
+                    }
+                }
+            }
+            // Flat-shaded 2D animated character silhouette under dim night lighting at `char_cx`
+            for y in 30..95usize {
+                for x in char_cx.saturating_sub(18)..(char_cx + 18).min(SAMPLE_W) {
+                    let p = (y * SAMPLE_W + x) * 3;
+                    if y < 60 {
+                        // Cool-tinted character skin
+                        buf[p] = 165;
+                        buf[p + 1] = 148;
+                        buf[p + 2] = 140;
+                    } else {
+                        // Olive hoodie
+                        buf[p] = 96;
+                        buf[p + 1] = 104;
+                        buf[p + 2] = 86;
+                    }
+                }
+            }
+            buf
+        };
+
+        let f0 = make_night_scene(60);
+        let f1 = make_night_scene(78);
+        let f2 = make_night_scene(96);
+        let f3 = make_night_scene(114);
+        let refs: Vec<&[u8]> = vec![&f0, &f1, &f2, &f3];
+        let res = analyze_rgb_frames(&refs, SAMPLE_W, SAMPLE_H, 4.0);
+        assert_eq!(res.frames_analyzed, 4);
+        let first = res.keyframes.first().unwrap().center_x_norm;
+        let last = res.keyframes.last().unwrap().center_x_norm;
+        assert!(first < 0.42, "expected night character on left initially, got {first}");
+        assert!(last > first + 0.08, "expected tracker to follow animated character right: {first} -> {last}");
     }
 }

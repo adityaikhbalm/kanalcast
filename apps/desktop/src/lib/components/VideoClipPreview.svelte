@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
   import type { AudioPeak, FaceTrackKeyframe, VerticalCropMode } from '../types';
@@ -15,10 +16,15 @@
     trackKeyframes?: FaceTrackKeyframe[];
     audioPeaks?: AudioPeak[];
     trackingBusy?: boolean;
+    isActive?: boolean;
+    showFramingControls?: boolean;
+    manualFocusCount?: number;
     onRangeChange: (start: number, end: number) => void;
     onCropChange: (mode: VerticalCropMode, offset: number) => void;
     onToggleAutoTrack?: (enabled: boolean) => void;
     onAnalyzeTrack?: () => void;
+    onManualFocusClick?: (clipRelSec: number, centerXNorm: number) => void;
+    onResetManualFocus?: () => void;
     onCaptureFrame?: (timestampSec: number) => void;
     onPickVideo?: () => void;
     onPickFolder?: () => void;
@@ -35,10 +41,15 @@
     trackKeyframes = [],
     audioPeaks = [],
     trackingBusy = false,
+    isActive = true,
+    showFramingControls = true,
+    manualFocusCount = 0,
     onRangeChange,
     onCropChange,
     onToggleAutoTrack,
     onAnalyzeTrack,
+    onManualFocusClick,
+    onResetManualFocus,
     onCaptureFrame,
     onPickVideo,
     onPickFolder,
@@ -47,6 +58,10 @@
   let videoEl: HTMLVideoElement | null = $state(null);
   let currentTime = $state(0);
   let showSafeZone = $state(true);
+  let isPlaying = $state(false);
+  let segmentPlayEnd = $state<number | null>(null);
+  let pendingPlayRange: { start: number; end: number } | null = null;
+  let rafId: number | null = null;
 
   let videoSrc = $derived(mediaUrlFromPath(videoPath));
   let safeDuration = $derived(Math.max(1, durationSec || 60));
@@ -86,14 +101,106 @@
   $effect(() => {
     void videoPath;
     currentTime = 0;
+    segmentPlayEnd = null;
+    pendingPlayRange = null;
+    stopRafLoop();
   });
 
-  function seekTo(sec: number) {
+  $effect(() => {
+    if (!isActive) {
+      pause();
+    }
+  });
+
+  onDestroy(() => {
+    stopRafLoop();
+  });
+
+  function stopRafLoop() {
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  }
+
+  function tickRaf() {
+    if (!videoEl) {
+      rafId = null;
+      return;
+    }
+    currentTime = videoEl.currentTime;
+    if (segmentPlayEnd !== null && currentTime >= segmentPlayEnd) {
+      videoEl.pause();
+      segmentPlayEnd = null;
+      isPlaying = false;
+      rafId = null;
+      return;
+    }
+    if (!videoEl.paused && !videoEl.ended) {
+      rafId = requestAnimationFrame(tickRaf);
+    } else {
+      rafId = null;
+    }
+  }
+
+  function startRafLoop() {
+    stopRafLoop();
+    rafId = requestAnimationFrame(tickRaf);
+  }
+
+  export function seekTo(sec: number) {
     const clamped = Math.max(0, Math.min(sec, safeDuration));
     currentTime = clamped;
+    segmentPlayEnd = null;
     if (videoEl) {
       videoEl.currentTime = clamped;
     }
+  }
+
+  export function playSegment(start: number, end: number) {
+    const clampedStart = Math.max(0, Math.min(start, safeDuration));
+    const clampedEnd = Math.max(clampedStart + 0.5, Math.min(end, safeDuration));
+    currentTime = clampedStart;
+    segmentPlayEnd = clampedEnd;
+    if (!videoEl) return;
+    if (videoEl.readyState < 1) {
+      pendingPlayRange = { start: clampedStart, end: clampedEnd };
+      return;
+    }
+    pendingPlayRange = null;
+    videoEl.currentTime = clampedStart;
+    void videoEl.play().catch(() => {});
+  }
+
+  export function pause() {
+    segmentPlayEnd = null;
+    pendingPlayRange = null;
+    isPlaying = false;
+    stopRafLoop();
+    if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+  }
+
+  function handleLoadedMetadata() {
+    if (pendingPlayRange && videoEl) {
+      const { start, end } = pendingPlayRange;
+      pendingPlayRange = null;
+      segmentPlayEnd = end;
+      currentTime = start;
+      videoEl.currentTime = start;
+      void videoEl.play().catch(() => {});
+    }
+  }
+
+  function handleStageFocusClick(e: MouseEvent) {
+    if (!autoTrackFace || !onManualFocusClick) return;
+    const el = e.currentTarget as HTMLButtonElement;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const centerNorm = Math.max(0.16, Math.min(0.84, (e.clientX - rect.left) / rect.width));
+    const relSec = Math.max(0, currentTime - startSec);
+    onManualFocusClick(relSec, centerNorm);
   }
 
   function handleStartInput(raw: string) {
@@ -141,15 +248,46 @@
         bind:this={videoEl}
         src={videoSrc}
         controls
+        playsinline
         width="1280"
         height="720"
         class="video-el"
+        onloadedmetadata={handleLoadedMetadata}
+        onplay={() => {
+          isPlaying = true;
+          startRafLoop();
+        }}
+        onpause={() => {
+          isPlaying = false;
+          stopRafLoop();
+        }}
+        onended={() => {
+          isPlaying = false;
+          segmentPlayEnd = null;
+          stopRafLoop();
+        }}
         ontimeupdate={() => {
-          if (videoEl) currentTime = videoEl.currentTime;
+          if (videoEl) {
+            currentTime = videoEl.currentTime;
+            if (segmentPlayEnd !== null && currentTime >= segmentPlayEnd) {
+              videoEl.pause();
+              segmentPlayEnd = null;
+            }
+          }
         }}
       >
         <track kind="captions" />
       </video>
+
+      {#if autoTrackFace && onManualFocusClick}
+        <button
+          type="button"
+          class="focus-click-layer"
+          aria-label={i18n.t.studio.autoTrackClickFocusHint}
+          title={i18n.t.studio.autoTrackClickFocusHint}
+          onclick={handleStageFocusClick}
+        ></button>
+      {/if}
 
       {#if cropMode === 'crop' || autoTrackFace}
         <div
@@ -157,7 +295,12 @@
           style={`left: ${cropBoxLeftPct.toFixed(2)}%; width: 31.64%;`}
           aria-label="9:16 vertical crop frame"
         >
-          <span class="crop-tag mono">{autoTrackFace ? '9:16 AUTO-TRACK' : '9:16 CROP'}</span>
+          <span class="crop-tag mono">
+            {autoTrackFace ? (isPlaying ? '9:16 TRACKING LIVE' : '9:16 AUTO-TRACK') : '9:16 CROP'}
+          </span>
+          {#if autoTrackFace}
+            <span class="crop-crosshair" aria-hidden="true"></span>
+          {/if}
           {#if showSafeZone}
             <div class="safe-top">{i18n.t.studio.safeTop}</div>
             <div class="safe-right">{i18n.t.studio.safeRight}</div>
@@ -208,6 +351,9 @@
       <span>{formatDuration(startSec)}</span>
       <span class="timeline-center">
         {i18n.t.studio.clipDuration}: <strong>{clipLength.toFixed(1)}s</strong>
+        {#if segmentPlayEnd !== null && isPlaying}
+          <span class="seg-live-pill">· {i18n.t.studio.playingSegmentBadge}</span>
+        {/if}
       </span>
       <span>{formatDuration(endSec)} / {formatDuration(safeDuration)}</span>
     </div>
@@ -271,113 +417,122 @@
       </div>
     </div>
 
-    <div class="framing-grid">
-      <div class="framing-mode">
-        <label class="field-label" for="crop-mode">{i18n.t.studio.verticalModeLabel}</label>
-        <select
-          id="crop-mode"
-          class="select"
-          value={cropMode}
-          onchange={(e) =>
-            onCropChange((e.currentTarget.value as VerticalCropMode) || 'pad_blur', cropXOffset)}
-        >
-          <option value="pad_blur">{i18n.t.studio.modePadBlur}</option>
-          <option value="pad_solid">{i18n.t.studio.modePadSolid}</option>
-          <option value="crop">{i18n.t.studio.modeCrop}</option>
-          <option value="split_top_face">{i18n.t.studio.modeSplitTopFace}</option>
-          <option value="split_top_screen">{i18n.t.studio.modeSplitTopScreen}</option>
-        </select>
-      </div>
+    {#if showFramingControls}
+      <div class="framing-grid">
+        <div class="framing-mode">
+          <label class="field-label" for="crop-mode">{i18n.t.studio.verticalModeLabel}</label>
+          <select
+            id="crop-mode"
+            class="select"
+            value={cropMode}
+            onchange={(e) =>
+              onCropChange((e.currentTarget.value as VerticalCropMode) || 'pad_blur', cropXOffset)}
+          >
+            <option value="pad_blur">{i18n.t.studio.modePadBlur}</option>
+            <option value="pad_solid">{i18n.t.studio.modePadSolid}</option>
+            <option value="crop">{i18n.t.studio.modeCrop}</option>
+            <option value="split_top_face">{i18n.t.studio.modeSplitTopFace}</option>
+            <option value="split_top_screen">{i18n.t.studio.modeSplitTopScreen}</option>
+          </select>
+        </div>
 
-      <div class="framing-pan">
-        <div class="pan-head">
-          <label class="field-label" for="pan-x">{i18n.t.studio.panHorizontal}</label>
-          <span class="mono pan-val">
-            {autoTrackFace ? 'AUTO' : `${Math.round(cropXOffset * 100)}%`}
-          </span>
-        </div>
-        <div class="range-wrap">
-          <input
-            id="pan-x"
-            class="studio-range"
-            type="range"
-            min="-1"
-            max="1"
-            step="0.05"
-            disabled={cropMode !== 'crop' || autoTrackFace}
-            value={cropXOffset}
-            oninput={(e) => onCropChange(cropMode, parseFloat(e.currentTarget.value))}
-          />
-        </div>
-      </div>
-
-      <div class="range-inputs">
-        <div>
-          <label class="field-label nowrap" for="start-sec">
-            {i18n.t.studio.inSeconds} · <span class="mono">{formatDuration(startSec)}</span>
-          </label>
-          <input
-            id="start-sec"
-            class="input mono"
-            type="number"
-            min="0"
-            max={safeDuration}
-            step="0.5"
-            value={startSec}
-            onchange={(e) => handleStartInput(e.currentTarget.value)}
-          />
-        </div>
-        <div>
-          <label class="field-label nowrap" for="end-sec">
-            {i18n.t.studio.outSeconds} · <span class="mono">{formatDuration(endSec)}</span>
-          </label>
-          <input
-            id="end-sec"
-            class="input mono"
-            type="number"
-            min="1"
-            max={safeDuration}
-            step="0.5"
-            value={endSec}
-            onchange={(e) => handleEndInput(e.currentTarget.value)}
-          />
-        </div>
-      </div>
-    </div>
-
-    {#if onToggleAutoTrack}
-      <div class="track-bar {autoTrackFace ? 'active' : ''}">
-        <div class="track-left">
-          <label class="studio-check track-check">
-            <input
-              type="checkbox"
-              checked={autoTrackFace}
-              onchange={(e) => onToggleAutoTrack(e.currentTarget.checked)}
-            />
-            <Icon name="target" size={14} />
-            <span><strong>{i18n.t.studio.autoTrackLabel}</strong></span>
-          </label>
-          <span class="track-hint">{i18n.t.studio.autoTrackHint}</span>
-        </div>
-        {#if autoTrackFace && onAnalyzeTrack}
-          <div class="track-right">
-            {#if trackKeyframes.length > 0}
-              <span class="tag tag-accent mono">{trackKeyframes.length} kf</span>
-            {/if}
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={!videoSrc || trackingBusy}
-              onclick={onAnalyzeTrack}
-            >
-              <Icon name="target" size={13} />
-              <span>
-                {trackingBusy ? i18n.t.studio.previewTrackingBtn : i18n.t.studio.previewTrackBtn}
-              </span>
-            </button>
+        <div class="framing-pan">
+          <div class="pan-head">
+            <label class="field-label" for="pan-x">{i18n.t.studio.panHorizontal}</label>
+            <span class="mono pan-val">
+              {autoTrackFace ? 'AUTO' : `${Math.round(cropXOffset * 100)}%`}
+            </span>
           </div>
-        {/if}
+          <div class="range-wrap">
+            <input
+              id="pan-x"
+              class="studio-range"
+              type="range"
+              min="-1"
+              max="1"
+              step="0.05"
+              disabled={cropMode !== 'crop' || autoTrackFace}
+              value={cropXOffset}
+              oninput={(e) => onCropChange(cropMode, parseFloat(e.currentTarget.value))}
+            />
+          </div>
+        </div>
+
+        <div class="range-inputs">
+          <div>
+            <label class="field-label nowrap" for="start-sec">
+              {i18n.t.studio.inSeconds} · <span class="mono">{formatDuration(startSec)}</span>
+            </label>
+            <input
+              id="start-sec"
+              class="input mono"
+              type="number"
+              min="0"
+              max={safeDuration}
+              step="0.5"
+              value={startSec}
+              onchange={(e) => handleStartInput(e.currentTarget.value)}
+            />
+          </div>
+          <div>
+            <label class="field-label nowrap" for="end-sec">
+              {i18n.t.studio.outSeconds} · <span class="mono">{formatDuration(endSec)}</span>
+            </label>
+            <input
+              id="end-sec"
+              class="input mono"
+              type="number"
+              min="1"
+              max={safeDuration}
+              step="0.5"
+              value={endSec}
+              onchange={(e) => handleEndInput(e.currentTarget.value)}
+            />
+          </div>
+        </div>
       </div>
+
+      {#if onToggleAutoTrack}
+        <div class="track-bar {autoTrackFace ? 'active' : ''}">
+          <div class="track-left">
+            <label class="studio-check track-check">
+              <input
+                type="checkbox"
+                checked={autoTrackFace}
+                onchange={(e) => onToggleAutoTrack(e.currentTarget.checked)}
+              />
+              <Icon name="target" size={14} />
+              <span><strong>{i18n.t.studio.autoTrackLabel}</strong></span>
+            </label>
+            <span class="track-hint">
+              {autoTrackFace ? i18n.t.studio.autoTrackClickFocusHint : i18n.t.studio.autoTrackHint}
+            </span>
+          </div>
+          {#if autoTrackFace && onAnalyzeTrack}
+            <div class="track-right">
+              {#if manualFocusCount > 0 && onResetManualFocus}
+                <button type="button" class="btn btn-sm" onclick={onResetManualFocus}>
+                  {i18n.t.studio.autoTrackResetManualBtn} ({manualFocusCount})
+                </button>
+              {/if}
+              {#if trackKeyframes.length > 0}
+                <span class="tag tag-accent mono">{trackKeyframes.length} kf</span>
+              {/if}
+              <button
+                type="button"
+                class="btn btn-sm"
+                disabled={!videoSrc || trackingBusy}
+                onclick={onAnalyzeTrack}
+              >
+                <Icon name="target" size={13} />
+                <span>
+                  {trackingBusy ? i18n.t.studio.previewTrackingBtn : i18n.t.studio.previewTrackBtn}
+                </span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      {/if}
     {/if}
   </div>
 </div>
@@ -413,6 +568,36 @@
     border: 2px solid var(--accent);
     box-shadow: 0 0 0 9999px rgba(8, 10, 14, 0.62);
     pointer-events: none;
+  }
+
+  .focus-click-layer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    bottom: 54px;
+    border: none;
+    padding: 0;
+    background: transparent;
+    cursor: crosshair;
+    z-index: 2;
+  }
+
+  .crop-crosshair {
+    position: absolute;
+    left: 50%;
+    top: 38%;
+    width: 18px;
+    height: 18px;
+    transform: translate(-50%, -50%);
+    border-radius: 50%;
+    border: 2px solid var(--accent);
+    background: rgba(92, 164, 246, 0.18);
+  }
+
+  .seg-live-pill {
+    color: var(--accent);
+    font-weight: 700;
   }
 
   .crop-tag {

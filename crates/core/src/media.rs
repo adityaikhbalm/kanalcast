@@ -602,29 +602,57 @@ impl MediaEngine {
         let tracked_keyframes: Option<Vec<FaceTrackKeyframe>> = if preset.auto_track_face
             && matches!(preset.crop_mode, VerticalCropMode::Crop)
         {
-            on_progress(RenderProgressEvent {
-                clip_label: clip_label.clone(),
-                percent: 12,
-                out_time_sec: 0.0,
-                total_sec: effective_duration,
-                speed: String::new(),
-                stage: "face_track".into(),
-            });
-            match analyze_subject_trajectory(
-                &self.ffmpeg_bin,
-                input_path,
-                preset.start_sec,
-                preset.end_sec,
-            ) {
-                Ok(res) if !res.keyframes.is_empty() => {
-                    let kfs = if let Some(ref rm) = remapper_opt {
-                        remap_keyframes(&res.keyframes, rm)
-                    } else {
-                        res.keyframes
-                    };
-                    Some(kfs)
+            let custom_clean: Option<Vec<FaceTrackKeyframe>> = preset
+                .custom_track_keyframes
+                .as_ref()
+                .map(|custom| {
+                    let mut clean: Vec<FaceTrackKeyframe> = custom
+                        .iter()
+                        .filter(|kf| kf.time_sec.is_finite() && kf.center_x_norm.is_finite())
+                        .map(|kf| FaceTrackKeyframe {
+                            time_sec: kf.time_sec.max(0.0),
+                            center_x_norm: kf.center_x_norm.clamp(0.16, 0.84),
+                            confidence: kf.confidence.clamp(0.0, 1.0),
+                            scene_cut: kf.scene_cut,
+                        })
+                        .collect();
+                    clean.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+                    clean
+                })
+                .filter(|c| !c.is_empty());
+
+            if let Some(clean) = custom_clean {
+                let kfs = if let Some(ref rm) = remapper_opt {
+                    remap_keyframes(&clean, rm)
+                } else {
+                    clean
+                };
+                Some(kfs)
+            } else {
+                on_progress(RenderProgressEvent {
+                    clip_label: clip_label.clone(),
+                    percent: 12,
+                    out_time_sec: 0.0,
+                    total_sec: effective_duration,
+                    speed: String::new(),
+                    stage: "face_track".into(),
+                });
+                match analyze_subject_trajectory(
+                    &self.ffmpeg_bin,
+                    input_path,
+                    preset.start_sec,
+                    preset.end_sec,
+                ) {
+                    Ok(res) if !res.keyframes.is_empty() => {
+                        let kfs = if let Some(ref rm) = remapper_opt {
+                            remap_keyframes(&res.keyframes, rm)
+                        } else {
+                            res.keyframes
+                        };
+                        Some(kfs)
+                    }
+                    _ => None,
                 }
-                _ => None,
             }
         } else {
             None

@@ -316,6 +316,9 @@ pub struct ClipPreset {
     /// Preferred video encoder: `"auto"` | `"cpu"` | `"nvenc"` | `"qsv"` | `"amf"`.
     #[serde(default = "default_hw_encoder")]
     pub hw_encoder: String,
+    /// Optional pre-analyzed or user-adjusted 9:16 Auto-Track keyframes (clip-relative seconds).
+    #[serde(default)]
+    pub custom_track_keyframes: Option<Vec<FaceTrackKeyframe>>,
 }
 
 impl Default for ClipPreset {
@@ -356,6 +359,7 @@ impl Default for ClipPreset {
             split_face_zoom: default_split_face_zoom(),
             output_fps: default_output_fps(),
             hw_encoder: default_hw_encoder(),
+            custom_track_keyframes: None,
         }
     }
 }
@@ -426,6 +430,9 @@ pub struct SeoPackage {
     pub threads_post: String,
     pub hashtags: Vec<String>,
     pub srt_subtitles: String,
+    /// Optional timestamped YouTube chapters generated/refined from the video transcript.
+    #[serde(default)]
+    pub chapters: Option<Vec<ChapterMarker>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -50,6 +50,8 @@
   let vaultRevealed = $state(false);
   let vaultRevealing = $state(false);
   let vaultRevealedSavedValue = $state<string | null>(null);
+  let vaultAutoHideTimer: ReturnType<typeof setTimeout> | null = null;
+  let settingsMounted = true;
   let queueKeyRevealSeq = $state(0);
   let ytCatCustomMode = $state(false);
   let savingConfig = $state(false);
@@ -285,9 +287,16 @@ gh secret set KANALCAST_QUEUE_KEY`;
   });
 
   onDestroy(() => {
+    settingsMounted = false;
     unlistenWhisper?.();
+    if (vaultAutoHideTimer) {
+      clearTimeout(vaultAutoHideTimer);
+      vaultAutoHideTimer = null;
+    }
     vaultRevealed = false;
     vaultRevealedSavedValue = null;
+    secretValue = '';
+    inlineSecrets = {};
     if (copiedGhTimer) clearTimeout(copiedGhTimer);
     if (copiedUriTimer) clearTimeout(copiedUriTimer);
   });
@@ -471,7 +480,23 @@ gh secret set KANALCAST_QUEUE_KEY`;
     }
   }
 
+  function clearVaultAutoHideTimer() {
+    if (vaultAutoHideTimer) {
+      clearTimeout(vaultAutoHideTimer);
+      vaultAutoHideTimer = null;
+    }
+  }
+
+  function hideVaultReveal() {
+    clearVaultAutoHideTimer();
+    if (vaultRevealedSavedValue !== null) {
+      vaultRevealed = false;
+      vaultRevealedSavedValue = null;
+    }
+  }
+
   let vaultKeySaved = $derived(isSecretSaved(secretKey));
+  let vaultCanRevealSaved = $derived(isApiKeySecretName(secretKey));
   let vaultShowingMask = $derived(
     vaultKeySaved && secretValue.trim().length === 0 && !vaultRevealed,
   );
@@ -487,12 +512,15 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
   $effect(() => {
     void secretKey;
+    void activeSubTab;
+    clearVaultAutoHideTimer();
     vaultRevealed = false;
     vaultRevealedSavedValue = null;
   });
 
   async function toggleVaultReveal() {
     if (vaultRevealed) {
+      clearVaultAutoHideTimer();
       vaultRevealed = false;
       vaultRevealedSavedValue = null;
       return;
@@ -501,16 +529,28 @@ gh secret set KANALCAST_QUEUE_KEY`;
       vaultRevealed = true;
       return;
     }
-    if (vaultKeySaved) {
+    if (vaultKeySaved && vaultCanRevealSaved) {
+      const requestedKey = secretKey;
       vaultRevealing = true;
       try {
-        const fetched = await revealSavedSecret(secretKey);
+        const fetched = await revealSavedSecret(requestedKey);
+        if (!settingsMounted || requestedKey !== secretKey || secretValue.trim().length > 0) {
+          return;
+        }
         if (fetched !== null && fetched.length > 0) {
           vaultRevealedSavedValue = fetched;
           vaultRevealed = true;
+          clearVaultAutoHideTimer();
+          vaultAutoHideTimer = setTimeout(() => {
+            vaultAutoHideTimer = null;
+            if (settingsMounted && vaultRevealedSavedValue !== null) {
+              vaultRevealed = false;
+              vaultRevealedSavedValue = null;
+            }
+          }, 20_000);
         }
       } finally {
-        vaultRevealing = false;
+        if (settingsMounted) vaultRevealing = false;
       }
     }
   }
@@ -553,11 +593,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
         ? fetchedLlmModels
         : (defaultModelsByProvider[draft?.llm_provider ?? 'gemini'] ?? []);
     const q = (draft?.llm_model ?? '').trim().toLowerCase();
-    if (!q || fetchedLlmModels.includes(draft?.llm_model ?? '')) {
-      return base.slice(0, 60);
+    if (!q || base.includes(draft?.llm_model ?? '')) {
+      return base;
     }
     const filtered = base.filter((m) => m.toLowerCase().includes(q));
-    return (filtered.length > 0 ? filtered : base).slice(0, 60);
+    return filtered.length > 0 ? filtered : base;
   });
 
   let selectedOfflineModelInfo = $derived.by(() => {
@@ -591,9 +631,9 @@ gh secret set KANALCAST_QUEUE_KEY`;
         ? fetchedWhisperModels
         : ['whisper-large-v3-turbo', 'whisper-large-v3', 'whisper-1', 'gpt-4o-mini-transcribe'];
     const q = (draft?.whisper_model ?? '').trim().toLowerCase();
-    if (!q || base.includes(draft?.whisper_model ?? '')) return base.slice(0, 40);
+    if (!q || base.includes(draft?.whisper_model ?? '')) return base;
     const filtered = base.filter((m) => m.toLowerCase().includes(q));
-    return (filtered.length > 0 ? filtered : base).slice(0, 40);
+    return filtered.length > 0 ? filtered : base;
   });
 
   function isSecretSaved(key: string): boolean {
@@ -732,12 +772,16 @@ gh secret set KANALCAST_QUEUE_KEY`;
     if (!draft || !lastSyncedConfig) return false;
     const isCompat = draft.llm_provider.trim().toLowerCase() === 'openai_compatible';
     const wasCompat = lastSyncedConfig.llm_provider.trim().toLowerCase() === 'openai_compatible';
+    const hasNewKey = (inlineSecrets[activeLlmSecretKey] ?? '').trim().length > 0;
+    if (hasNewKey || llmIsLocal) return false;
+    if (isCompat && !wasCompat && !savedSecretSet.has('LLM_API_KEY_COMPATIBLE') && savedSecretSet.has('LLM_API_KEY')) {
+      return true;
+    }
     if (!isCompat || !wasCompat) return false;
     const baseChanged =
       (draft.llm_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase() !==
       (lastSyncedConfig.llm_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase();
-    const hasNewKey = (inlineSecrets[activeLlmSecretKey] ?? '').trim().length > 0;
-    return baseChanged && !hasNewKey && !llmIsLocal && isActiveLlmKeySaved;
+    return baseChanged && isActiveLlmKeySaved;
   }
 
   async function handleFetchLlmModels() {
@@ -1118,6 +1162,8 @@ gh secret set KANALCAST_QUEUE_KEY`;
   ];
 </script>
 
+<svelte:window onblur={hideVaultReveal} />
+
 <div class="settings view-enter">
   <header class="page-head">
     <div>
@@ -1246,7 +1292,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
                   saved={isSecretSaved(sk)}
                   savedHint={savedSecretHints[sk] ?? null}
                   saving={savingSecretKey === sk}
-                  onRevealSaved={() => revealSavedSecret(sk)}
                   onInput={(v) => (inlineSecrets = { ...inlineSecrets, [sk]: v })}
                   onSave={() => void saveNamedSecret(sk, inlineSecrets[sk] ?? '')}
                 />
@@ -1322,7 +1367,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
                   saved={isSecretSaved(sk)}
                   savedHint={savedSecretHints[sk] ?? null}
                   saving={savingSecretKey === sk}
-                  onRevealSaved={() => revealSavedSecret(sk)}
                   onInput={(v) => (inlineSecrets = { ...inlineSecrets, [sk]: v })}
                   onSave={() => void saveNamedSecret(sk, inlineSecrets[sk] ?? '')}
                 />
@@ -1435,6 +1479,10 @@ gh secret set KANALCAST_QUEUE_KEY`;
               <input
                 id="oauth-manual-code"
                 class="input mono"
+                autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck={false}
                 bind:value={manualCodeInput}
                 placeholder={i18n.t.settings.oauthStep2Placeholder}
               />
@@ -1927,7 +1975,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
               fetchedCount={fetchedWhisperModels.length}
               fetching={fetchingWhisperModels}
               fetchLabel={i18n.t.settings.whisperFetchModelsBtn}
-              maxVisible={10}
               onValueChange={(val) => {
                 if (draft) {
                   draft.whisper_model = val;
@@ -2211,7 +2258,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
                       : undefined}
                     onExtraAction={sk === 'KANALCAST_QUEUE_KEY' ? generateRandomQueueKey : undefined}
                     revealSeq={sk === 'KANALCAST_QUEUE_KEY' ? queueKeyRevealSeq : 0}
-                    onRevealSaved={() => revealSavedSecret(sk)}
                     onInput={(v) => (inlineSecrets = { ...inlineSecrets, [sk]: v })}
                     onSave={() => void saveNamedSecret(sk, inlineSecrets[sk] ?? '')}
                   />
@@ -2244,6 +2290,8 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 class="input mono"
                 type={vaultRevealed ? 'text' : 'password'}
                 autocomplete="new-password"
+                autocapitalize="off"
+                autocorrect="off"
                 spellcheck={false}
                 value={vaultDisplayValue}
                 onfocus={(e) => {
@@ -2252,10 +2300,12 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 oninput={(e) => {
                   const raw = e.currentTarget.value;
                   if (vaultShowingMask || raw.includes('\u2022')) {
+                    clearVaultAutoHideTimer();
                     vaultRevealedSavedValue = null;
                     secretValue = raw.replace(/\u2022/g, '');
                   } else if (vaultRevealed && vaultRevealedSavedValue !== null) {
                     if (raw === vaultRevealedSavedValue) return;
+                    clearVaultAutoHideTimer();
                     vaultRevealedSavedValue = null;
                     secretValue = raw;
                   } else {
@@ -2267,7 +2317,12 @@ gh secret set KANALCAST_QUEUE_KEY`;
               <button
                 type="button"
                 class="btn btn-sm"
-                disabled={vaultRevealing || (!vaultKeySaved && !secretValue.trim())}
+                disabled={vaultRevealing || (!(vaultKeySaved && vaultCanRevealSaved) && !secretValue.trim())}
+                title={vaultRevealed
+                  ? i18n.t.settings.hideSecretAria
+                  : secretValue.trim() || (vaultKeySaved && vaultCanRevealSaved)
+                    ? i18n.t.settings.showSecretAria
+                    : i18n.t.settings.secretVaultLockedTooltip}
                 aria-label={vaultRevealed
                   ? i18n.t.settings.hideSecretAria
                   : i18n.t.settings.showSecretAria}

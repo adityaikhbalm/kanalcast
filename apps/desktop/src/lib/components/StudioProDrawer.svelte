@@ -37,6 +37,7 @@
     hwEncoder: string;
     encoderCaps: EncoderCapabilities | null;
     subtitleEditorOpen: boolean;
+    mode?: 'all' | 'subtitles' | 'audio_brand_export';
     onToggleSubtitleEditor: () => void;
     onPickBgm: () => void;
     onPickWatermark: () => void;
@@ -74,12 +75,20 @@
     hwEncoder = $bindable(),
     encoderCaps,
     subtitleEditorOpen,
+    mode = 'all',
     onToggleSubtitleEditor,
     onPickBgm,
     onPickWatermark,
   }: Props = $props();
 
   let activeTab = $state<ProTab>('subtitle');
+  let effectiveTab = $derived<ProTab>(
+    mode === 'subtitles'
+      ? 'subtitle'
+      : mode === 'audio_brand_export' && activeTab === 'subtitle'
+        ? 'audio'
+        : activeTab,
+  );
   let isSplitMode = $derived(cropMode === 'split_top_face' || cropMode === 'split_top_screen');
 
   function applySplitPreset(x: number, y: number, zoom: number) {
@@ -89,56 +98,60 @@
   }
 </script>
 
-<div class="pro-box">
-  <div class="pro-head">
-    <div class="pro-tabs" role="tablist" aria-label={i18n.t.studio.proToolsTitle}>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'subtitle'}
-        class="pro-tab {activeTab === 'subtitle' ? 'active' : ''}"
-        onclick={() => (activeTab = 'subtitle')}
-      >
-        {i18n.t.studio.proTabSubtitle}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'audio'}
-        class="pro-tab {activeTab === 'audio' ? 'active' : ''}"
-        onclick={() => (activeTab = 'audio')}
-      >
-        {i18n.t.studio.proTabAudio}
-        {#if removeSilence || voiceEnhance || bgmPath.trim()}
-          <span class="tab-dot" aria-hidden="true"></span>
+<div class="pro-box {mode !== 'all' ? 'embedded' : ''}">
+  {#if mode !== 'subtitles'}
+    <div class="pro-head">
+      <div class="pro-tabs" role="tablist" aria-label={i18n.t.studio.proToolsTitle}>
+        {#if mode === 'all'}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={effectiveTab === 'subtitle'}
+            class="pro-tab {effectiveTab === 'subtitle' ? 'active' : ''}"
+            onclick={() => (activeTab = 'subtitle')}
+          >
+            {i18n.t.studio.proTabSubtitle}
+          </button>
         {/if}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'brand'}
-        class="pro-tab {activeTab === 'brand' ? 'active' : ''}"
-        onclick={() => (activeTab = 'brand')}
-      >
-        {i18n.t.studio.proTabBrand}
-        {#if isSplitMode || showProgressBar || watermarkPath.trim()}
-          <span class="tab-dot" aria-hidden="true"></span>
-        {/if}
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'export'}
-        class="pro-tab {activeTab === 'export' ? 'active' : ''}"
-        onclick={() => (activeTab = 'export')}
-      >
-        {i18n.t.studio.proTabExport}
-      </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveTab === 'audio'}
+          class="pro-tab {effectiveTab === 'audio' ? 'active' : ''}"
+          onclick={() => (activeTab = 'audio')}
+        >
+          {i18n.t.studio.proTabAudio}
+          {#if removeSilence || voiceEnhance || bgmPath.trim()}
+            <span class="tab-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveTab === 'brand'}
+          class="pro-tab {effectiveTab === 'brand' ? 'active' : ''}"
+          onclick={() => (activeTab = 'brand')}
+        >
+          {i18n.t.studio.proTabBrand}
+          {#if isSplitMode || showProgressBar || watermarkPath.trim()}
+            <span class="tab-dot" aria-hidden="true"></span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={effectiveTab === 'export'}
+          class="pro-tab {effectiveTab === 'export' ? 'active' : ''}"
+          onclick={() => (activeTab = 'export')}
+        >
+          {i18n.t.studio.proTabExport}
+        </button>
+      </div>
     </div>
-  </div>
+  {/if}
 
   <div class="pro-body">
-    {#if activeTab === 'subtitle'}
+    {#if effectiveTab === 'subtitle'}
       <div class="pro-stack">
         <div class="pro-row-between">
           <label class="studio-check">
@@ -268,7 +281,7 @@
           />
         </div>
       </div>
-    {:else if activeTab === 'audio'}
+    {:else if effectiveTab === 'audio'}
       <div class="pro-stack">
         <div class="toggle-card">
           <label class="studio-check">
@@ -379,7 +392,7 @@
           </div>
         </div>
       </div>
-    {:else if activeTab === 'brand'}
+    {:else if effectiveTab === 'brand'}
       <div class="pro-stack">
         {#if isSplitMode}
           <div class="toggle-card">
@@ -555,6 +568,10 @@
     border-radius: var(--radius-md);
     background: var(--bg-inset);
     overflow: hidden;
+  }
+
+  .pro-box.embedded {
+    margin-top: 0;
   }
 
   .pro-head {

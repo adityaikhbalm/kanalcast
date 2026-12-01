@@ -13,7 +13,6 @@
     fetching: boolean;
     fetchLabel: string;
     fetchingLabel?: string;
-    maxVisible?: number;
     onValueChange: (val: string) => void;
     onFetch: () => void;
   }
@@ -29,32 +28,40 @@
     fetching,
     fetchLabel,
     fetchingLabel,
-    maxVisible = 40,
     onValueChange,
     onFetch,
   }: Props = $props();
 
   let open = $state(false);
+  let filterQuery = $state('');
   let containerEl: HTMLDivElement | null = $state(null);
 
+  let filteredSuggestions = $derived.by(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return suggestions;
+    return suggestions.filter((m) => m.toLowerCase().includes(q));
+  });
+
   export function openList() {
+    filterQuery = '';
     open = true;
   }
 
   export function closeList() {
     open = false;
+    filterQuery = '';
   }
 
   function handleWindowPointerDown(e: MouseEvent) {
     if (!open || !containerEl) return;
     if (!containerEl.contains(e.target as Node)) {
-      open = false;
+      closeList();
     }
   }
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if (open && e.key === 'Escape') {
-      open = false;
+      closeList();
     }
   }
 </script>
@@ -69,7 +76,7 @@
         type="button"
         class="btn btn-sm"
         aria-expanded={open}
-        onclick={() => (open = !open)}
+        onclick={() => (open ? closeList() : openList())}
       >
         {open ? i18n.t.settings.closeListBtn : i18n.t.settings.showListBtn}{fetchedCount > 0
           ? ` (${fetchedCount})`
@@ -90,6 +97,7 @@
     aria-controls={`${id}-listbox`}
     aria-autocomplete="list"
     autocomplete="off"
+    spellcheck={false}
     {value}
     oninput={(e) => {
       onValueChange(e.currentTarget.value);
@@ -104,21 +112,44 @@
   {/if}
 
   {#if open && suggestions.length > 0}
-    <div id={`${id}-listbox`} class="model-picker-list" role="listbox" aria-label={label}>
-      {#each suggestions.slice(0, maxVisible) as m}
-        <button
-          type="button"
-          role="option"
-          aria-selected={value === m}
-          class="model-opt mono {value === m ? 'active' : ''}"
-          onclick={() => {
-            onValueChange(m);
-            open = false;
-          }}
-        >
-          {m}
-        </button>
-      {/each}
+    <div class="model-picker-popover">
+      {#if suggestions.length > 8}
+        <div class="picker-search-row">
+          <input
+            type="search"
+            class="picker-search-input mono"
+            autocomplete="off"
+            spellcheck={false}
+            bind:value={filterQuery}
+            placeholder={i18n.t.settings.modelQuickSearchPlaceholder}
+            aria-label={i18n.t.settings.modelQuickSearchPlaceholder}
+          />
+          <span class="picker-count mono">
+            {filteredSuggestions.length}/{suggestions.length}
+          </span>
+        </div>
+      {/if}
+
+      <div id={`${id}-listbox`} class="model-picker-list" role="listbox" aria-label={label}>
+        {#if filteredSuggestions.length === 0}
+          <p class="picker-empty">{i18n.t.settings.modelNoMatch}</p>
+        {:else}
+          {#each filteredSuggestions as m (m)}
+            <button
+              type="button"
+              role="option"
+              aria-selected={value === m}
+              class="model-opt mono {value === m ? 'active' : ''}"
+              onclick={() => {
+                onValueChange(m);
+                closeList();
+              }}
+            >
+              {m}
+            </button>
+          {/each}
+        {/if}
+      </div>
     </div>
   {/if}
 </div>
@@ -142,20 +173,63 @@
     line-height: 1.45;
   }
 
-  .model-picker-list {
+  .model-picker-popover {
     margin-top: 8px;
-    max-height: 210px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    padding: 6px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border);
     background: var(--bg-inset);
+    overflow: hidden;
+  }
+
+  .picker-search-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-surface);
+  }
+
+  .picker-search-input {
+    flex: 1;
+    min-width: 0;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    color: var(--text);
+    font-size: 12px;
+  }
+
+  .picker-search-input:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+
+  .picker-count {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .model-picker-list {
+    max-height: 260px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px;
+  }
+
+  .picker-empty {
+    margin: 8px 6px;
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   .model-opt {
+    flex-shrink: 0;
     text-align: left;
     padding: 7px 10px;
     border-radius: var(--radius-sm);
@@ -163,6 +237,7 @@
     background: transparent;
     color: var(--text-secondary);
     font-size: 12px;
+    word-break: break-all;
     transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
   }
 
