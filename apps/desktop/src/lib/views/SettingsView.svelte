@@ -47,6 +47,8 @@
   let secretValue = $state('');
   let inlineSecrets = $state<Record<string, string>>({});
   let vaultRevealed = $state(false);
+  let vaultRevealing = $state(false);
+  let vaultRevealedSavedValue = $state<string | null>(null);
   let queueKeyRevealSeq = $state(0);
   let ytCatCustomMode = $state(false);
   let savingConfig = $state(false);
@@ -202,6 +204,10 @@
     'R2_ACCESS_KEY_ID',
     'R2_SECRET_ACCESS_KEY',
     'KANALCAST_QUEUE_KEY',
+    'LLM_API_KEY_COMPATIBLE',
+    'LLM_API_KEY_GEMINI',
+    'LLM_API_KEY_OPENAI',
+    'LLM_API_KEY_ANTHROPIC',
     'LLM_API_KEY',
     'WHISPER_API_KEY',
   ];
@@ -279,6 +285,8 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
   onDestroy(() => {
     unlistenWhisper?.();
+    vaultRevealed = false;
+    vaultRevealedSavedValue = null;
     if (copiedGhTimer) clearTimeout(copiedGhTimer);
     if (copiedUriTimer) clearTimeout(copiedUriTimer);
   });
@@ -365,6 +373,10 @@ gh secret set KANALCAST_QUEUE_KEY`;
     TIKTOK_CLIENT_KEY: 'accounts',
     TIKTOK_CLIENT_SECRET: 'accounts',
     LLM_API_KEY: 'ai',
+    LLM_API_KEY_GEMINI: 'ai',
+    LLM_API_KEY_OPENAI: 'ai',
+    LLM_API_KEY_COMPATIBLE: 'ai',
+    LLM_API_KEY_ANTHROPIC: 'ai',
     WHISPER_API_KEY: 'ai',
     R2_ACCESS_KEY_ID: 'advanced',
     R2_SECRET_ACCESS_KEY: 'advanced',
@@ -412,6 +424,119 @@ gh secret set KANALCAST_QUEUE_KEY`;
   });
 
   let savedSecretSet = $derived(new Set(status?.saved_secret_keys ?? []));
+  let savedSecretHints = $derived<Record<string, string>>(status?.saved_secret_hints ?? {});
+
+  function llmSecretKeyForProvider(provider: string | undefined): string {
+    switch ((provider ?? '').trim().toLowerCase()) {
+      case 'gemini':
+        return 'LLM_API_KEY_GEMINI';
+      case 'openai':
+        return 'LLM_API_KEY_OPENAI';
+      case 'openai_compatible':
+        return 'LLM_API_KEY_COMPATIBLE';
+      case 'anthropic':
+        return 'LLM_API_KEY_ANTHROPIC';
+      default:
+        return 'LLM_API_KEY';
+    }
+  }
+
+  function isApiKeySecretName(key: string): boolean {
+    return key.startsWith('LLM_API_KEY') || key === 'WHISPER_API_KEY';
+  }
+
+  function looksLikeUrl(val: string): boolean {
+    const lower = val.trim().toLowerCase();
+    return lower.startsWith('http://') || lower.startsWith('https://');
+  }
+
+  let activeLlmSecretKey = $derived(llmSecretKeyForProvider(draft?.llm_provider));
+
+  let activeLlmUsesLegacyFallback = $derived(
+    !savedSecretSet.has(activeLlmSecretKey) &&
+      Boolean(draft && lastSyncedConfig) &&
+      draft!.llm_provider.trim().toLowerCase() ===
+        lastSyncedConfig!.llm_provider.trim().toLowerCase() &&
+      savedSecretSet.has('LLM_API_KEY'),
+  );
+
+  let isActiveLlmKeySaved = $derived(
+    savedSecretSet.has(activeLlmSecretKey) || activeLlmUsesLegacyFallback,
+  );
+
+  let activeLlmKeyHint = $derived<string | null>(
+    savedSecretHints[activeLlmSecretKey] ??
+      (activeLlmUsesLegacyFallback ? (savedSecretHints['LLM_API_KEY'] ?? null) : null),
+  );
+
+  let activeLlmBaseLabel = $derived(
+    i18n.t.settings.aiKeyLabel.replace(/\s*\(LLM_API_KEY\)\s*$/, ''),
+  );
+
+  let activeLlmRevealKey = $derived(
+    savedSecretSet.has(activeLlmSecretKey)
+      ? activeLlmSecretKey
+      : activeLlmUsesLegacyFallback
+        ? 'LLM_API_KEY'
+        : activeLlmSecretKey,
+  );
+
+  async function revealSavedSecret(key: string): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      const hint = savedSecretHints[key];
+      return hint && hint !== 'INVALID_URL' ? hint : null;
+    }
+    try {
+      return await api.revealSecret(key);
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+      return null;
+    }
+  }
+
+  let vaultKeySaved = $derived(isSecretSaved(secretKey));
+  let vaultShowingMask = $derived(
+    vaultKeySaved && secretValue.trim().length === 0 && !vaultRevealed,
+  );
+  let vaultDisplayValue = $derived(
+    secretValue.trim().length > 0
+      ? secretValue
+      : vaultRevealed && vaultRevealedSavedValue !== null
+        ? vaultRevealedSavedValue
+        : vaultKeySaved
+          ? '\u2022'.repeat(24)
+          : '',
+  );
+
+  $effect(() => {
+    void secretKey;
+    vaultRevealed = false;
+    vaultRevealedSavedValue = null;
+  });
+
+  async function toggleVaultReveal() {
+    if (vaultRevealed) {
+      vaultRevealed = false;
+      vaultRevealedSavedValue = null;
+      return;
+    }
+    if (secretValue.trim().length > 0) {
+      vaultRevealed = true;
+      return;
+    }
+    if (vaultKeySaved) {
+      vaultRevealing = true;
+      try {
+        const fetched = await revealSavedSecret(secretKey);
+        if (fetched !== null && fetched.length > 0) {
+          vaultRevealedSavedValue = fetched;
+          vaultRevealed = true;
+        }
+      } finally {
+        vaultRevealing = false;
+      }
+    }
+  }
 
   let socialCredentials = $derived(
     (status?.credentials ?? []).filter((c) =>
@@ -439,6 +564,10 @@ gh secret set KANALCAST_QUEUE_KEY`;
     draft !== null &&
       draft.llm_provider === 'openai_compatible' &&
       isLocalhostBaseUrl(draft.llm_base_url ?? ''),
+  );
+
+  let activeLlmReady = $derived(
+    llmIsLocal || (isActiveLlmKeySaved && activeLlmKeyHint !== 'INVALID_URL'),
   );
 
   let llmModelSuggestions = $derived.by(() => {
@@ -543,6 +672,13 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
   async function saveConfig(): Promise<boolean> {
     if (!draft) return false;
+    const secretsToSave = [...pendingSecretEntries];
+    for (const [k, val] of secretsToSave) {
+      if (isApiKeySecretName(k) && looksLikeUrl(val)) {
+        msg = { kind: 'err', text: i18n.t.settings.apiKeyUrlBlockedErr };
+        return false;
+      }
+    }
     if (!isTauriRuntime()) {
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return false;
@@ -550,7 +686,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
     savingConfig = true;
     msg = null;
     try {
-      const secretsToSave = [...pendingSecretEntries];
       const shouldSaveConfig = hasUnsavedConfig || secretsToSave.length === 0;
       if (shouldSaveConfig) {
         const saved = normalizeConfig(await api.saveConfig({ ...draft, ui_language: i18n.locale }));
@@ -589,6 +724,10 @@ gh secret set KANALCAST_QUEUE_KEY`;
   async function saveNamedSecret(key: string, rawValue: string) {
     const trimmed = rawValue.trim();
     if (!trimmed) return;
+    if (isApiKeySecretName(key) && looksLikeUrl(trimmed)) {
+      msg = { kind: 'err', text: i18n.t.settings.apiKeyUrlBlockedErr };
+      return;
+    }
     if (!isTauriRuntime()) {
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
@@ -598,7 +737,11 @@ gh secret set KANALCAST_QUEUE_KEY`;
     try {
       await api.saveSecret(key, trimmed);
       inlineSecrets = { ...inlineSecrets, [key]: '' };
-      if (key === secretKey) secretValue = '';
+      if (key === secretKey) {
+        secretValue = '';
+        vaultRevealed = false;
+        vaultRevealedSavedValue = null;
+      }
       await onRefresh();
       msg = { kind: 'ok', text: `${i18n.t.settings.secretSavedPrefix} ${key}` };
     } catch (e) {
@@ -610,13 +753,14 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
   function llmHostChangedWithoutNewKey(): boolean {
     if (!draft || !lastSyncedConfig) return false;
-    const providerChanged =
-      draft.llm_provider.trim().toLowerCase() !== lastSyncedConfig.llm_provider.trim().toLowerCase();
+    const isCompat = draft.llm_provider.trim().toLowerCase() === 'openai_compatible';
+    const wasCompat = lastSyncedConfig.llm_provider.trim().toLowerCase() === 'openai_compatible';
+    if (!isCompat || !wasCompat) return false;
     const baseChanged =
       (draft.llm_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase() !==
       (lastSyncedConfig.llm_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase();
-    const hasNewKey = (inlineSecrets['LLM_API_KEY'] ?? '').trim().length > 0;
-    return (providerChanged || baseChanged) && !hasNewKey && !llmIsLocal && isSecretSaved('LLM_API_KEY');
+    const hasNewKey = (inlineSecrets[activeLlmSecretKey] ?? '').trim().length > 0;
+    return baseChanged && !hasNewKey && !llmIsLocal && isActiveLlmKeySaved;
   }
 
   async function handleFetchLlmModels() {
@@ -639,7 +783,12 @@ gh secret set KANALCAST_QUEUE_KEY`;
       const list = await api.fetchLlmModels(draft.llm_provider, draft.llm_base_url || null, false);
       fetchedLlmModels = list;
       llmPickerRef?.openList();
-      msg = { kind: 'ok', text: `${list.length} ${i18n.t.settings.modelsLoadedMsg}` };
+      const curModel = (draft.llm_model ?? '').trim();
+      const needsModelPick = list.length > 0 && curModel.length > 0 && !list.includes(curModel);
+      msg = {
+        kind: 'ok',
+        text: `${list.length} ${needsModelPick ? i18n.t.settings.modelsLoadedNeedPickMsg : i18n.t.settings.modelsLoadedMsg}`,
+      };
     } catch (e) {
       msg = { kind: 'err', text: String(e) };
     } finally {
@@ -1112,12 +1261,15 @@ gh secret set KANALCAST_QUEUE_KEY`;
               {#each ['YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET'] as sk}
                 <CredentialInputRow
                   id={`sec-${sk}`}
+                  secretKeyId={sk}
                   label={sk}
                   labelMono={true}
                   value={inlineSecrets[sk] ?? ''}
                   placeholder={i18n.t.settings.secretPlaceholder}
                   saved={isSecretSaved(sk)}
+                  savedHint={savedSecretHints[sk] ?? null}
                   saving={savingSecretKey === sk}
+                  onRevealSaved={() => revealSavedSecret(sk)}
                   onInput={(v) => (inlineSecrets = { ...inlineSecrets, [sk]: v })}
                   onSave={() => void saveNamedSecret(sk, inlineSecrets[sk] ?? '')}
                 />
@@ -1185,12 +1337,15 @@ gh secret set KANALCAST_QUEUE_KEY`;
               {#each ['META_APP_ID', 'META_APP_SECRET', 'THREADS_APP_ID', 'THREADS_APP_SECRET', 'TIKTOK_CLIENT_KEY', 'TIKTOK_CLIENT_SECRET'] as sk}
                 <CredentialInputRow
                   id={`sec-${sk}`}
+                  secretKeyId={sk}
                   label={sk}
                   labelMono={true}
                   value={inlineSecrets[sk] ?? ''}
                   placeholder={i18n.t.settings.secretPlaceholder}
                   saved={isSecretSaved(sk)}
+                  savedHint={savedSecretHints[sk] ?? null}
                   saving={savingSecretKey === sk}
+                  onRevealSaved={() => revealSavedSecret(sk)}
                   onInput={(v) => (inlineSecrets = { ...inlineSecrets, [sk]: v })}
                   onSave={() => void saveNamedSecret(sk, inlineSecrets[sk] ?? '')}
                 />
@@ -1433,8 +1588,8 @@ gh secret set KANALCAST_QUEUE_KEY`;
             <h2 class="section-title">{i18n.t.settings.aiCardTitle}</h2>
             <p class="sub-note">{i18n.t.settings.aiCardDesc}</p>
           </div>
-          <span class="tag {isSecretSaved('LLM_API_KEY') || llmIsLocal ? 'tag-accent' : 'tag-neutral'}">
-            {isSecretSaved('LLM_API_KEY') || llmIsLocal
+          <span class="tag {activeLlmReady ? 'tag-accent' : 'tag-neutral'}">
+            {activeLlmReady
               ? i18n.t.settings.statusReady
               : i18n.t.settings.statusUnconfigured}
           </span>
@@ -1448,9 +1603,6 @@ gh secret set KANALCAST_QUEUE_KEY`;
               class="select"
               bind:value={draft.llm_provider}
               onchange={() => {
-                if (draft && draft.llm_provider !== 'openai_compatible') {
-                  draft.llm_base_url = '';
-                }
                 fetchedLlmModels = [];
                 llmPickerRef?.closeList();
                 aiTestOk = null;
@@ -1489,6 +1641,8 @@ gh secret set KANALCAST_QUEUE_KEY`;
               <input
                 id="cfg-llm-base"
                 class="input mono"
+                autocomplete="off"
+                spellcheck={false}
                 bind:value={draft.llm_base_url}
                 placeholder={i18n.t.settings.llmBaseUrlPlaceholder}
               />
@@ -1497,15 +1651,21 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
           <CredentialInputRow
             id="inline-llm-key"
-            label={i18n.t.settings.aiKeyLabel}
-            value={inlineSecrets['LLM_API_KEY'] ?? ''}
+            secretKeyId={activeLlmRevealKey}
+            label={`${activeLlmBaseLabel} (${activeLlmSecretKey})`}
+            value={inlineSecrets[activeLlmSecretKey] ?? ''}
             placeholder={i18n.t.settings.aiKeyPlaceholder}
-            saved={isSecretSaved('LLM_API_KEY')}
+            saved={isActiveLlmKeySaved}
+            savedHint={activeLlmKeyHint}
+            rejectUrl={true}
             optionalLocal={llmIsLocal}
-            saving={savingSecretKey === 'LLM_API_KEY'}
+            saving={savingSecretKey === activeLlmSecretKey}
             saveVariant="amber"
-            onInput={(v) => (inlineSecrets = { ...inlineSecrets, LLM_API_KEY: v })}
-            onSave={() => void saveNamedSecret('LLM_API_KEY', inlineSecrets['LLM_API_KEY'] ?? '')}
+            hint={i18n.t.settings.aiProviderKeyHint}
+            onRevealSaved={() => revealSavedSecret(activeLlmRevealKey)}
+            onInput={(v) => (inlineSecrets = { ...inlineSecrets, [activeLlmSecretKey]: v })}
+            onSave={() =>
+              void saveNamedSecret(activeLlmSecretKey, inlineSecrets[activeLlmSecretKey] ?? '')}
           />
 
           <ModelPickerField
@@ -1764,13 +1924,17 @@ gh secret set KANALCAST_QUEUE_KEY`;
 
             <CredentialInputRow
               id="inline-whisper-key"
+              secretKeyId="WHISPER_API_KEY"
               label={i18n.t.settings.whisperKeyLabel}
               value={inlineSecrets['WHISPER_API_KEY'] ?? ''}
               placeholder={i18n.t.settings.whisperKeyPlaceholder}
               saved={isSecretSaved('WHISPER_API_KEY')}
+              savedHint={savedSecretHints['WHISPER_API_KEY'] ?? null}
+              rejectUrl={true}
               saving={savingSecretKey === 'WHISPER_API_KEY'}
               saveVariant="amber"
               hint={i18n.t.settings.whisperKeyFallbackNote}
+              onRevealSaved={() => revealSavedSecret('WHISPER_API_KEY')}
               onInput={(v) => (inlineSecrets = { ...inlineSecrets, WHISPER_API_KEY: v })}
               onSave={() =>
                 void saveNamedSecret('WHISPER_API_KEY', inlineSecrets['WHISPER_API_KEY'] ?? '')}
@@ -2057,17 +2221,20 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 {#each ['R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'KANALCAST_QUEUE_KEY'] as sk}
                   <CredentialInputRow
                     id={`sec-${sk}`}
+                    secretKeyId={sk}
                     label={sk}
                     labelMono={true}
                     value={inlineSecrets[sk] ?? ''}
                     placeholder={i18n.t.settings.secretPlaceholder}
                     saved={isSecretSaved(sk)}
+                    savedHint={savedSecretHints[sk] ?? null}
                     saving={savingSecretKey === sk}
                     extraActionLabel={sk === 'KANALCAST_QUEUE_KEY'
                       ? i18n.t.settings.generateQueueKeyBtn
                       : undefined}
                     onExtraAction={sk === 'KANALCAST_QUEUE_KEY' ? generateRandomQueueKey : undefined}
                     revealSeq={sk === 'KANALCAST_QUEUE_KEY' ? queueKeyRevealSeq : 0}
+                    onRevealSaved={() => revealSavedSecret(sk)}
                     onInput={(v) => (inlineSecrets = { ...inlineSecrets, [sk]: v })}
                     onSave={() => void saveNamedSecret(sk, inlineSecrets[sk] ?? '')}
                   />
@@ -2099,16 +2266,35 @@ gh secret set KANALCAST_QUEUE_KEY`;
                 id="sec-val"
                 class="input mono"
                 type={vaultRevealed ? 'text' : 'password'}
-                bind:value={secretValue}
+                autocomplete="new-password"
+                spellcheck={false}
+                value={vaultDisplayValue}
+                onfocus={(e) => {
+                  if (vaultShowingMask) e.currentTarget.select();
+                }}
+                oninput={(e) => {
+                  const raw = e.currentTarget.value;
+                  if (vaultShowingMask || raw.includes('\u2022')) {
+                    vaultRevealedSavedValue = null;
+                    secretValue = raw.replace(/\u2022/g, '');
+                  } else if (vaultRevealed && vaultRevealedSavedValue !== null) {
+                    if (raw === vaultRevealedSavedValue) return;
+                    vaultRevealedSavedValue = null;
+                    secretValue = raw;
+                  } else {
+                    secretValue = raw;
+                  }
+                }}
                 placeholder={i18n.t.settings.secretPlaceholder}
               />
               <button
                 type="button"
                 class="btn btn-sm"
+                disabled={vaultRevealing || (!vaultKeySaved && !secretValue.trim())}
                 aria-label={vaultRevealed
                   ? i18n.t.settings.hideSecretAria
                   : i18n.t.settings.showSecretAria}
-                onclick={() => (vaultRevealed = !vaultRevealed)}
+                onclick={() => void toggleVaultReveal()}
               >
                 <Icon name={vaultRevealed ? 'eye-off' : 'eye'} size={14} />
               </button>

@@ -163,6 +163,7 @@ export const api = {
   saveConfig: (config: AppConfig) => invoke<AppConfig>('save_app_config', { config }),
   saveSecret: (key: string, value: string) =>
     invoke<PlatformCredentialStatus[]>('save_secret_cmd', { key, value }),
+  revealSecret: (key: string) => invoke<string | null>('reveal_secret_cmd', { key }),
   oauthLoginLocalhost: (provider: 'youtube' | 'meta') =>
     invoke<OAuthCompleteResult>('oauth_login_localhost_cmd', { provider }),
   oauthCancelLocalhost: () => invoke<void>('oauth_cancel_localhost_cmd'),
@@ -281,7 +282,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.2.7',
+    version: '0.2.8',
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {
@@ -353,6 +354,7 @@ export function buildBrowserPreviewState(): {
       ],
     },
     saved_secret_keys: [],
+    saved_secret_hints: {},
     credentials: [
       {
         platform: 'youtube',

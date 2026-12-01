@@ -227,6 +227,10 @@ pub enum SecretKey {
     R2SecretAccessKey,
     QueueEncryptionKey,
     LlmApiKey,
+    LlmApiKeyGemini,
+    LlmApiKeyOpenai,
+    LlmApiKeyCompatible,
+    LlmApiKeyAnthropic,
     WhisperApiKey,
 }
 
@@ -248,8 +252,34 @@ impl SecretKey {
         SecretKey::R2SecretAccessKey,
         SecretKey::QueueEncryptionKey,
         SecretKey::LlmApiKey,
+        SecretKey::LlmApiKeyGemini,
+        SecretKey::LlmApiKeyOpenai,
+        SecretKey::LlmApiKeyCompatible,
+        SecretKey::LlmApiKeyAnthropic,
         SecretKey::WhisperApiKey,
     ];
+
+    pub fn for_llm_provider(provider: &str) -> Self {
+        match provider.trim().to_ascii_lowercase().as_str() {
+            "gemini" => Self::LlmApiKeyGemini,
+            "openai" => Self::LlmApiKeyOpenai,
+            "openai_compatible" => Self::LlmApiKeyCompatible,
+            "anthropic" => Self::LlmApiKeyAnthropic,
+            _ => Self::LlmApiKey,
+        }
+    }
+
+    pub fn is_llm_or_whisper_key(&self) -> bool {
+        matches!(
+            self,
+            Self::LlmApiKey
+                | Self::LlmApiKeyGemini
+                | Self::LlmApiKeyOpenai
+                | Self::LlmApiKeyCompatible
+                | Self::LlmApiKeyAnthropic
+                | Self::WhisperApiKey
+        )
+    }
 
     pub fn env_name(&self) -> &'static str {
         match self {
@@ -269,6 +299,10 @@ impl SecretKey {
             SecretKey::R2SecretAccessKey => "R2_SECRET_ACCESS_KEY",
             SecretKey::QueueEncryptionKey => "KANALCAST_QUEUE_KEY",
             SecretKey::LlmApiKey => "LLM_API_KEY",
+            SecretKey::LlmApiKeyGemini => "LLM_API_KEY_GEMINI",
+            SecretKey::LlmApiKeyOpenai => "LLM_API_KEY_OPENAI",
+            SecretKey::LlmApiKeyCompatible => "LLM_API_KEY_COMPATIBLE",
+            SecretKey::LlmApiKeyAnthropic => "LLM_API_KEY_ANTHROPIC",
             SecretKey::WhisperApiKey => "WHISPER_API_KEY",
         }
     }
@@ -291,6 +325,10 @@ impl SecretKey {
             "R2_SECRET_ACCESS_KEY" => Some(Self::R2SecretAccessKey),
             "KANALCAST_QUEUE_KEY" => Some(Self::QueueEncryptionKey),
             "LLM_API_KEY" => Some(Self::LlmApiKey),
+            "LLM_API_KEY_GEMINI" => Some(Self::LlmApiKeyGemini),
+            "LLM_API_KEY_OPENAI" => Some(Self::LlmApiKeyOpenai),
+            "LLM_API_KEY_COMPATIBLE" => Some(Self::LlmApiKeyCompatible),
+            "LLM_API_KEY_ANTHROPIC" => Some(Self::LlmApiKeyAnthropic),
             "WHISPER_API_KEY" => Some(Self::WhisperApiKey),
             _ => None,
         }
@@ -319,17 +357,36 @@ pub fn db_path() -> Result<PathBuf> {
     Ok(data_dir()?.join("kanalcast.db"))
 }
 
+fn prefer_env_overrides() -> bool {
+    let is_truthy = |name: &str| {
+        std::env::var(name)
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false)
+    };
+    is_truthy("GITHUB_ACTIONS") || is_truthy("CI") || is_truthy("KANALCAST_PREFER_ENV")
+}
+
 impl AppConfig {
     pub fn load() -> Result<Self> {
         let path = config_path()?;
-        let mut cfg = if path.exists() {
-            let raw = std::fs::read_to_string(&path)?;
+        Self::load_from_path(&path, prefer_env_overrides())
+    }
+
+    fn load_from_path(path: &Path, prefer_env: bool) -> Result<Self> {
+        let existed = path.exists();
+        let mut cfg = if existed {
+            let raw = std::fs::read_to_string(path)?;
             toml::from_str(&raw)
                 .map_err(|e| KanalCastError::Config(format!("Invalid config.toml: {e}")))?
         } else {
             Self::default()
         };
-        cfg.apply_env_overrides();
+        // Only apply ambient OS env overrides when no config.toml exists yet (first run) or
+        // explicitly in CI/headless automation. Otherwise a global machine env var like
+        // `LLM_PROVIDER=openai` silently clobbers settings saved in the desktop GUI.
+        if !existed || prefer_env {
+            cfg.apply_env_overrides();
+        }
         Ok(cfg)
     }
 
@@ -394,15 +451,69 @@ impl AppConfig {
 pub struct SecretStore;
 
 impl SecretStore {
+    /// Rejects accidental misconfiguration such as pasting a Base URL into an API key field.
+    pub fn validate_secret_value(key: SecretKey, value: &str) -> Result<()> {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if trimmed.chars().any(|c| c.is_control()) {
+            return Err(KanalCastError::Validation(
+                "Secret value cannot contain newline or control characters.".into(),
+            ));
+        }
+        if key.is_llm_or_whisper_key() {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return Err(KanalCastError::Validation(
+                    "API key looks like a URL (http:// or https://). Paste the API key itself here, not the AI Base URL."
+                        .into(),
+                ));
+            }
+            if trimmed.chars().any(char::is_whitespace) {
+                return Err(KanalCastError::Validation(
+                    "API key cannot contain spaces. Make sure you copied only the key.".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces a non-sensitive masked display preview (e.g. `sk-a••••Ikfr`) so the UI can
+    /// confirm a secret is saved without ever exposing the full credential.
+    pub fn mask_secret_hint(key: SecretKey, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if key.is_llm_or_whisper_key() {
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                return "INVALID_URL".to_string();
+            }
+        }
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.len() >= 14 {
+            let head: String = chars[..4].iter().collect();
+            let tail: String = chars[chars.len() - 4..].iter().collect();
+            format!("{head}••••{tail}")
+        } else if chars.len() >= 8 {
+            let head: String = chars[..2].iter().collect();
+            let tail: String = chars[chars.len() - 2..].iter().collect();
+            format!("{head}••••{tail}")
+        } else {
+            "••••••••".to_string()
+        }
+    }
+
     /// Lookup order:
-    /// 1. Environment variable (GitHub Actions Secrets / CI / explicit override)
-    /// 2. Windows Credential Manager (`keyring` crate on Windows)
-    /// 3. User-only local JSON fallback in `%APPDATA%/kanalcast/secrets.local.json`
+    /// - In CI (`GITHUB_ACTIONS` / `CI` / `KANALCAST_PREFER_ENV`): Env var -> OS Credential Manager -> DPAPI fallback
+    /// - On Local Desktop: OS Credential Manager -> DPAPI fallback -> Env var fallback
     pub fn get(key: SecretKey) -> Option<String> {
-        if let Ok(val) = std::env::var(key.env_name()) {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
+        let env_first = prefer_env_overrides();
+        if env_first {
+            if let Ok(val) = std::env::var(key.env_name()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
             }
         }
 
@@ -424,6 +535,15 @@ impl SecretStore {
                 }
             }
         }
+
+        if !env_first {
+            if let Ok(val) = std::env::var(key.env_name()) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
         None
     }
 
@@ -432,6 +552,7 @@ impl SecretStore {
         if trimmed.is_empty() {
             return Self::delete(key);
         }
+        Self::validate_secret_value(key, trimmed)?;
 
         #[cfg(target_os = "windows")]
         {
@@ -443,6 +564,7 @@ impl SecretStore {
                             let _ = Self::write_fallback_map(&map);
                         }
                     }
+                    Self::cleanup_corrupted_legacy_llm_key(key);
                     return Ok(());
                 }
             }
@@ -450,7 +572,28 @@ impl SecretStore {
 
         let mut map = Self::read_fallback_map().unwrap_or_default();
         map.insert(key.env_name().to_string(), trimmed.to_string());
-        Self::write_fallback_map(&map)
+        Self::write_fallback_map(&map)?;
+        Self::cleanup_corrupted_legacy_llm_key(key);
+        Ok(())
+    }
+
+    /// If a user saves a valid provider-specific LLM key while an older legacy `LLM_API_KEY`
+    /// entry contains a corrupted URL (`http://...` / `https://...`), remove the corrupted legacy entry.
+    fn cleanup_corrupted_legacy_llm_key(saved_key: SecretKey) {
+        if matches!(
+            saved_key,
+            SecretKey::LlmApiKeyGemini
+                | SecretKey::LlmApiKeyOpenai
+                | SecretKey::LlmApiKeyCompatible
+                | SecretKey::LlmApiKeyAnthropic
+        ) {
+            if let Some(legacy) = Self::get(SecretKey::LlmApiKey) {
+                let lower = legacy.trim().to_ascii_lowercase();
+                if lower.starts_with("http://") || lower.starts_with("https://") {
+                    let _ = Self::delete(SecretKey::LlmApiKey);
+                }
+            }
+        }
     }
 
     pub fn delete(key: SecretKey) -> Result<()> {
@@ -468,8 +611,24 @@ impl SecretStore {
         Ok(())
     }
 
+    /// Resolves the LLM API key for `provider`: prefers the provider-specific key
+    /// (`LLM_API_KEY_GEMINI`, `LLM_API_KEY_OPENAI`, `LLM_API_KEY_COMPATIBLE`, `LLM_API_KEY_ANTHROPIC`),
+    /// falling back to legacy `LLM_API_KEY` only when `provider` matches the currently saved `cfg.llm_provider`.
+    pub fn llm_api_key_for_provider(cfg: &AppConfig, provider: &str) -> Option<String> {
+        let dedicated = SecretKey::for_llm_provider(provider);
+        if dedicated != SecretKey::LlmApiKey {
+            if let Some(key) = Self::get(dedicated) {
+                return Some(key);
+            }
+        }
+        if cfg.llm_provider.eq_ignore_ascii_case(provider.trim()) {
+            return Self::get(SecretKey::LlmApiKey);
+        }
+        None
+    }
+
     /// Resolves the Whisper API key: prefers dedicated `WHISPER_API_KEY`, falling back to
-    /// `LLM_API_KEY` only when Whisper targets the exact same OpenAI or OpenAI-compatible origin.
+    /// the active LLM key only when Whisper targets the exact same OpenAI or OpenAI-compatible origin.
     pub fn whisper_api_key(cfg: &AppConfig) -> Option<String> {
         if let Some(key) = Self::get(SecretKey::WhisperApiKey) {
             return Some(key);
@@ -477,14 +636,14 @@ impl SecretStore {
         let w_base = cfg.whisper_base_url.trim().trim_end_matches('/');
         if cfg.llm_provider.eq_ignore_ascii_case("openai") {
             if w_base.is_empty() || w_base.eq_ignore_ascii_case("https://api.openai.com/v1") {
-                return Self::get(SecretKey::LlmApiKey);
+                return Self::llm_api_key_for_provider(cfg, "openai");
             }
             return None;
         }
         if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible") {
             let l_base = cfg.llm_base_url.trim().trim_end_matches('/');
             if !l_base.is_empty() && (w_base.is_empty() || w_base.eq_ignore_ascii_case(l_base)) {
-                return Self::get(SecretKey::LlmApiKey);
+                return Self::llm_api_key_for_provider(cfg, "openai_compatible");
             }
         }
         None
@@ -550,55 +709,96 @@ impl SecretStore {
         }
     }
 
-    /// Reads env, OS Credential Manager, and fallback JSON in a single pass so status checks
-    /// never perform 30+ redundant disk/keyring round-trips.
-    pub fn snapshot_present_keys() -> HashSet<SecretKey> {
+    /// Reads OS Credential Manager, fallback vault, and env in a single pass, returning only
+    /// safe redacted hints (plaintext values are masked immediately and never returned).
+    pub fn snapshot_secret_hints() -> HashMap<SecretKey, String> {
         let fallback = Self::read_fallback_map().unwrap_or_default();
-        let mut present = HashSet::new();
+        let env_first = prefer_env_overrides();
+        let mut hints = HashMap::new();
 
         for &key in SecretKey::ALL {
-            if let Ok(val) = std::env::var(key.env_name()) {
-                if !val.trim().is_empty() {
-                    present.insert(key);
-                    continue;
+            let mut found: Option<String> = None;
+
+            if env_first {
+                if let Ok(val) = std::env::var(key.env_name()) {
+                    if !val.trim().is_empty() {
+                        found = Some(val);
+                    }
                 }
             }
 
             #[cfg(target_os = "windows")]
-            {
+            if found.is_none() {
                 if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key.env_name()) {
                     if let Ok(val) = entry.get_password() {
                         if !val.trim().is_empty() {
-                            present.insert(key);
-                            continue;
+                            found = Some(val);
                         }
                     }
                 }
             }
 
-            if let Some(val) = fallback.get(key.env_name()) {
-                if !val.trim().is_empty() {
-                    present.insert(key);
+            if found.is_none() {
+                if let Some(val) = fallback.get(key.env_name()) {
+                    if !val.trim().is_empty() {
+                        found = Some(val.clone());
+                    }
                 }
             }
+
+            if !env_first && found.is_none() {
+                if let Ok(val) = std::env::var(key.env_name()) {
+                    if !val.trim().is_empty() {
+                        found = Some(val);
+                    }
+                }
+            }
+
+            if let Some(raw) = found {
+                hints.insert(key, Self::mask_secret_hint(key, &raw));
+            }
         }
-        present
+        hints
+    }
+
+    pub fn snapshot_present_keys() -> HashSet<SecretKey> {
+        Self::snapshot_secret_hints().into_keys().collect()
     }
 
     pub fn status_report(cfg: &AppConfig) -> Vec<PlatformCredentialStatus> {
-        Self::status_and_saved_keys(cfg).0
+        Self::status_and_saved_key_hints(cfg).0
     }
 
     pub fn status_and_saved_keys(
         cfg: &AppConfig,
     ) -> (Vec<PlatformCredentialStatus>, Vec<String>) {
-        let present = Self::snapshot_present_keys();
-        let has = |k: SecretKey| present.contains(&k);
+        let (report, keys, _) = Self::status_and_saved_key_hints(cfg);
+        (report, keys)
+    }
+
+    pub fn status_and_saved_key_hints(
+        cfg: &AppConfig,
+    ) -> (
+        Vec<PlatformCredentialStatus>,
+        Vec<String>,
+        HashMap<String, String>,
+    ) {
+        let hints = Self::snapshot_secret_hints();
+        let has = |k: SecretKey| hints.contains_key(&k);
 
         let saved_keys: Vec<String> = SecretKey::ALL
             .iter()
-            .filter(|k| present.contains(k))
+            .filter(|k| hints.contains_key(k))
             .map(|k| k.env_name().to_string())
+            .collect();
+
+        let saved_hints: HashMap<String, String> = SecretKey::ALL
+            .iter()
+            .filter_map(|k| {
+                hints
+                    .get(k)
+                    .map(|h| (k.env_name().to_string(), h.clone()))
+            })
             .collect();
 
         let yt_client = has(SecretKey::YoutubeClientId) && has(SecretKey::YoutubeClientSecret);
@@ -620,7 +820,14 @@ impl SecretStore {
 
         let llm_is_local = cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
             && is_localhost_url(&cfg.llm_base_url);
-        let llm_ready = has(SecretKey::LlmApiKey) || llm_is_local;
+        let active_llm_key = SecretKey::for_llm_provider(&cfg.llm_provider);
+        let active_llm_hint = hints
+            .get(&active_llm_key)
+            .or_else(|| hints.get(&SecretKey::LlmApiKey));
+        let has_valid_llm_key = active_llm_hint
+            .map(|h| h != "INVALID_URL")
+            .unwrap_or(false);
+        let llm_ready = has_valid_llm_key || llm_is_local;
 
         let yt_lifecycle = if !yt_token {
             None
@@ -749,7 +956,108 @@ impl SecretStore {
             },
         ];
 
-        (report, saved_keys)
+        (report, saved_keys, saved_hints)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_validation_rejects_url_in_api_key_fields() {
+        assert!(SecretStore::validate_secret_value(
+            SecretKey::LlmApiKeyCompatible,
+            "https://api.inferhub.dev/v1"
+        )
+        .is_err());
+        assert!(SecretStore::validate_secret_value(
+            SecretKey::LlmApiKey,
+            "http://127.0.0.1:11434/v1"
+        )
+        .is_err());
+        assert!(SecretStore::validate_secret_value(
+            SecretKey::WhisperApiKey,
+            "sk-key with spaces"
+        )
+        .is_err());
+        assert!(SecretStore::validate_secret_value(
+            SecretKey::LlmApiKeyCompatible,
+            "sk-example-valid-key-1234567890"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn secret_mask_hint_redacts_safely_and_flags_urls() {
+        assert_eq!(
+            SecretStore::mask_secret_hint(
+                SecretKey::LlmApiKeyCompatible,
+                "https://api.inferhub.dev/v1"
+            ),
+            "INVALID_URL"
+        );
+        assert_eq!(
+            SecretStore::mask_secret_hint(
+                SecretKey::LlmApiKeyCompatible,
+                "sk-airo-1234567890abcdef"
+            ),
+            "sk-a••••cdef"
+        );
+        assert_eq!(
+            SecretStore::mask_secret_hint(SecretKey::LlmApiKey, "short"),
+            "••••••••"
+        );
+    }
+
+    #[test]
+    fn provider_secret_keys_are_distinct_and_roundtrip() {
+        assert_eq!(
+            SecretKey::for_llm_provider("gemini"),
+            SecretKey::LlmApiKeyGemini
+        );
+        assert_eq!(
+            SecretKey::for_llm_provider("openai"),
+            SecretKey::LlmApiKeyOpenai
+        );
+        assert_eq!(
+            SecretKey::for_llm_provider("openai_compatible"),
+            SecretKey::LlmApiKeyCompatible
+        );
+        assert_eq!(
+            SecretKey::for_llm_provider("anthropic"),
+            SecretKey::LlmApiKeyAnthropic
+        );
+        for key in [
+            SecretKey::LlmApiKeyGemini,
+            SecretKey::LlmApiKeyOpenai,
+            SecretKey::LlmApiKeyCompatible,
+            SecretKey::LlmApiKeyAnthropic,
+        ] {
+            assert_eq!(SecretKey::from_name(key.env_name()), Some(key));
+        }
+    }
+
+    #[test]
+    fn existing_config_toml_wins_over_ambient_env_unless_ci_mode() {
+        let dir = std::env::temp_dir().join(format!("kanalcast-cfg-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("config.toml");
+        let saved = AppConfig {
+            llm_provider: "openai_compatible".to_string(),
+            llm_base_url: "https://api.inferhub.dev/v1".to_string(),
+            llm_model: "ali/deepseek-v4-flash-0731".to_string(),
+            ..AppConfig::default()
+        };
+        let toml_body = toml::to_string_pretty(&saved).unwrap();
+        std::fs::write(&cfg_file, toml_body).unwrap();
+
+        let desktop_loaded = AppConfig::load_from_path(&cfg_file, false).unwrap();
+        assert_eq!(desktop_loaded.llm_provider, "openai_compatible");
+        assert_eq!(desktop_loaded.llm_base_url, "https://api.inferhub.dev/v1");
+        assert_eq!(desktop_loaded.llm_model, "ali/deepseek-v4-flash-0731");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

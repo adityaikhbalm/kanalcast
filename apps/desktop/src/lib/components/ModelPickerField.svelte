@@ -29,7 +29,7 @@
     fetching,
     fetchLabel,
     fetchingLabel,
-    maxVisible = 12,
+    maxVisible = 40,
     onValueChange,
     onFetch,
   }: Props = $props();

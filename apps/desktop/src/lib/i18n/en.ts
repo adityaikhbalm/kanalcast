@@ -603,9 +603,9 @@ export const enMessages: DeepString<Messages> = {
     whisperCardDesc:
       'Independent from Text AI. Transcribes video speech into timed .SRT subtitles and auto-feeds AI context when no .TXT script is attached.',
     whisperModeOffline: 'Local Offline (Free)',
-    whisperModeOnline: 'Online API (Groq / OpenAI)',
+    whisperModeOnline: 'Online API (OpenAI-Compatible)',
     whisperInactiveOnlineNote:
-      'Active mode is still Local Offline. Pick a preset or edit the fields below to switch to Online API.',
+      'Active mode is still Local Offline. Pick a preset or enter any OpenAI-Compatible URL below to switch to Online API.',
     whisperInactiveOfflineNote:
       'Active mode is still Online API. Click the button to switch back to Local Offline.',
     whisperUseOnlineBtn: 'Use Online Mode',
@@ -627,11 +627,11 @@ export const enMessages: DeepString<Messages> = {
     whisperInstalledBadge: 'Installed',
     whisperDownloadDoneMsg: 'Offline Whisper downloaded and ready!',
     whisperActivatedMsg: 'Active offline Whisper model switched to:',
-    whisperOnlinePresetsLabel: 'Online Whisper Quick Presets:',
-    whisperBaseUrlLabel: 'Whisper Base URL',
-    whisperBaseUrlPlaceholder: 'https://api.groq.com/openai/v1 or https://api.openai.com/v1',
+    whisperOnlinePresetsLabel: 'Quick Presets (or enter any OpenAI-Compatible URL below):',
+    whisperBaseUrlLabel: 'Whisper Base URL (OpenAI-Compatible)',
+    whisperBaseUrlPlaceholder: 'https://api.groq.com/openai/v1, https://api.openai.com/v1, or any compatible server',
     whisperKeyLabel: 'Whisper API Key (WHISPER_API_KEY)',
-    whisperKeyPlaceholder: 'Paste Groq / OpenAI key (optional if shared with Text AI)',
+    whisperKeyPlaceholder: 'Paste Groq / OpenAI / proxy key (optional if shared with Text AI)',
     whisperKeyFallbackNote:
       'If left blank and Base URL matches Text AI, KanalCast automatically uses LLM_API_KEY.',
     whisperFetchModelsBtn: 'Load Audio Models',
@@ -655,6 +655,18 @@ export const enMessages: DeepString<Messages> = {
     ytCatCustomLabel: 'Custom YouTube Category ID',
     ytCatCustomPlaceholder: 'Example: 29 or new category ID',
     secretSavedPlaceholder: 'Saved in Keyring (enter new value to replace)',
+    secretReplaceHint: 'leave blank to keep, paste new key to replace',
+    secretVaultLockedTooltip: 'Stored encrypted in OS Credential Manager (type a new key to preview or replace)',
+    keyInvalidUrlBadge: 'Invalid (URL saved)',
+    keyInvalidUrlPlaceholder: 'Paste your real API key here (not https://...)',
+    keyInvalidUrlHint:
+      'The stored value looks like a URL (http/https) instead of an API key. Paste your real API key here and click Save Configuration.',
+    apiKeyUrlBlockedErr:
+      'API Key cannot be an http:// or https:// URL. Put the endpoint in AI Base URL and paste the actual API key in the API Key field.',
+    modelsLoadedNeedPickMsg:
+      'models fetched. Current model ID is not in this endpoint list; pick one from the dropdown below.',
+    aiProviderKeyHint:
+      'Stored per AI provider so switching providers never overwrites another provider key.',
     credsSavedCountUnit: 'saved',
     r2CredsToggle: 'Enter R2 Access Keys & Queue Encryption Key here',
     generateQueueKeyBtn: 'Generate Random Key',
@@ -767,7 +779,8 @@ export const enMessages: DeepString<Messages> = {
     configSavedMsg: 'Configuration saved to your local OS config directory (outside git).',
     saveFailPrefix: 'Failed to save:',
     vaultHeading: 'Credential Vault (OS Credential Manager)',
-    vaultDesc: 'Secrets are written directly to the secure keyring and never shown again.',
+    vaultDesc:
+      'Manage secrets directly in OS Credential Manager. Saved values stay password-masked and can be revealed on demand with the eye button.',
     secretNameLabel: 'Secret Key',
     secretValueLabel: 'Secret Value',
     secretPlaceholder: 'Paste client secret, refresh token, or API key...',

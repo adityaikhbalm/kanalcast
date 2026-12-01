@@ -97,6 +97,7 @@ export interface SystemStatus {
   credentials: PlatformCredentialStatus[];
   whisper_status?: WhisperStatus;
   saved_secret_keys?: string[];
+  saved_secret_hints?: Record<string, string>;
 }
 
 export interface ChapterMarker {

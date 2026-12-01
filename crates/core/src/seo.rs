@@ -1,4 +1,4 @@
-use crate::config::{AppConfig, SecretKey, SecretStore};
+use crate::config::{AppConfig, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{api_client, error_snippet, validate_outbound_api_base_url};
 use crate::media::MediaEngine;
@@ -1073,6 +1073,15 @@ pub async fn fetch_available_models(
     let key = api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    if let Some(ref k) = key {
+        let lower = k.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Err(KanalCastError::Config(
+                "Stored API key looks like a URL (http:// or https://) instead of an API key. Paste your real API key in Settings -> AI & Whisper and click Save Configuration."
+                    .into(),
+            ));
+        }
+    }
 
     let mut models: Vec<String> = match prov.as_str() {
         "gemini" => {
@@ -1259,10 +1268,17 @@ async fn call_openai_compatible(
     let status = resp.status();
     let body_text = resp.text().await?;
     if !status.is_success() {
+        let hint = if status.as_u16() == 404 {
+            format!(
+                " (Model '{model}' may not exist on this endpoint; click 'Load Models' in Settings -> AI & Whisper to pick an available model ID.)"
+            )
+        } else {
+            String::new()
+        };
         return Err(KanalCastError::PlatformApi {
             platform: "llm".into(),
             message: format!(
-                "AI endpoint ({}) returned {status}: {}",
+                "AI endpoint ({}) returned {status}: {}{hint}",
                 sanitized_endpoint_label(endpoint),
                 error_snippet(&body_text, 400)
             ),
@@ -1277,7 +1293,16 @@ async fn call_openai_compatible(
 
 async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_json: bool) -> Result<String> {
     let provider = cfg.llm_provider.trim().to_ascii_lowercase();
-    let api_key = SecretStore::get(SecretKey::LlmApiKey);
+    let api_key = SecretStore::llm_api_key_for_provider(cfg, &provider);
+    if let Some(ref k) = api_key {
+        let lower = k.trim().to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            return Err(KanalCastError::Config(
+                "Stored API key looks like a URL (http:// or https://) instead of an API key. Paste your real API key in Settings -> AI & Whisper and click Save Configuration."
+                    .into(),
+            ));
+        }
+    }
     let client = api_client();
 
     match provider.as_str() {

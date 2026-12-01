@@ -1,0 +1,140 @@
+name: PR Security & Hygiene Bot
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-security-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan commits for leaked secrets
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependency-audit:
+    name: Dependency Vulnerability Audit (RustSec & pnpm)
+    permissions:
+      contents: read
+      checks: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Audit frontend production dependencies (pnpm)
+        run: pnpm --dir apps/desktop audit --prod --audit-level=high
+
+      - name: Audit Rust dependencies (RustSec)
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  repo-hygiene:
+    name: Version Sync & Privacy Guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify version consistency and privacy hygiene
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, sys
+
+          errors = []
+
+          # 1. Verify all 5 version declarations match identically.
+          cargo_v = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8")).group(1)
+          root_pkg_v = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          desktop_pkg_v = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
+          tauri_v = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          api_ts_m = re.search(r"version:\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ts_v = api_ts_m.group(1) if api_ts_m else "MISSING"
+
+          versions = {
+              "Cargo.toml": cargo_v,
+              "package.json": root_pkg_v,
+              "apps/desktop/package.json": desktop_pkg_v,
+              "apps/desktop/src-tauri/tauri.conf.json": tauri_v,
+              "apps/desktop/src/lib/api.ts": api_ts_v,
+          }
+          if len(set(versions.values())) != 1:
+              errors.append(f"Version mismatch across manifests: {versions}")
+
+          # 2. Ensure no sensitive local files are tracked by git.
+          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          forbidden_files = [
+              f for f in tracked
+              if f == ".env"
+              or f.endswith("/.env")
+              or f.endswith("secrets.local.json")
+              or f.endswith(".db")
+              or f.startswith(".agents/")
+              or f == "AGENTS.md"
+          ]
+          if forbidden_files:
+              errors.append(f"Forbidden local/secret files tracked in git: {forbidden_files}")
+
+          # 3. Ensure no hardcoded personal github.io callback URLs exist in source code.
+          grep = subprocess.run(
+              ["git", "grep", "-in", "github.io/kanalcast/callback", "--", "crates/", "apps/"],
+              capture_output=True,
+              text=True,
+          )
+          if grep.returncode == 0 and grep.stdout.strip():
+              errors.append(f"Hardcoded personal callback URL detected:\n{grep.stdout.strip()}")
+
+          summary_env = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_env:
+              summary_path = pathlib.Path(summary_env)
+              lines = [
+                  "### KanalCast Repo Hygiene Check",
+                  "",
+                  "| Check | Status | Details |",
+                  "| --- | --- | --- |",
+                  f"| Version Sync | {'PASS' if len(set(versions.values())) == 1 else 'FAIL'} | `{cargo_v}` across all 5 files |",
+                  f"| Forbidden Files | {'PASS' if not forbidden_files else 'FAIL'} | {len(forbidden_files)} forbidden tracked files |",
+                  f"| Privacy URL Guard | {'PASS' if grep.returncode != 0 else 'FAIL'} | No hardcoded personal callback URLs |",
+              ]
+              summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          if errors:
+              for err in errors:
+                  print(f"::error::{err}")
+              sys.exit(1)
+
+          print(f"All hygiene checks passed (version {cargo_v}).")
+          PY

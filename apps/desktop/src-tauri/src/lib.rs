@@ -92,6 +92,8 @@ pub struct SystemStatus {
     pub whisper_status: WhisperStatus,
     /// Names of secrets currently saved in Keyring/env (values are never exposed).
     pub saved_secret_keys: Vec<String>,
+    /// Safe redacted previews (e.g. `sk-a••••Ikfr` or `INVALID_URL`) per saved secret key.
+    pub saved_secret_hints: std::collections::HashMap<String, String>,
 }
 
 fn map_err<E: std::fmt::Display>(e: E) -> String {
@@ -260,7 +262,8 @@ async fn get_system_status() -> Result<SystemStatus, String> {
             Ok(v) => (Some(v), None),
             Err(e) => (None, Some(e.to_string())),
         };
-        let (credentials, saved_secret_keys) = SecretStore::status_and_saved_keys(&cfg);
+        let (credentials, saved_secret_keys, saved_secret_hints) =
+            SecretStore::status_and_saved_key_hints(&cfg);
         let w_status = whisper_status(&cfg);
         Ok(SystemStatus {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -270,6 +273,7 @@ async fn get_system_status() -> Result<SystemStatus, String> {
             credentials,
             whisper_status: w_status,
             saved_secret_keys,
+            saved_secret_hints,
         })
     })
     .await
@@ -311,6 +315,14 @@ async fn save_secret_cmd(
     })
     .await
     .map_err(map_err)?
+}
+
+#[tauri::command]
+async fn reveal_secret_cmd(key: String) -> Result<Option<String>, String> {
+    let sk = SecretKey::from_name(&key).ok_or_else(|| format!("Unknown secret key '{key}'"))?;
+    tokio::task::spawn_blocking(move || Ok(SecretStore::get(sk)))
+        .await
+        .map_err(map_err)?
 }
 
 #[tauri::command]
@@ -926,8 +938,8 @@ async fn fetch_llm_models_cmd(
             && !cfg.llm_base_url.trim().is_empty()
             && req_base.eq_ignore_ascii_case(cfg.llm_base_url.trim().trim_end_matches('/'))
         {
-            // Only fall back to LLM_API_KEY (never a dedicated WHISPER_API_KEY) when sharing LLM host.
-            SecretStore::get(SecretKey::LlmApiKey)
+            // Only fall back to the active LLM key (never a dedicated WHISPER_API_KEY) when sharing LLM host.
+            SecretStore::llm_api_key_for_provider(&cfg, &cfg.llm_provider)
         } else {
             return Err(
                 "Save your Whisper Base URL and API key first before fetching models.".into(),
@@ -939,7 +951,7 @@ async fn fetch_llm_models_cmd(
             && !saved_l.is_empty()
             && req_base.eq_ignore_ascii_case(saved_l)
         {
-            SecretStore::get(SecretKey::LlmApiKey)
+            SecretStore::llm_api_key_for_provider(&cfg, "openai_compatible")
         } else if kanalcast_core::seo::is_localhost_url(req_base) {
             None
         } else {
@@ -949,7 +961,7 @@ async fn fetch_llm_models_cmd(
             );
         }
     } else if cfg.llm_provider.eq_ignore_ascii_case(&prov) {
-        SecretStore::get(SecretKey::LlmApiKey)
+        SecretStore::llm_api_key_for_provider(&cfg, &prov)
     } else {
         return Err(format!(
             "Save provider '{prov}' and its API key in Settings first before fetching its model list."
@@ -1598,6 +1610,7 @@ pub fn run() {
             get_system_status,
             save_app_config,
             save_secret_cmd,
+            reveal_secret_cmd,
             oauth_login_localhost_cmd,
             oauth_cancel_localhost_cmd,
             oauth_start_manual_cmd,

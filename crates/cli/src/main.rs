@@ -604,7 +604,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::Models => {
-            let api_key = SecretStore::get(SecretKey::LlmApiKey);
+            let api_key = SecretStore::llm_api_key_for_provider(&cfg, &cfg.llm_provider);
             let base = if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible") {
                 Some(cfg.llm_base_url.as_str())
             } else {

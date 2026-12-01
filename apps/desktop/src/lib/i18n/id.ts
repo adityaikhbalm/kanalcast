@@ -593,9 +593,9 @@ export const idMessages = {
     whisperCardDesc:
       'Terpisah dari AI Teks. Mendengarkan audio video menjadi subtitle .SRT presisi dan bahan bacaan AI otomatis jika tidak ada file .TXT.',
     whisperModeOffline: 'Offline Lokal (Gratis)',
-    whisperModeOnline: 'Online API (Groq / OpenAI)',
+    whisperModeOnline: 'Online API (OpenAI-Compatible)',
     whisperInactiveOnlineNote:
-      'Mode aktif saat ini masih Offline Lokal. Pilih preset atau isi URL di bawah untuk beralih ke Online API.',
+      'Mode aktif saat ini masih Offline Lokal. Pilih preset atau isi URL OpenAI-Compatible di bawah untuk beralih ke Online API.',
     whisperInactiveOfflineNote:
       'Mode aktif saat ini masih Online API. Klik tombol di samping untuk kembali memakai Offline Lokal.',
     whisperUseOnlineBtn: 'Pakai Mode Online',
@@ -617,11 +617,11 @@ export const idMessages = {
     whisperInstalledBadge: 'Terpasang',
     whisperDownloadDoneMsg: 'Whisper Offline berhasil diunduh dan siap dipakai!',
     whisperActivatedMsg: 'Model Whisper Offline aktif diubah ke:',
-    whisperOnlinePresetsLabel: 'Preset Cepat Whisper Online:',
-    whisperBaseUrlLabel: 'Whisper Base URL',
-    whisperBaseUrlPlaceholder: 'https://api.groq.com/openai/v1 atau https://api.openai.com/v1',
+    whisperOnlinePresetsLabel: 'Preset Cepat (atau ketik URL OpenAI-Compatible lain di bawah):',
+    whisperBaseUrlLabel: 'Whisper Base URL (OpenAI-Compatible)',
+    whisperBaseUrlPlaceholder: 'https://api.groq.com/openai/v1, https://api.openai.com/v1, atau server kompatibel lain',
     whisperKeyLabel: 'API Key Whisper (WHISPER_API_KEY)',
-    whisperKeyPlaceholder: 'Tempel API key Groq / OpenAI (opsional jika sama dengan AI Teks)',
+    whisperKeyPlaceholder: 'Tempel API key Groq / OpenAI / proxy (opsional jika sama dengan AI Teks)',
     whisperKeyFallbackNote:
       'Jika dikosongkan dan Base URL sama dengan AI Teks, otomatis memakai LLM_API_KEY.',
     whisperFetchModelsBtn: 'Muat Model Audio',
@@ -645,6 +645,18 @@ export const idMessages = {
     ytCatCustomLabel: 'ID Kategori YouTube Manual',
     ytCatCustomPlaceholder: 'Contoh: 29 atau ID kategori baru',
     secretSavedPlaceholder: 'Sudah tersimpan (isi baru untuk mengganti)',
+    secretReplaceHint: 'kosongkan untuk tetap pakai, isi baru untuk mengganti',
+    secretVaultLockedTooltip: 'Kunci tersimpan terenkripsi di Credential Manager OS (ketik nilai baru untuk melihat/mengganti)',
+    keyInvalidUrlBadge: 'Format salah (URL)',
+    keyInvalidUrlPlaceholder: 'Tempel API Key asli di sini (bukan https://...)',
+    keyInvalidUrlHint:
+      'Nilai yang tersimpan di brankas saat ini berupa URL (http/https), bukan API Key. Tempel API Key asli Anda lalu klik Simpan Konfigurasi.',
+    apiKeyUrlBlockedErr:
+      'Kolom API Key tidak boleh diisi URL (http:// atau https://). Masukkan Base URL di kolom AI Base URL, lalu tempel API Key asli di kolom API Key.',
+    modelsLoadedNeedPickMsg:
+      'model tersedia. Model saat ini tidak ada di daftar endpoint ini, pilih salah satu dari daftar di bawah.',
+    aiProviderKeyHint:
+      'Disimpan terpisah untuk setiap provider AI agar berpindah provider tidak menimpa kunci provider lain.',
     credsSavedCountUnit: 'tersimpan',
     r2CredsToggle: 'Isi R2 Access Keys & Queue Encryption Key di sini',
     generateQueueKeyBtn: 'Buat Kunci Acak',
@@ -757,7 +769,8 @@ export const idMessages = {
     configSavedMsg: 'Konfigurasi disimpan di folder konfigurasi OS (di luar repo git).',
     saveFailPrefix: 'Gagal menyimpan:',
     vaultHeading: 'Brankas Kredensial (OS Credential Manager)',
-    vaultDesc: 'Nilai secret langsung disimpan ke keyring aman dan tidak ditampilkan ulang.',
+    vaultDesc:
+      'Kelola secret langsung di OS Credential Manager. Nilai yang sudah tersimpan ditampilkan tersembunyi seperti password dan dapat diintip lewat ikon mata.',
     secretNameLabel: 'Nama Secret',
     secretValueLabel: 'Nilai Secret',
     secretPlaceholder: 'Tempel client secret, refresh token, atau API key...',

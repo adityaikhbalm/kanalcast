@@ -340,7 +340,10 @@ fn extract_whisper_windows_zip(zip_path: &Path, dest_bin_dir: &Path) -> Result<(
             continue;
         }
         // Extract only safe basenames of `.exe` and `.dll` files into `whisper/bin/`.
-        let raw_name = entry.name().replace('\\', "/");
+        let raw_name = entry
+            .name()
+            .map_err(|e| KanalCastError::Media(format!("Failed to read zip entry name: {e}")))?
+            .replace('\\', "/");
         let Some(base_name) = raw_name.rsplit('/').next() else {
             continue;
         };
