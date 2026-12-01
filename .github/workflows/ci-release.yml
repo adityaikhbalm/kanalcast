@@ -44,15 +44,62 @@ jobs:
       - name: Run Rust unit tests
         run: cargo test --locked -p kanalcast-core -p kanalcast-cli
 
-      - name: Build Linux headless CLI
+      - name: Setup pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install UI dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check Svelte 5 UI
+        run: pnpm check:ui
+
+      - name: Run frontend unit tests
+        run: pnpm test:ui
+
+      - name: Build Svelte 5 UI bundle
+        run: pnpm build:ui
+
+      - name: Build Linux headless CLI (release only)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
         run: cargo build --locked --release -p kanalcast-cli
 
-      - name: Upload Linux CLI artifact
+      - name: Upload Linux CLI artifact (release only)
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: kanalcast-cli-linux-x86_64
           path: target/release/kanalcast
           retention-days: 7
+
+  check-windows:
+    name: Windows Compile Check (Tauri v2 & Workspace)
+    needs: test-core-and-ui
+    if: >-
+      !startsWith(github.ref, 'refs/tags/v')
+      && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
+      && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -62,22 +109,21 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
-      - name: Install UI dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install UI dependencies & build dist for Tauri context
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:ui
 
-      - name: Type-check Svelte 5 UI
-        run: pnpm check:ui
-
-      - name: Build Svelte 5 UI bundle
-        run: pnpm build:ui
+      - name: Verify full Windows workspace (including Tauri v2 desktop crate)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   build-windows:
     name: Build Windows Desktop Installer (Tauri v2) & CLI
     needs: test-core-and-ui
-    if: github.event_name != 'pull_request' || github.actor != 'dependabot[bot]'
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -99,7 +145,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: 22
+          node-version: 24
           cache: pnpm
 
       - name: Install UI dependencies
@@ -115,8 +161,10 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
-            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret available (fork/PR build); building unsigned bundle."
-            pnpm --filter @kanalcast/desktop tauri build --config '{"bundle":{"createUpdaterArtifacts":false}}'
+            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret available; building unsigned bundle."
+            $tmpCfg = Join-Path $env:RUNNER_TEMP "tauri-unsigned.json"
+            '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $tmpCfg -Encoding utf8
+            pnpm --filter @kanalcast/desktop tauri build --config $tmpCfg
           } else {
             pnpm tauri:build
           }

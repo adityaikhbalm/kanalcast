@@ -12,7 +12,8 @@ kanalcast/
 ├── apps/desktop/      # Tauri v2 + Svelte 5 Broadcast Editorial Studio (ID/EN i18n, Dark/Light themes, direct OAuth, 9:16 preview, Trend Radar, About & Signed Auto-Update)
 ├── docs/              # API, Cloudflare R2, and GitHub Actions setup documentation
 └── .github/workflows/
-    ├── ci-release.yml        # SHA-pinned tests + Ed25519-signed Windows .exe/.msi installers, latest.json, SHA256SUMS.txt & CLI binaries
+    ├── ci-release.yml        # Fast PR CI (Rust + UI unit tests + Windows check) & tag-triggered Ed25519-signed Windows releases
+    ├── pr-security.yml       # Gitleaks secret scan, RustSec & pnpm CVE audit, version sync & privacy guard
     ├── scheduled-publish.yml # 30-min cron runner executing queued Instagram/TikTok/Threads jobs from encrypted private R2 queue
     └── analytics-sync.yml    # Daily cron pulling 5-platform analytics into encrypted private R2 snapshot
 ```
@@ -73,12 +74,22 @@ cargo test --locked -p kanalcast-core -p kanalcast-cli
 # Run CLI
 cargo run --locked -p kanalcast-cli -- status
 
-# Run Desktop GUI in dev mode
+# Run frontend type-check, unit tests, and build
 pnpm install --frozen-lockfile
+pnpm check:ui
+pnpm test:ui
+pnpm build:ui
+
+# Run Desktop GUI in dev mode
 pnpm tauri:dev
 ```
 
 See [docs/API_SETUP.md](docs/API_SETUP.md) for the step-by-step setup guide covering Google Cloud (YouTube), Meta Developers (Instagram, Facebook, and Threads), TikTok Developers, optional private Cloudflare R2, and GitHub Actions Secrets.
+
+## Security & Contributing
+
+- **Security Policy & Checksum Verification**: See [SECURITY.md](SECURITY.md) (including private vulnerability reporting, `SHA256SUMS.txt` verification, and Windows SmartScreen notes).
+- **Contributing**: See [CONTRIBUTING.md](CONTRIBUTING.md) for development commands and PR guidelines.
 
 ## License
 

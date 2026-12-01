@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { validateExternalHttpsUrl } from './security';
 import type {
   AlgorithmReport,
   AnalyticsSyncSummary,
@@ -137,19 +138,7 @@ export async function onClipRenderProgress(
 
 export async function openExternalUrl(url: string): Promise<void> {
   if (!url) return;
-  let parsed: URL;
-  try {
-    parsed = new URL(url.trim());
-  } catch {
-    throw new Error('Blocked invalid external URL.');
-  }
-  if (parsed.protocol !== 'https:') {
-    throw new Error(`Blocked non-HTTPS external URL protocol: ${parsed.protocol}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('Blocked external URL containing embedded credentials.');
-  }
-  const safeHref = parsed.toString();
+  const safeHref = validateExternalHttpsUrl(url);
   if (isTauriRuntime()) {
     await openUrl(safeHref);
     return;

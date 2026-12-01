@@ -1,0 +1,69 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in KanalCast
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please **never paste real API keys, OAuth tokens, client secrets, or personal credentials** into public issues.
+        For security vulnerabilities, report privately via **Security -> Advisories**.
+
+  - type: input
+    id: version
+    attributes:
+      label: KanalCast Version
+      description: Found in the sidebar or About & Updates panel.
+      placeholder: "e.g. v0.2.8"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Desktop Studio & Auto-Clip
+        - Analytics & Optimal Posting Heatmap
+        - Trend Radar
+        - Calendar & Queue / Cron
+        - Settings, OAuth & AI / Whisper
+        - Headless CLI
+        - Updater / Installer
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and exact error message (with any keys or tokens redacted).
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Go to '...'
+        2. Click '...'
+        3. See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What you expected to happen instead.
+    validations:
+      required: false
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      placeholder: "e.g. Windows 11 24H2 / Windows 10 22H2 / Ubuntu 24.04"
+    validations:
+      required: true
