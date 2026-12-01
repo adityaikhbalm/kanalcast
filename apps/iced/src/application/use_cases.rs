@@ -3,7 +3,10 @@ use super::ports::{
     SeoAnalysisPort, TelemetryRepositoryPort,
 };
 use super::state::{AppModel, TelemetrySnapshot};
-use crate::domain::{DomainError, FrameBuffer, FrameSequence, PlaybackPosition, RenderJob, Validated, VideoDimensions};
+use crate::domain::{
+    AppBoundaryError, FrameBuffer, FrameSequence, PlaybackPosition, RenderRequest, Validated,
+    VideoDimensions,
+};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::http::kanalcast_temp_dir;
 use kanalcast_core::models::{ClipResult, ProjectImport, SeoPackage};
@@ -37,7 +40,7 @@ impl<P: RuntimePorts> AppUseCases<P> {
     #[must_use]
     pub fn bootstrap(&self) -> (AppModel, Option<(String, PathBuf, PlaybackPosition, VideoDimensions)>) {
         let telemetry = self.refresh_telemetry();
-        let initial_project = self.ports.telemetry().load_latest_project().map(|proj| {
+        let initial_project = telemetry.projects.first().cloned().map(|proj| {
             let pkg = self
                 .ports
                 .seo()
@@ -66,30 +69,45 @@ impl<P: RuntimePorts> AppUseCases<P> {
         let credentials = t.load_credentials(&config);
         let report = t.load_algorithm_report(&config);
         let jobs = t.load_jobs();
+        let projects = t.load_projects();
 
         TelemetrySnapshot {
             config,
             report,
             jobs,
+            projects,
             credentials,
             ffmpeg_version,
         }
+    }
+
+    pub fn save_config(&self, config: AppConfig) -> Result<AppConfig, AppBoundaryError> {
+        self.ports.telemetry().save_config(config)
     }
 
     pub fn import_project(
         &self,
         path: &std::path::Path,
         cfg: &AppConfig,
-    ) -> Result<(ProjectImport, SeoPackage), DomainError> {
+    ) -> Result<(ProjectImport, SeoPackage), AppBoundaryError> {
         let project = self.ports.importer().import_project(path, cfg)?;
         let seo = self.ports.seo().generate_seo_package(&project, cfg);
         Ok((project, seo))
     }
 
+    pub fn prepare_saved_project(
+        &self,
+        project: ProjectImport,
+        cfg: &AppConfig,
+    ) -> (ProjectImport, SeoPackage) {
+        let seo = self.ports.seo().generate_seo_package(&project, cfg);
+        (project, seo)
+    }
+
     pub fn load_demo_project(
         &self,
         cfg: &AppConfig,
-    ) -> Result<(ProjectImport, SeoPackage), DomainError> {
+    ) -> Result<(ProjectImport, SeoPackage), AppBoundaryError> {
         let demo_path = self.ports.importer().generate_demo_video(&cfg.ffmpeg_bin)?;
         let project = self.ports.importer().import_project(&demo_path, cfg)?;
         let seo = self.ports.seo().generate_seo_package(&project, cfg);
@@ -99,15 +117,13 @@ impl<P: RuntimePorts> AppUseCases<P> {
     pub fn render_vertical_clip(
         &self,
         cfg: &AppConfig,
-        job: RenderJob<Validated>,
-    ) -> Result<ClipResult, DomainError> {
+        request: RenderRequest<Validated>,
+    ) -> Result<ClipResult, AppBoundaryError> {
         let out_dir = kanalcast_temp_dir().join("kanalcast_iced_renders");
         let _ = std::fs::create_dir_all(&out_dir);
-        let stamp = chrono::Utc::now().format("%H%M%S");
-        let out_path = out_dir.join(format!("iced_clip_{stamp}.mp4"));
         self.ports
             .renderer()
-            .render_vertical_clip(cfg, job, &out_path)
+            .render_vertical_clip(cfg, request, &out_dir)
     }
 
     #[must_use]

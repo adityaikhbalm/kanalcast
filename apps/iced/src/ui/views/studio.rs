@@ -1,7 +1,7 @@
 use crate::application::AppModel;
 use crate::domain::{
-    ClipBuilderMode, Locale, OperationFeedback, PlatformTarget, StudioToolTab,
-    compute_montage_duration_sec, compute_safe_zone,
+    ClipBuilderMode, Locale, OperationFeedback, PlatformTarget, PlaybackPosition, StageViewMode,
+    StudioToolTab, SubtitlePreset, YouTubeTitle, compute_montage_duration_sec, compute_safe_zone,
 };
 use crate::ui::app::Message;
 use crate::ui::overlay::SafeZoneCanvas;
@@ -9,6 +9,8 @@ use crate::ui::theme::{
     BadgeTone, CalmPalette, badge, input_style, inset_card, kv_row, panel_card, pill_button,
     preset_card_button, primary_button, progress_bar_style, slider_style, warning_button,
 };
+use crate::ui::timeline::TimelineCanvas;
+use crate::ui::views::vertical_preview;
 use iced::border::Radius;
 use iced::widget::{
     button, canvas, column, container, image, progress_bar, row, slider, space, stack, text,
@@ -33,16 +35,16 @@ pub fn view<'a>(
         column![
             text("Studio & Auto-Clip 9:16").size(22).color(p.text),
             text(if is_en {
-                "Native Iced wgpu preview + Safe-Zone 9:16 overlay + kanalcast-core FFmpeg render."
+                "16:9 Stage + 9:16 Safe Zone + Mobile Feed Preview + 6-Platform SEO Composer."
             } else {
-                "Preview GPU wgpu native + Overlay Zona Aman 9:16 + Render FFmpeg kanalcast-core."
+                "Stage 16:9 + Zona Aman 9:16 + Pratinjau Feed HP + Composer SEO 6 Platform."
             })
             .size(13)
             .color(p.text_muted),
         ]
         .spacing(4),
         space().width(Fill),
-        badge("Elm MVU Iced Native", BadgeTone::Accent, mode),
+        badge("Calm Cobalt Native", BadgeTone::Accent, mode),
     ]
     .align_y(Alignment::Center);
 
@@ -109,6 +111,48 @@ pub fn view<'a>(
     ]
     .spacing(8);
 
+    // Metadata chips when project has video probe (matches Tauri StudioImportBar)
+    if let Some(proj) = &studio.project {
+        if let Some(probe) = &proj.probe {
+            let orient = if probe.is_vertical() { "9:16" } else { "16:9" };
+            let meta_row = row![
+                badge(format!("{}x{} ({orient})", probe.width, probe.height), BadgeTone::Accent, mode),
+                badge(format!("{:.0} fps", probe.fps), BadgeTone::Neutral, mode),
+                badge(probe.video_codec.clone(), BadgeTone::Neutral, mode),
+                badge(
+                    PlaybackPosition::clamped(probe.duration_sec, probe.duration_sec).format_mm_ss(),
+                    BadgeTone::Amber,
+                    mode,
+                ),
+            ]
+            .spacing(6)
+            .wrap();
+            import_col = import_col.push(meta_row);
+        }
+    }
+
+    // Quick-switcher chips for saved SQLite projects
+    if !model.telemetry.projects.is_empty() {
+        let active_id = studio.project.as_ref().map(|pr| pr.id.as_str());
+        let mut saved_row = row![
+            text(if is_en { "Saved:" } else { "Proyek:" })
+                .size(11)
+                .color(p.text_muted),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+        for saved in model.telemetry.projects.iter().take(4) {
+            let is_cur = active_id == Some(saved.id.as_str());
+            saved_row = saved_row.push(pill_button(
+                saved.name.clone(),
+                is_cur,
+                mode,
+                Message::SwitchSavedProject(Box::new(saved.clone())),
+            ));
+        }
+        import_col = import_col.push(saved_row.wrap());
+    }
+
     match &studio.feedback {
         OperationFeedback::Idle => {}
         OperationFeedback::Busy(msg) => {
@@ -124,59 +168,70 @@ pub fn view<'a>(
 
     let import_bar = panel_card(import_col, mode);
 
-    // Stage Card
+    // Stage Card: 16:9 Safe Zone vs 9:16 Phone Preview
     let (src_w, src_h) = studio.source_dimensions();
     let safe_zone = compute_safe_zone(studio.crop_mode, studio.pan_offset, src_w, src_h);
     let duration = studio.duration_sec();
 
-    let base_stage: Element<'a, Message> = if let Some(handle) = cached_handle {
-        image(handle.clone())
-            .width(Length::Fixed(STAGE_WIDTH))
-            .height(Length::Fixed(STAGE_HEIGHT))
-            .content_fit(ContentFit::Contain)
-            .into()
-    } else {
-        container(
-            column![
-                text(if is_en {
-                    "Stage Ready (16:9 -> 9:16 Safe Zone)"
-                } else {
-                    "Stage Siap (16:9 -> Zona Aman 9:16)"
+    let stage_content: Element<'a, Message> = match studio.stage_view_mode {
+        StageViewMode::VerticalFeed9x16 => {
+            vertical_preview::view(model, cached_handle, STAGE_WIDTH, STAGE_HEIGHT)
+        }
+        StageViewMode::Source16x9 => {
+            let base_stage: Element<'a, Message> = if let Some(handle) = cached_handle {
+                image(handle.clone())
+                    .width(Length::Fixed(STAGE_WIDTH))
+                    .height(Length::Fixed(STAGE_HEIGHT))
+                    .content_fit(ContentFit::Contain)
+                    .into()
+            } else {
+                container(
+                    column![
+                        text(if is_en {
+                            "Stage Ready (16:9 -> 9:16 Safe Zone)"
+                        } else {
+                            "Stage Siap (16:9 -> Zona Aman 9:16)"
+                        })
+                        .size(14)
+                        .color(p.text_secondary),
+                        text(if is_en {
+                            "Click 'Demo Video 16:9' or 'Pick MP4' above"
+                        } else {
+                            "Klik 'Demo Video 16:9' atau 'Pilih MP4' di atas"
+                        })
+                        .size(12)
+                        .color(p.text_muted),
+                    ]
+                    .spacing(4)
+                    .align_x(Alignment::Center),
+                )
+                .width(Length::Fixed(STAGE_WIDTH))
+                .height(Length::Fixed(STAGE_HEIGHT))
+                .center_x(Length::Fixed(STAGE_WIDTH))
+                .center_y(Length::Fixed(STAGE_HEIGHT))
+                .into()
+            };
+
+            if studio.project.is_some() || cached_handle.is_some() {
+                let overlay = canvas(SafeZoneCanvas {
+                    geometry: safe_zone,
+                    mode,
+                    is_en,
                 })
-                .size(14)
-                .color(p.text_secondary),
-                text("Klik 'Demo Video 16:9' atau 'Pilih MP4' di atas")
-                    .size(12)
-                    .color(p.text_muted),
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fixed(STAGE_WIDTH))
-        .height(Length::Fixed(STAGE_HEIGHT))
-        .center_x(Length::Fixed(STAGE_WIDTH))
-        .center_y(Length::Fixed(STAGE_HEIGHT))
-        .into()
+                .width(Length::Fixed(STAGE_WIDTH))
+                .height(Length::Fixed(STAGE_HEIGHT));
+
+                stack![base_stage, overlay]
+                    .width(Length::Fixed(STAGE_WIDTH))
+                    .height(Length::Fixed(STAGE_HEIGHT))
+                    .into()
+            } else {
+                base_stage
+            }
+        }
     };
 
-    let stage_layered: Element<'a, Message> = if studio.project.is_some() || cached_handle.is_some() {
-        let overlay = canvas(SafeZoneCanvas {
-            geometry: safe_zone,
-            mode,
-            is_en,
-        })
-        .width(Length::Fixed(STAGE_WIDTH))
-        .height(Length::Fixed(STAGE_HEIGHT));
-
-        stack![base_stage, overlay]
-            .width(Length::Fixed(STAGE_WIDTH))
-            .height(Length::Fixed(STAGE_HEIGHT))
-            .into()
-    } else {
-        base_stage
-    };
-
-    let stage_box = container(stage_layered)
+    let stage_box = container(stage_content)
         .width(Length::Fixed(STAGE_WIDTH))
         .height(Length::Fixed(STAGE_HEIGHT))
         .clip(true)
@@ -190,6 +245,54 @@ pub fn view<'a>(
             ..Default::default()
         });
 
+    let stage_mode_bar = row![
+        pill_button(
+            if is_en { "Stage 16:9 + Safe Zone" } else { "Stage 16:9 + Zona Aman" },
+            studio.stage_view_mode == StageViewMode::Source16x9,
+            mode,
+            Message::SelectStageViewMode(StageViewMode::Source16x9),
+        ),
+        pill_button(
+            if is_en { "Preview 9:16 Feed" } else { "Pratinjau 9:16 HP" },
+            studio.stage_view_mode == StageViewMode::VerticalFeed9x16,
+            mode,
+            Message::SelectStageViewMode(StageViewMode::VerticalFeed9x16),
+        ),
+        space().width(Fill),
+        badge(
+            format!(
+                "{} -> {} ({:.0}s)",
+                PlaybackPosition::clamped(studio.clip_range.start_sec(), duration).format_mm_ss(),
+                PlaybackPosition::clamped(studio.clip_range.end_sec(), duration).format_mm_ss(),
+                studio.clip_range.duration_sec()
+            ),
+            BadgeTone::Neutral,
+            mode,
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .width(Length::Fixed(STAGE_WIDTH));
+
+    let chapter_starts: Vec<f64> = studio
+        .project
+        .as_ref()
+        .map(|pr| pr.chapters.iter().map(|c| c.start_sec).collect())
+        .unwrap_or_default();
+
+    let visual_timeline = canvas(TimelineCanvas {
+        duration_sec: duration,
+        playhead_sec: studio.playback_pos.seconds(),
+        clip_start_sec: studio.clip_range.start_sec(),
+        clip_end_sec: studio.clip_range.end_sec(),
+        is_montage: studio.builder_mode == ClipBuilderMode::Montage,
+        montage_segments: studio.montage_segments.clone(),
+        chapter_starts,
+        mode,
+    })
+    .width(Length::Fixed(STAGE_WIDTH))
+    .height(Length::Fixed(24.0));
+
     let permille = studio.playback_pos.to_permille(duration);
     let playback_controls = row![
         primary_button(
@@ -201,8 +304,10 @@ pub fn view<'a>(
             mode,
             Message::TogglePlayback,
         ),
-        pill_button("-2s", false, mode, Message::SeekBy(-2.0)),
-        pill_button("+2s", false, mode, Message::SeekBy(2.0)),
+        pill_button("-5s", false, mode, Message::SeekBy(-5.0)),
+        pill_button("+5s", false, mode, Message::SeekBy(5.0)),
+        pill_button("Set In", false, mode, Message::SetInCurrent),
+        pill_button("Set Out", false, mode, Message::SetOutCurrent),
         container(
             slider(0.0..=1000.0, permille, Message::ScrubPermille)
                 .step(1.0_f32)
@@ -212,36 +317,23 @@ pub fn view<'a>(
         text(format!(
             "{} / {}",
             studio.playback_pos.format_mm_ss(),
-            crate::domain::PlaybackPosition::clamped(duration, duration).format_mm_ss()
+            PlaybackPosition::clamped(duration, duration).format_mm_ss()
         ))
         .size(12)
         .color(p.text_secondary),
     ]
-    .spacing(8)
+    .spacing(6)
     .align_y(Alignment::Center)
     .width(Length::Fixed(STAGE_WIDTH));
 
     let preview_card = panel_card(
         column![
-            row![
-                text("Preview Video & Auto-Clip 9:16").size(15).color(p.text),
-                space().width(Fill),
-                badge(
-                    format!(
-                        "{} -> {} ({:.0}s)",
-                        crate::domain::PlaybackPosition::clamped(studio.clip_range.start_sec(), duration).format_mm_ss(),
-                        crate::domain::PlaybackPosition::clamped(studio.clip_range.end_sec(), duration).format_mm_ss(),
-                        studio.clip_range.duration_sec()
-                    ),
-                    BadgeTone::Neutral,
-                    mode,
-                ),
-            ]
-            .align_y(Alignment::Center),
+            stage_mode_bar,
             stage_box,
+            visual_timeline,
             playback_controls,
         ]
-        .spacing(10),
+        .spacing(8),
         mode,
     )
     .width(Length::Fixed(STAGE_WIDTH + 32.0));
@@ -257,7 +349,7 @@ pub fn view<'a>(
         .width(Fill);
 
     column![header, import_bar, main_grid]
-        .spacing(16)
+        .spacing(14)
         .width(Fill)
         .into()
 }
@@ -292,7 +384,7 @@ fn render_tool_deck<'a>(model: &'a AppModel, is_en: bool) -> iced::widget::Conta
     let body = match studio.tool_tab {
         StudioToolTab::Clips => render_clips_tab(model, is_en),
         StudioToolTab::Framing => render_framing_tab(model, is_en),
-        StudioToolTab::Chapters => render_chapters_tab(model),
+        StudioToolTab::Chapters => render_chapters_tab(model, is_en),
     };
 
     panel_card(column![tabs, body].spacing(12), mode)
@@ -329,23 +421,44 @@ fn render_clips_tab<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message
             .unwrap_or(&[]);
 
         if presets.is_empty() {
-            text("Belum ada preset klip direkomendasikan.")
-                .size(12)
-                .color(p.text_muted)
-                .into()
+            text(if is_en {
+                "No recommended clip presets yet."
+            } else {
+                "Belum ada preset klip direkomendasikan."
+            })
+            .size(12)
+            .color(p.text_muted)
+            .into()
         } else {
             let mut col = column![].spacing(8);
             for preset in presets.iter().take(4) {
                 let active = studio.selected_preset_id.as_deref() == Some(preset.id.as_str());
-                let s_lbl = crate::domain::PlaybackPosition::clamped(preset.start_sec, dur).format_mm_ss();
-                let e_lbl = crate::domain::PlaybackPosition::clamped(preset.end_sec, dur).format_mm_ss();
+                let s_lbl = PlaybackPosition::clamped(preset.start_sec, dur).format_mm_ss();
+                let e_lbl = PlaybackPosition::clamped(preset.end_sec, dur).format_mm_ss();
+                let score_lbl = preset
+                    .score
+                    .map(|sc| format!("{sc}/100"))
+                    .unwrap_or_else(|| "AI".to_string());
                 col = col.push(preset_card_button(
-                    row![
-                        text(preset.label.clone()).size(12).color(p.text),
-                        space().width(Fill),
-                        badge(format!("{s_lbl} - {e_lbl}"), BadgeTone::Accent, mode),
+                    column![
+                        row![
+                            text(preset.label.clone()).size(12).color(p.text),
+                            space().width(Fill),
+                            badge(score_lbl, BadgeTone::Amber, mode),
+                            badge(format!("{s_lbl} - {e_lbl}"), BadgeTone::Accent, mode),
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                        if preset.reason.is_empty() {
+                            text("").size(10)
+                        } else {
+                            text(preset.reason.clone())
+                                .size(11)
+                                .color(p.text_muted)
+                                .wrapping(text::Wrapping::WordOrGlyph)
+                        },
                     ]
-                    .align_y(Alignment::Center),
+                    .spacing(3),
                     active,
                     mode,
                     Message::SelectPreset(Box::new(preset.clone())),
@@ -354,11 +467,12 @@ fn render_clips_tab<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message
             col.into()
         }
     } else {
-        let total_sec = compute_montage_duration_sec(&studio.montage_segments, studio.montage_crossfade);
+        let total_sec =
+            compute_montage_duration_sec(&studio.montage_segments, studio.montage_crossfade);
         let mut col = column![
             row![
                 text(format!(
-                    "Montage Scenes: {} | Total {:.1}s",
+                    "Montage: {} scene | {:.1}s",
                     studio.montage_segments.len(),
                     total_sec
                 ))
@@ -366,27 +480,38 @@ fn render_clips_tab<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message
                 .color(p.text_secondary),
                 space().width(Fill),
                 pill_button(
+                    if is_en { "+ Add In..Out" } else { "+ Tambah In..Out" },
+                    false,
+                    mode,
+                    Message::AddCurrentRangeToMontage,
+                ),
+                pill_button(
                     if studio.montage_crossfade { "Crossfade" } else { "Hard Cut" },
                     studio.montage_crossfade,
                     mode,
                     Message::ToggleMontageCrossfade,
                 ),
             ]
-            .align_y(Alignment::Center),
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .wrap(),
         ]
         .spacing(8);
 
         for (idx, seg) in studio.montage_segments.iter().enumerate() {
-            let s_lbl = crate::domain::PlaybackPosition::clamped(seg.start_sec, dur).format_mm_ss();
-            let e_lbl = crate::domain::PlaybackPosition::clamped(seg.end_sec, dur).format_mm_ss();
+            let s_lbl = PlaybackPosition::clamped(seg.start_sec, dur).format_mm_ss();
+            let e_lbl = PlaybackPosition::clamped(seg.end_sec, dur).format_mm_ss();
             col = col.push(inset_card(
                 row![
-                    text(format!("#{} {} - {}", idx + 1, seg.role, seg.note))
+                    text(format!("#{} {} ({s_lbl}-{e_lbl})", idx + 1, seg.role))
                         .size(12)
                         .color(p.text),
                     space().width(Fill),
-                    text(format!("{s_lbl} - {e_lbl}")).size(12).color(p.accent),
+                    pill_button("^", false, mode, Message::MoveMontageSegment { index: idx, up: true }),
+                    pill_button("v", false, mode, Message::MoveMontageSegment { index: idx, up: false }),
+                    pill_button("X", false, mode, Message::RemoveMontageSegment(idx)),
                 ]
+                .spacing(4)
                 .align_y(Alignment::Center),
                 mode,
                 false,
@@ -395,24 +520,92 @@ fn render_clips_tab<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message
         col.into()
     };
 
-    let mut out = column![builder_toggle, body].spacing(10);
+    // Subtitle preset + Audio DSP controls (matches Tauri StudioClipsTab)
+    let mut sub_row = row![
+        pill_button(
+            if studio.burn_subtitles {
+                if is_en { "Subtitle: ON" } else { "Subtitle: AKTIF" }
+            } else if is_en {
+                "Subtitle: OFF"
+            } else {
+                "Subtitle: MATI"
+            },
+            studio.burn_subtitles,
+            mode,
+            Message::ToggleBurnSubtitles,
+        ),
+    ]
+    .spacing(6);
+    for preset in SubtitlePreset::ALL {
+        sub_row = sub_row.push(pill_button(
+            preset.label(),
+            studio.subtitle_preset == preset,
+            mode,
+            Message::SelectSubtitlePreset(preset),
+        ));
+    }
+
+    let dsp_row = row![
+        pill_button(
+            if studio.remove_silence {
+                if is_en { "Jump-Cut Silence: ON" } else { "Hapus Hening: AKTIF" }
+            } else if is_en {
+                "Jump-Cut Silence: OFF"
+            } else {
+                "Hapus Hening: MATI"
+            },
+            studio.remove_silence,
+            mode,
+            Message::ToggleRemoveSilence,
+        ),
+        pill_button(
+            if studio.voice_enhance {
+                if is_en { "Voice Enhance DSP: ON" } else { "Jernihkan Suara: AKTIF" }
+            } else if is_en {
+                "Voice Enhance DSP: OFF"
+            } else {
+                "Jernihkan Suara: MATI"
+            },
+            studio.voice_enhance,
+            mode,
+            Message::ToggleVoiceEnhance,
+        ),
+    ]
+    .spacing(8)
+    .wrap();
+
+    let style_deck = inset_card(
+        column![sub_row.wrap(), dsp_row].spacing(8),
+        mode,
+        false,
+    );
+
+    let mut out = column![builder_toggle, body, style_deck].spacing(10);
     if !studio.rendered_clips.is_empty() {
         let mut renders = column![
-            text(format!("Hasil Render 9:16 ({})", studio.rendered_clips.len()))
+            text(format!("Rendered 9:16 Bin ({})", studio.rendered_clips.len()))
                 .size(12)
                 .color(p.text_secondary),
         ]
         .spacing(4);
         for clip in studio.rendered_clips.iter().take(3) {
-            renders = renders.push(
-                text(format!(
-                    "{}x{} ({:.1}s) -> {}",
-                    clip.width, clip.height, clip.duration_sec, clip.output_path
-                ))
-                .size(11)
-                .color(p.accent)
-                .wrapping(text::Wrapping::WordOrGlyph),
-            );
+            renders = renders.push(inset_card(
+                column![
+                    row![
+                        badge(format!("{}x{}", clip.width, clip.height), BadgeTone::Accent, mode),
+                        badge(format!("{:.1}s", clip.duration_sec), BadgeTone::Neutral, mode),
+                        badge(clip.encoder_used.clone(), BadgeTone::Neutral, mode),
+                    ]
+                    .spacing(6),
+                    text(clip.output_path.clone())
+                        .size(11)
+                        .color(p.text_secondary)
+                        .wrapping(text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(4),
+                mode,
+                false,
+            ));
         }
         out = out.push(renders);
     }
@@ -449,51 +642,87 @@ fn render_framing_tab<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Messa
                 .size(12)
                 .color(p.text_secondary)
         )
-        .width(105),
+        .width(96),
         container(
             slider(-1.0..=1.0, studio.pan_offset.value(), Message::PanChanged)
                 .step(0.05_f32)
                 .style(slider_style(mode)),
         )
         .width(Fill),
+        pill_button("Kiri", false, mode, Message::PanChanged(-0.7)),
+        pill_button("Tengah", false, mode, Message::PanChanged(0.0)),
+        pill_button("Kanan", false, mode, Message::PanChanged(0.7)),
     ]
-    .spacing(12)
+    .spacing(6)
     .align_y(Alignment::Center);
 
-    let bottom_row = row![
+    let vision_mode_row = row![
+        text("ONNX Subject:").size(11).color(p.text_muted),
+        pill_button(
+            "Auto",
+            studio.vision_subject_mode == "auto",
+            mode,
+            Message::SelectVisionSubjectMode("auto".to_string()),
+        ),
+        pill_button(
+            if is_en { "Human & Animal" } else { "Manusia & Hewan" },
+            studio.vision_subject_mode == "human_animal",
+            mode,
+            Message::SelectVisionSubjectMode("human_animal".to_string()),
+        ),
+        pill_button(
+            "Anime / 2D / 3D",
+            studio.vision_subject_mode == "anime_character",
+            mode,
+            Message::SelectVisionSubjectMode("anime_character".to_string()),
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center)
+    .wrap();
+
+    let vision_tier_row = row![
+        text(if is_en { "Model Tier:" } else { "Akurasi:" }).size(11).color(p.text_muted),
+        pill_button(
+            if is_en { "Light" } else { "Ringan" },
+            studio.vision_model_tier == "light",
+            mode,
+            Message::SelectVisionModelTier("light".to_string()),
+        ),
+        pill_button(
+            if is_en { "Medium" } else { "Sedang" },
+            studio.vision_model_tier == "medium",
+            mode,
+            Message::SelectVisionModelTier("medium".to_string()),
+        ),
+        pill_button(
+            if is_en { "Heavy" } else { "Berat" },
+            studio.vision_model_tier == "heavy",
+            mode,
+            Message::SelectVisionModelTier("heavy".to_string()),
+        ),
+        space().width(Fill),
         pill_button(
             if studio.auto_track_face {
-                "Auto-Track ON (ONNX Vision)"
+                "Auto-Track: ON"
             } else {
-                "Auto-Track OFF"
+                "Auto-Track: OFF"
             },
             studio.auto_track_face,
             mode,
             Message::ToggleAutoTrack,
         ),
-        space().width(Fill),
-        pill_button(
-            if is_en { "Set In = Now" } else { "In = Posisi" },
-            false,
-            mode,
-            Message::SetInCurrent,
-        ),
-        pill_button(
-            if is_en { "Set Out = Now" } else { "Out = Posisi" },
-            false,
-            mode,
-            Message::SetOutCurrent,
-        ),
     ]
-    .spacing(8)
+    .spacing(6)
+    .align_y(Alignment::Center)
     .wrap();
 
-    column![mode_row.wrap(), pan_row, bottom_row]
-        .spacing(12)
+    column![mode_row.wrap(), pan_row, vision_mode_row, vision_tier_row]
+        .spacing(10)
         .into()
 }
 
-fn render_chapters_tab<'a>(model: &'a AppModel) -> Element<'a, Message> {
+fn render_chapters_tab<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message> {
     let mode = model.theme_mode;
     let p = CalmPalette::for_mode(mode);
     let dur = model.studio.duration_sec();
@@ -505,20 +734,24 @@ fn render_chapters_tab<'a>(model: &'a AppModel) -> Element<'a, Message> {
         .unwrap_or(&[]);
 
     if chapters.is_empty() {
-        return text("Belum ada bab terdeteksi untuk proyek ini.")
-            .size(12)
-            .color(p.text_muted)
-            .into();
+        return text(if is_en {
+            "No chapters detected for this project yet."
+        } else {
+            "Belum ada bab terdeteksi untuk proyek ini."
+        })
+        .size(12)
+        .color(p.text_muted)
+        .into();
     }
 
     let mut col = column![].spacing(6);
     for ch in chapters.iter().take(8) {
         let start = ch.start_sec;
-        let ts = crate::domain::PlaybackPosition::clamped(start, dur).format_mm_ss();
+        let ts = PlaybackPosition::clamped(start, dur).format_mm_ss();
         col = col.push(
             button(
                 row![
-                    text(ts).size(12).color(p.accent),
+                    badge(ts, BadgeTone::Accent, mode),
                     text(ch.title.clone()).size(12).color(p.text),
                 ]
                 .spacing(10)
@@ -591,13 +824,17 @@ fn render_composer_column<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, M
             let tags_len = studio.yt_tags.chars().count();
 
             let mut header_row = row![
-                text("Judul YouTube (live score_title)")
+                text(if is_en { "YouTube Title (live CTR)" } else { "Judul YouTube (Audit CTR)" })
                     .size(12)
                     .color(p.text_secondary),
                 space().width(Fill),
-                text(format!("{title_len}/100"))
+                text(format!("{title_len}/{}", YouTubeTitle::MAX_CHARS))
                     .size(12)
-                    .color(if title_len > 100 { p.danger } else { p.text_muted }),
+                    .color(if title_len > YouTubeTitle::MAX_CHARS {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    }),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
@@ -624,6 +861,19 @@ fn render_composer_column<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, M
             .style(input_style(mode));
 
             let mut col = column![column![header_row, title_input].spacing(6)].spacing(10);
+
+            if let Some(sc) = &studio.title_score {
+                let mut audit_col = column![].spacing(4);
+                for st in sc.strengths.iter().take(2) {
+                    audit_col = audit_col.push(text(format!("+ {st}")).size(11).color(p.accent));
+                }
+                for wn in sc.warnings.iter().take(2) {
+                    audit_col = audit_col.push(text(format!("! {wn}")).size(11).color(p.amber));
+                }
+                if !sc.strengths.is_empty() || !sc.warnings.is_empty() {
+                    col = col.push(inset_card(audit_col, mode, false));
+                }
+            }
 
             let variants = studio
                 .seo
@@ -652,15 +902,23 @@ fn render_composer_column<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, M
             }
 
             let desc_text = if studio.yt_description.trim().is_empty() {
-                "Impor video atau Demo Video untuk menghasilkan deskripsi SEO otomatis."
+                if is_en {
+                    "Import a video or click Demo Video to auto-generate SEO description."
+                } else {
+                    "Impor video atau Demo Video untuk menghasilkan deskripsi SEO otomatis."
+                }
             } else {
                 studio.yt_description.as_str()
             };
             col = col.push(inset_card(
                 column![
-                    text("Deskripsi YouTube (Generated by kanalcast-core)")
-                        .size(11)
-                        .color(p.text_muted),
+                    text(if is_en {
+                        "YouTube Description (kanalcast-core)"
+                    } else {
+                        "Deskripsi YouTube (kanalcast-core)"
+                    })
+                    .size(11)
+                    .color(p.text_muted),
                     text(desc_text)
                         .size(12)
                         .color(p.text)
@@ -695,22 +953,124 @@ fn render_composer_column<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, M
             col.into()
         }
         PlatformTarget::YouTubeShorts => {
-            inset_card(kv_row("Shorts Title", studio.shorts_title.clone(), mode), mode, false).into()
+            let input = text_input("Shorts Title (#Shorts <= 100 chars)...", &studio.shorts_title)
+                .on_input(|v| Message::PlatformCaptionChanged {
+                    target: PlatformTarget::YouTubeShorts,
+                    value: v,
+                })
+                .padding(9)
+                .size(12)
+                .style(input_style(mode));
+            column![
+                row![
+                    badge("9:16 Vertical <= 180s", BadgeTone::Accent, mode),
+                    space().width(Fill),
+                    text(format!("{}/100", studio.shorts_title.chars().count()))
+                        .size(11)
+                        .color(p.text_muted),
+                ],
+                input,
+                inset_card(kv_row("Description", studio.ig_caption.clone(), mode), mode, false),
+            ]
+            .spacing(8)
+            .into()
         }
-        PlatformTarget::Instagram => inset_card(
-            kv_row("Instagram Reels Caption", studio.ig_caption.clone(), mode),
-            mode,
-            false,
-        )
-        .into(),
+        PlatformTarget::Instagram => {
+            let input = text_input("Caption Instagram Reels...", &studio.ig_caption)
+                .on_input(|v| Message::PlatformCaptionChanged {
+                    target: PlatformTarget::Instagram,
+                    value: v,
+                })
+                .padding(9)
+                .size(12)
+                .style(input_style(mode));
+            column![
+                badge("Meta Graph v25.0 Reels (9:16)", BadgeTone::Accent, mode),
+                input,
+                inset_card(kv_row("Hashtags", studio.yt_tags.clone(), mode), mode, false),
+            ]
+            .spacing(8)
+            .into()
+        }
         PlatformTarget::TikTok => {
-            inset_card(kv_row("TikTok Caption", studio.tt_caption.clone(), mode), mode, false).into()
+            let input = text_input("Caption TikTok...", &studio.tt_caption)
+                .on_input(|v| Message::PlatformCaptionChanged {
+                    target: PlatformTarget::TikTok,
+                    value: v,
+                })
+                .padding(9)
+                .size(12)
+                .style(input_style(mode));
+            column![
+                row![
+                    pill_button(
+                        if studio.tiktok_post_mode == "DIRECT_POST" {
+                            "Mode: DIRECT_POST"
+                        } else {
+                            "Mode: UPLOAD (Draft Inbox)"
+                        },
+                        studio.tiktok_post_mode == "DIRECT_POST",
+                        mode,
+                        Message::ToggleTikTokPostMode,
+                    ),
+                    space().width(Fill),
+                    badge("10 MB Chunked", BadgeTone::Neutral, mode),
+                ],
+                input,
+            ]
+            .spacing(8)
+            .into()
         }
         PlatformTarget::Facebook => {
-            inset_card(kv_row("Facebook Title", studio.fb_title.clone(), mode), mode, false).into()
+            let input = text_input("Judul / Caption Facebook...", &studio.fb_title)
+                .on_input(|v| Message::PlatformCaptionChanged {
+                    target: PlatformTarget::Facebook,
+                    value: v,
+                })
+                .padding(9)
+                .size(12)
+                .style(input_style(mode));
+            column![
+                pill_button(
+                    if studio.fb_as_reel {
+                        "Format: Facebook Reel 9:16"
+                    } else {
+                        "Format: Feed Video"
+                    },
+                    studio.fb_as_reel,
+                    mode,
+                    Message::ToggleFacebookReel,
+                ),
+                input,
+            ]
+            .spacing(8)
+            .into()
         }
         PlatformTarget::Threads => {
-            inset_card(kv_row("Threads Post", studio.th_text.clone(), mode), mode, false).into()
+            let th_len = studio.th_text.chars().count();
+            let input = text_input("Teks Threads (maks 500 karakter)...", &studio.th_text)
+                .on_input(|v| Message::PlatformCaptionChanged {
+                    target: PlatformTarget::Threads,
+                    value: v,
+                })
+                .padding(9)
+                .size(12)
+                .style(input_style(mode));
+            column![
+                row![
+                    badge("Text-only zero R2", BadgeTone::Accent, mode),
+                    space().width(Fill),
+                    text(format!("{th_len}/500"))
+                        .size(12)
+                        .color(if th_len > 500 { p.danger } else { p.text_muted }),
+                ],
+                input,
+                progress_bar(0.0..=500.0, (th_len as f32).min(500.0))
+                    .girth(6)
+                    .style(progress_bar_style(mode, th_len > 500)),
+            ]
+            .spacing(8)
+            .into()
         }
     };
 

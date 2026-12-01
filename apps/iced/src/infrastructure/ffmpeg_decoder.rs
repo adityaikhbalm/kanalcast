@@ -1,6 +1,6 @@
 use crate::application::FrameDecoderPort;
 use crate::domain::{
-    DomainError, FrameBuffer, FrameSequence, PlaybackPosition, VideoDimensions,
+    AppBoundaryError, FrameBuffer, FrameSequence, PlaybackPosition, VideoDimensions,
 };
 use kanalcast_core::http::kanalcast_temp_dir;
 use std::io::Read;
@@ -62,7 +62,7 @@ fn spawn_ffmpeg_rgba_pipe(
     dims: VideoDimensions,
     fps: Option<u32>,
     single_frame: bool,
-) -> Result<ChildProcessGuard, DomainError> {
+) -> Result<ChildProcessGuard, AppBoundaryError> {
     let scale_filter = if let Some(rate) = fps {
         format!(
             "fps={rate},scale={}:{}:flags=fast_bilinear",
@@ -96,9 +96,9 @@ fn spawn_ffmpeg_rgba_pipe(
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
 
-    let child = cmd
-        .spawn()
-        .map_err(|e| DomainError::MediaPipeline(format!("Failed to spawn '{ffmpeg_bin}': {e}")))?;
+    let child = cmd.spawn().map_err(|e| {
+        AppBoundaryError::MediaPipeline(format!("Failed to spawn '{ffmpeg_bin}': {e}"))
+    })?;
     Ok(ChildProcessGuard::new(child))
 }
 
@@ -141,10 +141,11 @@ impl FfmpegFrameDecoder {
         true
     }
 
-    pub fn generate_demo_video(ffmpeg_bin: &str) -> Result<PathBuf, DomainError> {
+    pub fn generate_demo_video(ffmpeg_bin: &str) -> Result<PathBuf, AppBoundaryError> {
         let dir = kanalcast_temp_dir().join("kanalcast_iced_demo");
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| DomainError::MediaPipeline(format!("Cannot create demo dir: {e}")))?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            AppBoundaryError::MediaPipeline(format!("Cannot create demo dir: {e}"))
+        })?;
         let out_path = dir.join("kanalcast_demo_16x9.mp4");
         if out_path.is_file() {
             if let Ok(meta) = std::fs::metadata(&out_path) {
@@ -183,11 +184,13 @@ impl FfmpegFrameDecoder {
             .stderr(Stdio::null())
             .status()
             .map_err(|e| {
-                DomainError::MediaPipeline(format!("Failed to launch FFmpeg demo generator: {e}"))
+                AppBoundaryError::MediaPipeline(format!(
+                    "Failed to launch FFmpeg demo generator: {e}"
+                ))
             })?;
 
         if !status.success() {
-            return Err(DomainError::MediaPipeline(
+            return Err(AppBoundaryError::MediaPipeline(
                 "FFmpeg demo video generation exited with non-zero status".to_string(),
             ));
         }

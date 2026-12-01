@@ -1,5 +1,6 @@
 use crate::domain::{
-    DomainError, FrameBuffer, FrameSequence, PlaybackPosition, RenderJob, Validated, VideoDimensions,
+    AppBoundaryError, FrameBuffer, FrameSequence, PlaybackPosition, RenderRequest, Validated,
+    VideoDimensions,
 };
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::models::{
@@ -8,20 +9,25 @@ use kanalcast_core::models::{
 };
 use std::path::{Path, PathBuf};
 
-/// Outbound port for local configuration, keyring status, SQLite queue, and FFmpeg health.
+/// Outbound port for local configuration, keyring status, SQLite queue, projects, and FFmpeg health.
 pub trait TelemetryRepositoryPort {
     fn load_config(&self) -> AppConfig;
+    fn save_config(&self, config: AppConfig) -> Result<AppConfig, AppBoundaryError>;
     fn check_ffmpeg(&self, cfg: &AppConfig) -> Option<String>;
     fn load_credentials(&self, cfg: &AppConfig) -> Vec<PlatformCredentialStatus>;
     fn load_algorithm_report(&self, cfg: &AppConfig) -> AlgorithmReport;
     fn load_jobs(&self) -> Vec<ScheduledJob>;
-    fn load_latest_project(&self) -> Option<ProjectImport>;
+    fn load_projects(&self) -> Vec<ProjectImport>;
 }
 
 /// Outbound port for importing a local MP4/folder project or generating a sample 16:9 clip.
 pub trait ProjectImporterPort {
-    fn import_project(&self, path: &Path, cfg: &AppConfig) -> Result<ProjectImport, DomainError>;
-    fn generate_demo_video(&self, ffmpeg_bin: &str) -> Result<PathBuf, DomainError>;
+    fn import_project(
+        &self,
+        path: &Path,
+        cfg: &AppConfig,
+    ) -> Result<ProjectImport, AppBoundaryError>;
+    fn generate_demo_video(&self, ffmpeg_bin: &str) -> Result<PathBuf, AppBoundaryError>;
 }
 
 /// Outbound port for executing validated 9:16 vertical clip rendering.
@@ -29,9 +35,9 @@ pub trait ClipRendererPort {
     fn render_vertical_clip(
         &self,
         cfg: &AppConfig,
-        job: RenderJob<Validated>,
-        output_path: &Path,
-    ) -> Result<ClipResult, DomainError>;
+        request: RenderRequest<Validated>,
+        output_dir: &Path,
+    ) -> Result<ClipResult, AppBoundaryError>;
 }
 
 /// Outbound port for deterministic offline SEO packaging and real-time title CTR scoring.

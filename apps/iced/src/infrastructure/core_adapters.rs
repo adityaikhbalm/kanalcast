@@ -2,26 +2,53 @@ use crate::application::{
     ClipRendererPort, FileDialogPort, ProjectImporterPort, SeoAnalysisPort,
     TelemetryRepositoryPort,
 };
-use crate::domain::{DomainError, RenderJob, Validated};
+use crate::domain::{AppBoundaryError, RenderRequest, Validated};
 use crate::infrastructure::ffmpeg_decoder::FfmpegFrameDecoder;
 use kanalcast_core::analytics::build_algorithm_report;
-use kanalcast_core::config::{AppConfig, SecretStore, db_path};
-use kanalcast_core::db::Database;
+use kanalcast_core::application::{CoreServices, LocalCorePorts};
+use kanalcast_core::config::{AppConfig, SecretStore};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
     AlgorithmReport, ClipResult, PlatformCredentialStatus, ProjectImport, ScheduledJob, SeoPackage,
     TitleScore,
 };
+use kanalcast_core::ports::{CorePorts, MediaProcessorPort};
 use kanalcast_core::seo::{generate_seo_package, import_project, score_title};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-/// Production adapter backed by `AppConfig`, OS Keyring (`SecretStore`), SQLite (`Database`), and FFmpeg probe.
-#[derive(Default)]
-pub struct CoreTelemetryRepository;
+/// Production adapter backed by shared `CoreServices<LocalCorePorts>` (config, keyring, SQLite, FFmpeg).
+pub struct CoreTelemetryRepository {
+    services: Option<Arc<CoreServices<LocalCorePorts>>>,
+}
+
+impl CoreTelemetryRepository {
+    #[must_use]
+    pub fn new(services: Option<Arc<CoreServices<LocalCorePorts>>>) -> Self {
+        Self { services }
+    }
+}
 
 impl TelemetryRepositoryPort for CoreTelemetryRepository {
     fn load_config(&self) -> AppConfig {
-        AppConfig::load().unwrap_or_default()
+        self.services
+            .as_ref()
+            .and_then(|s| s.load_system_telemetry(env!("CARGO_PKG_VERSION")).ok())
+            .map(|t| t.config)
+            .or_else(|| AppConfig::load().ok())
+            .unwrap_or_default()
+    }
+
+    fn save_config(&self, config: AppConfig) -> Result<AppConfig, AppBoundaryError> {
+        if let Some(ref svc) = self.services {
+            svc.save_validated_config(config)
+                .map_err(|e| AppBoundaryError::ConfigSaveFailed(e.to_string()))
+        } else {
+            config
+                .save()
+                .map_err(|e| AppBoundaryError::ConfigSaveFailed(e.to_string()))?;
+            Ok(config)
+        }
     }
 
     fn check_ffmpeg(&self, cfg: &AppConfig) -> Option<String> {
@@ -33,61 +60,90 @@ impl TelemetryRepositoryPort for CoreTelemetryRepository {
     }
 
     fn load_algorithm_report(&self, cfg: &AppConfig) -> AlgorithmReport {
-        let snapshots = db_path()
-            .ok()
-            .and_then(|p| Database::open(&p).ok())
-            .and_then(|d| d.latest_metrics(None).ok())
-            .unwrap_or_default();
-        build_algorithm_report(&snapshots, &cfg.timezone)
+        self.services
+            .as_ref()
+            .and_then(|s| s.build_algorithm_report().ok())
+            .unwrap_or_else(|| build_algorithm_report(&[], &cfg.timezone))
     }
 
     fn load_jobs(&self) -> Vec<ScheduledJob> {
-        db_path()
-            .ok()
-            .and_then(|p| Database::open(&p).ok())
-            .and_then(|d| d.list_jobs(None).ok())
+        self.services
+            .as_ref()
+            .and_then(|s| s.list_jobs().ok())
             .unwrap_or_default()
     }
 
-    fn load_latest_project(&self) -> Option<ProjectImport> {
-        db_path()
-            .ok()
-            .and_then(|p| Database::open(&p).ok())
-            .and_then(|d| d.list_projects().ok())
-            .and_then(|list| list.into_iter().next())
+    fn load_projects(&self) -> Vec<ProjectImport> {
+        self.services
+            .as_ref()
+            .and_then(|s| s.list_projects().ok())
+            .unwrap_or_default()
     }
 }
 
 /// Production project importer + FFmpeg 16:9 sample generator adapter.
-#[derive(Default)]
-pub struct CoreProjectImporter;
+pub struct CoreProjectImporter {
+    services: Option<Arc<CoreServices<LocalCorePorts>>>,
+}
+
+impl CoreProjectImporter {
+    #[must_use]
+    pub fn new(services: Option<Arc<CoreServices<LocalCorePorts>>>) -> Self {
+        Self { services }
+    }
+}
 
 impl ProjectImporterPort for CoreProjectImporter {
-    fn import_project(&self, path: &Path, cfg: &AppConfig) -> Result<ProjectImport, DomainError> {
-        import_project(path, cfg).map_err(|e| DomainError::ImportFailed(e.to_string()))
+    fn import_project(
+        &self,
+        path: &Path,
+        cfg: &AppConfig,
+    ) -> Result<ProjectImport, AppBoundaryError> {
+        if let Some(ref svc) = self.services {
+            svc.import_and_save_project(path)
+                .map_err(|e| AppBoundaryError::ImportFailed(e.to_string()))
+        } else {
+            import_project(path, cfg).map_err(|e| AppBoundaryError::ImportFailed(e.to_string()))
+        }
     }
 
-    fn generate_demo_video(&self, ffmpeg_bin: &str) -> Result<PathBuf, DomainError> {
+    fn generate_demo_video(&self, ffmpeg_bin: &str) -> Result<PathBuf, AppBoundaryError> {
         FfmpegFrameDecoder::generate_demo_video(ffmpeg_bin)
     }
 }
 
-/// Production vertical clip renderer adapter delegating to `kanalcast_core::media::MediaEngine`.
-#[derive(Default)]
-pub struct CoreClipRenderer;
+/// Production vertical clip renderer adapter delegating through shared `kanalcast_core` media port.
+pub struct CoreClipRenderer {
+    services: Option<Arc<CoreServices<LocalCorePorts>>>,
+}
+
+impl CoreClipRenderer {
+    #[must_use]
+    pub fn new(services: Option<Arc<CoreServices<LocalCorePorts>>>) -> Self {
+        Self { services }
+    }
+}
 
 impl ClipRendererPort for CoreClipRenderer {
     fn render_vertical_clip(
         &self,
         cfg: &AppConfig,
-        job: RenderJob<Validated>,
-        output_path: &Path,
-    ) -> Result<ClipResult, DomainError> {
-        let (input_path, preset) = job.into_preset_and_path();
-        let engine = MediaEngine::from_config(cfg);
-        engine
-            .render_vertical_clip(&input_path, output_path, &preset, None)
-            .map_err(|e| DomainError::RenderFailed(e.to_string()))
+        request: RenderRequest<Validated>,
+        output_dir: &Path,
+    ) -> Result<ClipResult, AppBoundaryError> {
+        if let Some(ref svc) = self.services {
+            svc.ports()
+                .media()
+                .render_clip(request, cfg, output_dir, None, None, None)
+                .map_err(|e| AppBoundaryError::RenderFailed(e.to_string()))
+        } else {
+            let (input_path, preset) = request.into_preset_and_path();
+            let stamp = chrono::Utc::now().format("%H%M%S");
+            let output_path = output_dir.join(format!("iced_clip_{stamp}.mp4"));
+            MediaEngine::from_config(cfg)
+                .render_vertical_clip(&input_path, &output_path, &preset, None)
+                .map_err(|e| AppBoundaryError::RenderFailed(e.to_string()))
+        }
     }
 }
 

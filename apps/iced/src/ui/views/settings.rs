@@ -1,15 +1,17 @@
 use crate::application::AppModel;
-use crate::domain::{Locale, SettingsSubTab};
+use crate::domain::{Locale, OperationFeedback, SettingsSubTab};
 use crate::ui::app::Message;
-use crate::ui::theme::{BadgeTone, CalmPalette, badge, inset_card, kv_row, panel_card, pill_button};
-use iced::widget::{column, container, row, space, text};
+use crate::ui::theme::{
+    BadgeTone, CalmPalette, badge, input_style, inset_card, kv_row, panel_card, pill_button,
+    primary_button,
+};
+use iced::widget::{column, container, row, space, text, text_input};
 use iced::{Alignment, Element, Fill};
 
 pub fn view<'a>(model: &'a AppModel) -> Element<'a, Message> {
     let mode = model.theme_mode;
     let p = CalmPalette::for_mode(mode);
     let is_en = model.locale == Locale::En;
-    let cfg = &model.telemetry.config;
 
     let subtabs = [
         (
@@ -30,23 +32,38 @@ pub fn view<'a>(model: &'a AppModel) -> Element<'a, Message> {
         ),
     ];
 
-    let header = column![
-        text(if is_en {
-            "Settings & Secure Credentials"
-        } else {
-            "Pengaturan & Kredensial Aman"
-        })
-        .size(22)
-        .color(p.text),
-        text(if is_en {
-            "Reads directly from config.toml and OS Keyring via kanalcast-core."
-        } else {
-            "Membaca langsung dari config.toml dan OS Keyring lewat kanalcast-core."
-        })
-        .size(13)
-        .color(p.text_muted),
+    let header = row![
+        column![
+            text(if is_en {
+                "Settings & Secure Credentials"
+            } else {
+                "Pengaturan & Kredensial Aman"
+            })
+            .size(22)
+            .color(p.text),
+            text(if is_en {
+                "Validates and persists to config.toml + reads OS Keyring via kanalcast-core."
+            } else {
+                "Memvalidasi & menyimpan ke config.toml + membaca OS Keyring lewat kanalcast-core."
+            })
+            .size(13)
+            .color(p.text_muted),
+        ]
+        .spacing(4),
+        space().width(Fill),
+        primary_button(
+            if model.settings_draft.dirty {
+                if is_en { "Save Settings*" } else { "Simpan Pengaturan*" }
+            } else if is_en {
+                "Save Settings"
+            } else {
+                "Simpan Pengaturan"
+            },
+            mode,
+            Message::SaveSettings,
+        ),
     ]
-    .spacing(4);
+    .align_y(Alignment::Center);
 
     let mut tabs_row = row![].spacing(8);
     for (tab, label) in subtabs {
@@ -70,17 +87,25 @@ pub fn view<'a>(model: &'a AppModel) -> Element<'a, Message> {
             ..Default::default()
         });
 
+    let feedback_el: Option<Element<'a, Message>> = match &model.settings_feedback {
+        OperationFeedback::Idle => None,
+        OperationFeedback::Busy(msg) => Some(badge(msg.clone(), BadgeTone::Amber, mode)),
+        OperationFeedback::Success(msg) => Some(badge(msg.clone(), BadgeTone::Accent, mode)),
+        OperationFeedback::Error(msg) => Some(badge(msg.clone(), BadgeTone::Danger, mode)),
+    };
+
     let body = match model.settings_subtab {
         SettingsSubTab::Accounts => render_accounts(model, is_en),
-        SettingsSubTab::AiWhisper => render_ai(cfg, mode, is_en),
+        SettingsSubTab::AiWhisper => render_ai(model, is_en),
         SettingsSubTab::Brand => render_brand(model, is_en),
         SettingsSubTab::Advanced => render_advanced(model, is_en),
     };
 
-    column![header, tabs_bar, body]
-        .spacing(16)
-        .width(Fill)
-        .into()
+    let mut col = column![header, tabs_bar].spacing(14).width(Fill);
+    if let Some(fb) = feedback_el {
+        col = col.push(fb);
+    }
+    col.push(body).into()
 }
 
 fn render_accounts<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message> {
@@ -149,12 +174,12 @@ fn render_accounts<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message>
     panel_card(list, mode).into()
 }
 
-fn render_ai<'a>(
-    cfg: &kanalcast_core::AppConfig,
-    mode: crate::domain::ThemeMode,
-    is_en: bool,
-) -> Element<'a, Message> {
+fn render_ai<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message> {
+    let mode = model.theme_mode;
     let p = CalmPalette::for_mode(mode);
+    let cfg = &model.telemetry.config;
+    let draft = &model.settings_draft;
+
     panel_card(
         column![
             text(if is_en {
@@ -168,15 +193,66 @@ fn render_ai<'a>(
             kv_row("LLM Model", cfg.llm_model.clone(), mode),
             kv_row("Whisper Mode", cfg.whisper_mode.clone(), mode),
             kv_row("Whisper Offline Model", cfg.whisper_offline_model.clone(), mode),
-            kv_row("ONNX Subject Mode", cfg.vision_subject_mode.clone(), mode),
-            kv_row("ONNX Model Tier", cfg.vision_model_tier.clone(), mode),
-            kv_row(
-                "Auto-Whisper on Import",
-                if cfg.auto_whisper_on_import { "Enabled" } else { "Disabled" },
-                mode,
-            ),
+            row![
+                text("ONNX Subject Mode:").size(12).color(p.text_muted),
+                pill_button(
+                    "auto",
+                    draft.vision_subject_mode == "auto",
+                    mode,
+                    Message::SelectSettingsVisionMode("auto".to_string()),
+                ),
+                pill_button(
+                    "human_animal",
+                    draft.vision_subject_mode == "human_animal",
+                    mode,
+                    Message::SelectSettingsVisionMode("human_animal".to_string()),
+                ),
+                pill_button(
+                    "anime_character",
+                    draft.vision_subject_mode == "anime_character",
+                    mode,
+                    Message::SelectSettingsVisionMode("anime_character".to_string()),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+            row![
+                text("ONNX Model Tier:").size(12).color(p.text_muted),
+                pill_button(
+                    "light",
+                    draft.vision_model_tier == "light",
+                    mode,
+                    Message::SelectSettingsVisionTier("light".to_string()),
+                ),
+                pill_button(
+                    "medium",
+                    draft.vision_model_tier == "medium",
+                    mode,
+                    Message::SelectSettingsVisionTier("medium".to_string()),
+                ),
+                pill_button(
+                    "heavy",
+                    draft.vision_model_tier == "heavy",
+                    mode,
+                    Message::SelectSettingsVisionTier("heavy".to_string()),
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            row![
+                text("Auto-Whisper on Import:").size(12).color(p.text_muted),
+                pill_button(
+                    if draft.auto_whisper_on_import { "Enabled" } else { "Disabled" },
+                    draft.auto_whisper_on_import,
+                    mode,
+                    Message::ToggleSettingsAutoWhisper,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
-        .spacing(4),
+        .spacing(8),
         mode,
     )
     .into()
@@ -185,15 +261,15 @@ fn render_ai<'a>(
 fn render_brand<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message> {
     let mode = model.theme_mode;
     let p = CalmPalette::for_mode(mode);
-    let cfg = &model.telemetry.config;
+    let draft = &model.settings_draft;
 
     panel_card(
         column![
             row![
                 text(if is_en {
-                    "Channel Defaults & Theme"
+                    "Channel Defaults & Timezone"
                 } else {
-                    "Preferensi Kanal & Tema"
+                    "Preferensi Kanal & Zona Waktu"
                 })
                 .size(15)
                 .color(p.text),
@@ -206,34 +282,76 @@ fn render_brand<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message> {
                 ),
             ]
             .align_y(Alignment::Center),
-            kv_row("UI Language", model.locale.label(), mode),
-            kv_row("Audience Timezone", cfg.timezone.clone(), mode),
-            kv_row("Trend Region", cfg.trend_default_region.clone(), mode),
-            kv_row(
-                "YouTube Category ID",
-                cfg.youtube_default_category_id.clone(),
-                mode,
-            ),
-            kv_row(
-                "Brand Default Tags",
-                if cfg.brand_default_tags.is_empty() {
-                    "(not configured)".to_string()
-                } else {
-                    cfg.brand_default_tags.clone()
-                },
-                mode,
-            ),
+            row![
+                text("Timezone (IANA):").size(12).color(p.text_muted),
+                pill_button(
+                    "WIB",
+                    draft.timezone == "Asia/Jakarta",
+                    mode,
+                    Message::UpdateSettingsTimezone("Asia/Jakarta".into()),
+                ),
+                pill_button(
+                    "WITA",
+                    draft.timezone == "Asia/Makassar",
+                    mode,
+                    Message::UpdateSettingsTimezone("Asia/Makassar".into()),
+                ),
+                pill_button(
+                    "WIT",
+                    draft.timezone == "Asia/Jayapura",
+                    mode,
+                    Message::UpdateSettingsTimezone("Asia/Jayapura".into()),
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text_input("Asia/Jakarta", &draft.timezone)
+                .on_input(Message::UpdateSettingsTimezone)
+                .padding(8)
+                .size(12)
+                .style(input_style(mode)),
+            row![
+                text("Trend Default Region:").size(12).color(p.text_muted),
+                for_region_pill("ID", &draft.trend_default_region, mode),
+                for_region_pill("US", &draft.trend_default_region, mode),
+                for_region_pill("JP", &draft.trend_default_region, mode),
+                for_region_pill("KR", &draft.trend_default_region, mode),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            text(if is_en { "Default Tags:" } else { "Tag Bawaan:" })
+                .size(12)
+                .color(p.text_muted),
+            text_input("edukasi, tutorial, kreator", &draft.brand_default_tags)
+                .on_input(Message::UpdateSettingsBrandTags)
+                .padding(8)
+                .size(12)
+                .style(input_style(mode)),
         ]
-        .spacing(4),
+        .spacing(8),
         mode,
     )
     .into()
+}
+
+fn for_region_pill<'a>(
+    code: &'static str,
+    active_code: &str,
+    mode: crate::domain::ThemeMode,
+) -> iced::widget::Button<'a, Message> {
+    pill_button(
+        code,
+        active_code == code,
+        mode,
+        Message::SelectSettingsTrendRegion(code.to_string()),
+    )
 }
 
 fn render_advanced<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message> {
     let mode = model.theme_mode;
     let p = CalmPalette::for_mode(mode);
     let cfg = &model.telemetry.config;
+    let draft = &model.settings_draft;
 
     panel_card(
         column![
@@ -265,7 +383,17 @@ fn render_advanced<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message>
                     .unwrap_or_else(|| "Not detected".to_string()),
                 mode,
             ),
-            kv_row("TikTok Post Mode", cfg.tiktok_post_mode.clone(), mode),
+            row![
+                text("TikTok Post Mode:").size(12).color(p.text_muted),
+                pill_button(
+                    draft.tiktok_post_mode.clone(),
+                    draft.tiktok_post_mode == "DIRECT_POST",
+                    mode,
+                    Message::ToggleSettingsTikTokMode,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
             kv_row(
                 "Cloudflare R2 Bucket",
                 if cfg.r2_bucket.is_empty() {
@@ -276,7 +404,7 @@ fn render_advanced<'a>(model: &'a AppModel, is_en: bool) -> Element<'a, Message>
                 mode,
             ),
         ]
-        .spacing(4),
+        .spacing(8),
         mode,
     )
     .into()

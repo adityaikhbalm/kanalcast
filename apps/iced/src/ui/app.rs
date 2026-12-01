@@ -2,13 +2,15 @@ use crate::application::{
     AppCommand, AppEffect, AppModel, AppUseCases, RuntimePorts, TelemetrySnapshot, reduce,
 };
 use crate::domain::{
-    ClipBuilderMode, DomainError, FrameBuffer, FrameSequence, NavTab, PlatformTarget,
-    SettingsSubTab, StudioToolTab,
+    AppBoundaryError, CalendarStatusFilter, ClipBuilderMode, DashboardDataMode, FrameBuffer,
+    FrameSequence, NavTab, PlatformFilter, PlatformTarget, SettingsSubTab, StageViewMode,
+    StudioToolTab, SubtitlePreset,
 };
 use crate::ui::theme::{canvas_style, iced_theme};
 use crate::ui::views::{dashboard, secondary, settings, sidebar, studio};
 use iced::widget::{column, container, image, row, scrollable};
 use iced::{Element, Fill, Subscription, Task, Theme};
+use kanalcast_core::config::AppConfig;
 use kanalcast_core::models::{ClipPreset, ClipResult, ProjectImport, SeoPackage, VerticalCropMode};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -16,24 +18,49 @@ use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    ToggleSidebar,
     SelectNav(NavTab),
     SelectSettingsSubTab(SettingsSubTab),
     ToggleTheme,
     ToggleLocale,
     RefreshTelemetry,
+    SelectDashboardDataMode(DashboardDataMode),
+    SelectDashboardPlatform(PlatformFilter),
+    UseSlotInStudio(String),
+    SelectTrendRegion(String),
+    SelectCalendarFilter(CalendarStatusFilter),
+    SelectStageViewMode(StageViewMode),
     SelectToolTab(StudioToolTab),
     SelectBuilderMode(ClipBuilderMode),
     ToggleMontageCrossfade,
+    AddCurrentRangeToMontage,
+    MoveMontageSegment {
+        index: usize,
+        up: bool,
+    },
+    RemoveMontageSegment(usize),
     SelectPlatformTarget(PlatformTarget),
     SelectCropMode(VerticalCropMode),
     PanChanged(f32),
     ToggleAutoTrack,
+    SelectVisionSubjectMode(String),
+    SelectVisionModelTier(String),
+    ToggleBurnSubtitles,
+    SelectSubtitlePreset(SubtitlePreset),
+    ToggleRemoveSilence,
+    ToggleVoiceEnhance,
+    ToggleTikTokPostMode,
+    ToggleFacebookReel,
     SetInCurrent,
     SetOutCurrent,
     SelectPreset(Box<ClipPreset>),
     JumpChapter(f64),
     YoutubeTitleChanged(String),
     SelectTitleVariant(String),
+    PlatformCaptionChanged {
+        target: PlatformTarget,
+        value: String,
+    },
     TogglePlayback,
     SeekBy(f64),
     ScrubPermille(f32),
@@ -41,16 +68,26 @@ pub enum Message {
     PickVideo,
     PickFolder,
     PickedPath(Option<PathBuf>),
+    SwitchSavedProject(Box<ProjectImport>),
     LoadDemo,
     RenderVerticalClip,
+    UpdateSettingsTimezone(String),
+    UpdateSettingsBrandTags(String),
+    SelectSettingsTrendRegion(String),
+    SelectSettingsVisionMode(String),
+    SelectSettingsVisionTier(String),
+    ToggleSettingsAutoWhisper,
+    ToggleSettingsTikTokMode,
+    SaveSettings,
+    ConfigSaved(Result<Box<AppConfig>, AppBoundaryError>),
     ProjectImported {
         project: Box<ProjectImport>,
         seo: Box<SeoPackage>,
         banner: String,
     },
-    ImportFailed(DomainError),
+    ImportFailed(AppBoundaryError),
     ClipRendered(Box<ClipResult>),
-    RenderFailed(DomainError),
+    RenderFailed(AppBoundaryError),
     TelemetryLoaded(Box<TelemetrySnapshot>),
 }
 
@@ -84,7 +121,7 @@ impl<P: RuntimePorts> KanalCastIcedApp<P> {
     #[must_use]
     pub fn title(&self) -> String {
         format!(
-            "KanalCast (Iced Native - Elm MVU) v{}",
+            "KanalCast v{} (Iced Native - Calm Cobalt)",
             env!("CARGO_PKG_VERSION")
         )
     }
@@ -127,18 +164,42 @@ impl<P: RuntimePorts> KanalCastIcedApp<P> {
             Message::PickedPath(None) => Task::none(),
             other => {
                 let cmd = match other {
+                    Message::ToggleSidebar => AppCommand::ToggleSidebarCollapsed,
                     Message::SelectNav(t) => AppCommand::SelectNavTab(t),
                     Message::SelectSettingsSubTab(st) => AppCommand::SelectSettingsSubTab(st),
                     Message::ToggleTheme => AppCommand::ToggleTheme,
                     Message::ToggleLocale => AppCommand::ToggleLocale,
                     Message::RefreshTelemetry => AppCommand::RequestRefreshTelemetry,
+                    Message::SelectDashboardDataMode(m) => {
+                        AppCommand::SelectDashboardDataMode(m)
+                    }
+                    Message::SelectDashboardPlatform(pf) => AppCommand::SelectDashboardPlatform(pf),
+                    Message::UseSlotInStudio(label) => AppCommand::UseBestSlotInStudio(label),
+                    Message::SelectTrendRegion(r) => AppCommand::SelectTrendRegion(r),
+                    Message::SelectCalendarFilter(cf) => AppCommand::SelectCalendarFilter(cf),
+                    Message::SelectStageViewMode(vm) => AppCommand::SelectStageViewMode(vm),
                     Message::SelectToolTab(t) => AppCommand::SelectToolTab(t),
                     Message::SelectBuilderMode(m) => AppCommand::SelectBuilderMode(m),
                     Message::ToggleMontageCrossfade => AppCommand::ToggleMontageCrossfade,
+                    Message::AddCurrentRangeToMontage => AppCommand::AddCurrentRangeToMontage,
+                    Message::MoveMontageSegment { index, up } => {
+                        AppCommand::MoveMontageSegment { index, up }
+                    }
+                    Message::RemoveMontageSegment(idx) => AppCommand::RemoveMontageSegment(idx),
                     Message::SelectPlatformTarget(pt) => AppCommand::SelectPlatformTarget(pt),
                     Message::SelectCropMode(cm) => AppCommand::SelectCropMode(cm),
                     Message::PanChanged(val) => AppCommand::SetPanOffset(val),
                     Message::ToggleAutoTrack => AppCommand::ToggleAutoTrack,
+                    Message::SelectVisionSubjectMode(m) => {
+                        AppCommand::SelectVisionSubjectMode(m)
+                    }
+                    Message::SelectVisionModelTier(t) => AppCommand::SelectVisionModelTier(t),
+                    Message::ToggleBurnSubtitles => AppCommand::ToggleBurnSubtitles,
+                    Message::SelectSubtitlePreset(sp) => AppCommand::SelectSubtitlePreset(sp),
+                    Message::ToggleRemoveSilence => AppCommand::ToggleRemoveSilence,
+                    Message::ToggleVoiceEnhance => AppCommand::ToggleVoiceEnhance,
+                    Message::ToggleTikTokPostMode => AppCommand::ToggleTikTokPostMode,
+                    Message::ToggleFacebookReel => AppCommand::ToggleFacebookReel,
                     Message::SetInCurrent => AppCommand::SetInPointToCurrent,
                     Message::SetOutCurrent => AppCommand::SetOutPointToCurrent,
                     Message::SelectPreset(p) => AppCommand::SelectPreset(p),
@@ -146,13 +207,34 @@ impl<P: RuntimePorts> KanalCastIcedApp<P> {
                     Message::YoutubeTitleChanged(s) | Message::SelectTitleVariant(s) => {
                         AppCommand::UpdateYoutubeTitle(s)
                     }
+                    Message::PlatformCaptionChanged { target, value } => {
+                        AppCommand::UpdatePlatformCaption { target, value }
+                    }
                     Message::TogglePlayback => AppCommand::TogglePlayback,
                     Message::SeekBy(delta) => AppCommand::StepPlaybackBy(delta),
                     Message::ScrubPermille(p) => AppCommand::ScrubTimelinePermille(p),
                     Message::PickVideo => AppCommand::RequestPickVideo,
                     Message::PickFolder => AppCommand::RequestPickFolder,
+                    Message::SwitchSavedProject(proj) => AppCommand::RequestSwitchSavedProject(proj),
                     Message::LoadDemo => AppCommand::RequestLoadDemo,
                     Message::RenderVerticalClip => AppCommand::RequestRenderVerticalClip,
+                    Message::UpdateSettingsTimezone(tz) => AppCommand::UpdateSettingsTimezone(tz),
+                    Message::UpdateSettingsBrandTags(tags) => {
+                        AppCommand::UpdateSettingsBrandTags(tags)
+                    }
+                    Message::SelectSettingsTrendRegion(r) => {
+                        AppCommand::SelectSettingsTrendRegion(r)
+                    }
+                    Message::SelectSettingsVisionMode(m) => {
+                        AppCommand::SelectSettingsVisionMode(m)
+                    }
+                    Message::SelectSettingsVisionTier(t) => {
+                        AppCommand::SelectSettingsVisionTier(t)
+                    }
+                    Message::ToggleSettingsAutoWhisper => AppCommand::ToggleSettingsAutoWhisper,
+                    Message::ToggleSettingsTikTokMode => AppCommand::ToggleSettingsTikTokMode,
+                    Message::SaveSettings => AppCommand::RequestSaveSettings,
+                    Message::ConfigSaved(res) => AppCommand::ConfigSaved(res),
                     Message::ProjectImported {
                         project,
                         seo,
@@ -265,9 +347,31 @@ impl<P: RuntimePorts> KanalCastIcedApp<P> {
                                 }
                             }
                             Ok(Err(err)) => Message::ImportFailed(err),
-                            Err(join_err) => {
-                                Message::ImportFailed(DomainError::ImportFailed(join_err.to_string()))
+                            Err(join_err) => Message::ImportFailed(
+                                AppBoundaryError::ImportFailed(join_err.to_string()),
+                            ),
+                        }
+                    }));
+                }
+                AppEffect::PrepareSavedProject { project, cfg } => {
+                    let cases = self.use_cases.clone();
+                    tasks.push(Task::future(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            cases.prepare_saved_project(*project, &cfg)
+                        })
+                        .await;
+                        match res {
+                            Ok((proj, seo)) => {
+                                let banner = format!("Loaded saved project: {}", proj.name);
+                                Message::ProjectImported {
+                                    project: Box::new(proj),
+                                    seo: Box::new(seo),
+                                    banner,
+                                }
                             }
+                            Err(join_err) => Message::ImportFailed(
+                                AppBoundaryError::ImportFailed(join_err.to_string()),
+                            ),
                         }
                     }));
                 }
@@ -286,9 +390,9 @@ impl<P: RuntimePorts> KanalCastIcedApp<P> {
                                     .to_string(),
                             },
                             Ok(Err(err)) => Message::ImportFailed(err),
-                            Err(join_err) => {
-                                Message::ImportFailed(DomainError::MediaPipeline(join_err.to_string()))
-                            }
+                            Err(join_err) => Message::ImportFailed(
+                                AppBoundaryError::MediaPipeline(join_err.to_string()),
+                            ),
                         }
                     }));
                 }
@@ -296,15 +400,28 @@ impl<P: RuntimePorts> KanalCastIcedApp<P> {
                     let cases = self.use_cases.clone();
                     tasks.push(Task::future(async move {
                         let res = tokio::task::spawn_blocking(move || {
-                            cases.render_vertical_clip(&cfg, job)
+                            cases.render_vertical_clip(&cfg, *job)
                         })
                         .await;
                         match res {
                             Ok(Ok(clip)) => Message::ClipRendered(Box::new(clip)),
                             Ok(Err(err)) => Message::RenderFailed(err),
-                            Err(join_err) => {
-                                Message::RenderFailed(DomainError::RenderFailed(join_err.to_string()))
-                            }
+                            Err(join_err) => Message::RenderFailed(
+                                AppBoundaryError::RenderFailed(join_err.to_string()),
+                            ),
+                        }
+                    }));
+                }
+                AppEffect::SaveConfig(cfg) => {
+                    let cases = self.use_cases.clone();
+                    tasks.push(Task::future(async move {
+                        let res = tokio::task::spawn_blocking(move || cases.save_config(*cfg)).await;
+                        match res {
+                            Ok(Ok(saved)) => Message::ConfigSaved(Ok(Box::new(saved))),
+                            Ok(Err(err)) => Message::ConfigSaved(Err(err)),
+                            Err(join_err) => Message::ConfigSaved(Err(
+                                AppBoundaryError::ConfigSaveFailed(join_err.to_string()),
+                            )),
                         }
                     }));
                 }

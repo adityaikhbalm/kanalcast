@@ -33,7 +33,8 @@ fn main() -> iced::Result {
     .title(ProductionApp::title)
     .theme(ProductionApp::theme)
     .subscription(ProductionApp::subscription)
-    .window_size(Size::new(1340.0, 840.0))
+    .antialiasing(false)
+    .window_size(Size::new(1380.0, 860.0))
     .centered()
     .run()
 }

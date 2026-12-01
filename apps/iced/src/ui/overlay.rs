@@ -46,11 +46,24 @@ impl<Message> canvas::Program<Message> for SafeZoneCanvas {
             }
         }
 
+        // Subtle rule-of-thirds composition guides inside 9:16 crop
+        let guide_stroke = canvas::Stroke::default()
+            .with_color(with_alpha(Color::WHITE, 0.16))
+            .with_width(1.0);
+        for third in [1.0_f32 / 3.0, 2.0_f32 / 3.0] {
+            let vx = left_x + box_w * third;
+            let hy = h * third;
+            frame.stroke(&canvas::Path::line(Point::new(vx, 0.0), Point::new(vx, h)), guide_stroke);
+            frame.stroke(
+                &canvas::Path::line(Point::new(left_x, hy), Point::new(right_x, hy)),
+                guide_stroke,
+            );
+        }
+
         let top_dead_h = h * self.geometry.safe_header_frac;
         let bot_dead_h = h * self.geometry.safe_bottom_frac;
         let ui_w = box_w * self.geometry.safe_right_frac;
 
-        // Top Safe Header dead zone
         frame.fill_rectangle(
             Point::new(left_x, 0.0),
             Size::new(box_w, top_dead_h),
@@ -66,7 +79,6 @@ impl<Message> canvas::Program<Message> for SafeZoneCanvas {
             ..canvas::Text::default()
         });
 
-        // Right UI Action Buttons dead zone
         let mid_h = (h - top_dead_h - bot_dead_h).max(0.0);
         frame.fill_rectangle(
             Point::new(right_x - ui_w, top_dead_h),
@@ -83,7 +95,6 @@ impl<Message> canvas::Program<Message> for SafeZoneCanvas {
             ..canvas::Text::default()
         });
 
-        // Bottom Caption & Controls dead zone
         frame.fill_rectangle(
             Point::new(left_x, h - bot_dead_h),
             Size::new(box_w, bot_dead_h),
@@ -103,7 +114,6 @@ impl<Message> canvas::Program<Message> for SafeZoneCanvas {
             ..canvas::Text::default()
         });
 
-        // Crisp 2px Cobalt 9:16 framing border
         let border_stroke = canvas::Stroke::default()
             .with_color(Color { a: 0.95, ..p.accent })
             .with_width(2.0);

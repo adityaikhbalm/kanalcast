@@ -1,16 +1,4 @@
-use super::error::DomainError;
-use super::value_objects::{ClipRange, PanOffset};
-use kanalcast_core::models::{ClipPreset, MontageSegment, VerticalCropMode};
-use std::marker::PhantomData;
-use std::path::PathBuf;
-
-/// Typestate marker: render configuration created from UI/application state before invariant checks.
-#[derive(Debug, Clone, Copy)]
-pub struct Draft;
-
-/// Typestate marker: render configuration statically proven valid for FFmpeg execution.
-#[derive(Debug, Clone, Copy)]
-pub struct Validated;
+use kanalcast_core::models::{JobStatus, Platform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Locale {
@@ -94,6 +82,18 @@ impl NavTab {
             (Self::About, Locale::En) => "About & Updates",
         }
     }
+
+    #[must_use]
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Dashboard => "AN",
+            Self::Trends => "TR",
+            Self::Studio => "ST",
+            Self::Calendar => "JD",
+            Self::Settings => "PG",
+            Self::About => "IN",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,10 +114,10 @@ pub enum StudioToolTab {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ClipBuilderMode {
+pub enum StageViewMode {
     #[default]
-    Standalone,
-    Montage,
+    Source16x9,
+    VerticalFeed9x16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -129,6 +129,163 @@ pub enum PlatformTarget {
     TikTok,
     Facebook,
     Threads,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubtitlePreset {
+    #[default]
+    Cobalt,
+    Karaoke,
+    Amber,
+    Box,
+    Classic,
+}
+
+impl SubtitlePreset {
+    pub const ALL: [Self; 5] = [
+        Self::Cobalt,
+        Self::Karaoke,
+        Self::Amber,
+        Self::Box,
+        Self::Classic,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cobalt => "cobalt",
+            Self::Karaoke => "karaoke",
+            Self::Amber => "amber",
+            Self::Box => "box",
+            Self::Classic => "classic",
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cobalt => "Cobalt",
+            Self::Karaoke => "Karaoke",
+            Self::Amber => "Amber",
+            Self::Box => "Box",
+            Self::Classic => "Classic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DashboardDataMode {
+    #[default]
+    Account,
+    Industry,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlatformFilter {
+    #[default]
+    All,
+    YouTube,
+    Instagram,
+    TikTok,
+    Facebook,
+    Threads,
+}
+
+impl PlatformFilter {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::YouTube,
+        Self::Instagram,
+        Self::TikTok,
+        Self::Facebook,
+        Self::Threads,
+    ];
+
+    #[must_use]
+    pub const fn label(self, is_en: bool) -> &'static str {
+        match self {
+            Self::All => {
+                if is_en {
+                    "All"
+                } else {
+                    "Semua"
+                }
+            }
+            Self::YouTube => "YouTube",
+            Self::Instagram => "IG Reels",
+            Self::TikTok => "TikTok",
+            Self::Facebook => "Facebook",
+            Self::Threads => "Threads",
+        }
+    }
+
+    #[must_use]
+    pub const fn heatmap_key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::YouTube => "youtube",
+            Self::Instagram => "instagram",
+            Self::TikTok => "tiktok",
+            Self::Facebook => "facebook",
+            Self::Threads => "threads",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches_platform(self, platform: Platform) -> bool {
+        matches!(
+            (self, platform),
+            (Self::All, _)
+                | (Self::YouTube, Platform::Youtube)
+                | (Self::Instagram, Platform::Instagram)
+                | (Self::TikTok, Platform::Tiktok)
+                | (Self::Facebook, Platform::Facebook)
+                | (Self::Threads, Platform::Threads)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CalendarStatusFilter {
+    #[default]
+    All,
+    Pending,
+    Completed,
+    Failed,
+}
+
+impl CalendarStatusFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Pending, Self::Completed, Self::Failed];
+
+    #[must_use]
+    pub const fn label(self, is_en: bool) -> &'static str {
+        match (self, is_en) {
+            (Self::All, true) => "All",
+            (Self::All, false) => "Semua",
+            (Self::Pending, true) => "Pending",
+            (Self::Pending, false) => "Menunggu",
+            (Self::Completed, true) => "Published",
+            (Self::Completed, false) => "Selesai",
+            (Self::Failed, true) => "Failed / Cancelled",
+            (Self::Failed, false) => "Gagal / Batal",
+        }
+    }
+
+    #[must_use]
+    pub const fn matches_status(self, status: JobStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Pending => matches!(
+                status,
+                JobStatus::Draft
+                    | JobStatus::ScheduledNative
+                    | JobStatus::ScheduledQueue
+                    | JobStatus::Publishing
+            ),
+            Self::Completed => matches!(status, JobStatus::Published),
+            Self::Failed => matches!(status, JobStatus::Failed | JobStatus::Cancelled),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -155,179 +312,13 @@ pub enum OperationFeedback {
     Error(String),
 }
 
-/// Compile-time checked render request separating unvalidated UI drafts from executable jobs.
-#[derive(Debug, Clone)]
-pub struct RenderJob<State> {
-    source_path: PathBuf,
-    preset_id: String,
-    range: ClipRange,
-    crop_mode: VerticalCropMode,
-    pan: PanOffset,
-    auto_track_face: bool,
-    builder_mode: ClipBuilderMode,
-    montage_segments: Vec<MontageSegment>,
-    montage_crossfade: bool,
-    _state: PhantomData<State>,
-}
-
-impl RenderJob<Draft> {
-    #[allow(clippy::too_many_arguments)]
-    #[must_use]
-    pub fn new(
-        source_path: PathBuf,
-        preset_id: String,
-        range: ClipRange,
-        crop_mode: VerticalCropMode,
-        pan: PanOffset,
-        auto_track_face: bool,
-        builder_mode: ClipBuilderMode,
-        montage_segments: Vec<MontageSegment>,
-        montage_crossfade: bool,
-    ) -> Self {
-        Self {
-            source_path,
-            preset_id,
-            range,
-            crop_mode,
-            pan,
-            auto_track_face,
-            builder_mode,
-            montage_segments,
-            montage_crossfade,
-            _state: PhantomData,
-        }
-    }
-
-    pub fn validate(self) -> Result<RenderJob<Validated>, DomainError> {
-        if self.source_path.as_os_str().is_empty() {
-            return Err(DomainError::EmptyVideoPath);
-        }
-        ClipRange::try_new(self.range.start_sec(), self.range.end_sec())?;
-        if self.builder_mode == ClipBuilderMode::Montage && self.montage_segments.len() < 2 {
-            return Err(DomainError::InsufficientMontageSegments {
-                required: 2,
-                actual: self.montage_segments.len(),
-            });
-        }
-        Ok(RenderJob {
-            source_path: self.source_path,
-            preset_id: self.preset_id,
-            range: self.range,
-            crop_mode: self.crop_mode,
-            pan: self.pan,
-            auto_track_face: self.auto_track_face,
-            builder_mode: self.builder_mode,
-            montage_segments: self.montage_segments,
-            montage_crossfade: self.montage_crossfade,
-            _state: PhantomData,
-        })
-    }
-}
-
-impl RenderJob<Validated> {
-    #[must_use]
-    pub fn into_preset_and_path(self) -> (PathBuf, ClipPreset) {
-        let montage_segments = if self.builder_mode == ClipBuilderMode::Montage {
-            Some(self.montage_segments)
-        } else {
-            None
-        };
-        let montage_transition = if self.builder_mode == ClipBuilderMode::Montage {
-            Some(if self.montage_crossfade {
-                "crossfade".to_string()
-            } else {
-                "cut".to_string()
-            })
-        } else {
-            None
-        };
-        let preset = ClipPreset {
-            id: self.preset_id,
-            label: "Iced 9:16 Klip".to_string(),
-            start_sec: self.range.start_sec(),
-            end_sec: self.range.end_sec(),
-            crop_mode: self.crop_mode,
-            crop_x_offset: self.pan.value(),
-            auto_track_face: self.auto_track_face,
-            burn_subtitles: false,
-            montage_segments,
-            montage_transition,
-            ..ClipPreset::default()
-        };
-        (self.source_path, preset)
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
     #[test]
-    fn typestate_render_job_rejects_empty_path_or_incomplete_montage() {
-        let range = ClipRange::try_new(0.0, 15.0).expect("valid range");
-        let empty = RenderJob::new(
-            PathBuf::new(),
-            "id".into(),
-            range,
-            VerticalCropMode::Crop,
-            PanOffset::CENTER,
-            false,
-            ClipBuilderMode::Standalone,
-            Vec::new(),
-            true,
-        );
-        assert_eq!(empty.validate().unwrap_err(), DomainError::EmptyVideoPath);
-
-        let short_montage = RenderJob::new(
-            PathBuf::from("video.mp4"),
-            "m".into(),
-            range,
-            VerticalCropMode::Crop,
-            PanOffset::CENTER,
-            true,
-            ClipBuilderMode::Montage,
-            vec![MontageSegment {
-                start_sec: 0.0,
-                end_sec: 4.0,
-                role: "Hook".into(),
-                note: String::new(),
-            }],
-            true,
-        );
-        assert_eq!(
-            short_montage.validate().unwrap_err(),
-            DomainError::InsufficientMontageSegments {
-                required: 2,
-                actual: 1
-            }
-        );
-    }
-
-    #[test]
-    fn validated_render_job_produces_complete_core_preset() {
-        let range = ClipRange::try_new(4.0, 22.0).expect("valid range");
-        let draft = RenderJob::new(
-            PathBuf::from("clip.mp4"),
-            "preset-1".into(),
-            range,
-            VerticalCropMode::SplitTopFace,
-            PanOffset::clamped(0.4),
-            true,
-            ClipBuilderMode::Standalone,
-            Vec::new(),
-            false,
-        );
-        let validated = draft.validate().expect("valid job");
-        let (path, preset) = validated.into_preset_and_path();
-        assert_eq!(path, PathBuf::from("clip.mp4"));
-        assert_eq!(preset.crop_mode, VerticalCropMode::SplitTopFace);
-        assert!((preset.crop_x_offset - 0.4).abs() < 1e-6);
-        assert!(preset.auto_track_face);
-    }
-
-    #[test]
-    fn locale_theme_and_nav_labels_toggle_cleanly() {
+    fn locale_theme_filters_and_nav_labels_behave_cleanly() {
         assert_eq!(Locale::Id.toggle(), Locale::En);
         assert_eq!(Locale::En.toggle(), Locale::Id);
         assert_eq!(ThemeMode::Dark.toggle(), ThemeMode::Light);
@@ -336,5 +327,9 @@ mod tests {
         assert_eq!(NavTab::Dashboard.label(Locale::En), "Analytics & Algorithm");
         assert!(!PlaybackStatus::Paused.is_playing());
         assert!(PlaybackStatus::Playing.is_playing());
+        assert!(PlatformFilter::YouTube.matches_platform(Platform::Youtube));
+        assert!(!PlatformFilter::YouTube.matches_platform(Platform::Tiktok));
+        assert!(CalendarStatusFilter::Pending.matches_status(JobStatus::ScheduledQueue));
+        assert!(!CalendarStatusFilter::Completed.matches_status(JobStatus::Failed));
     }
 }
