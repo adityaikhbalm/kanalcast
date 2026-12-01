@@ -337,7 +337,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.3.0',
+    version: '0.3.1',
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {
