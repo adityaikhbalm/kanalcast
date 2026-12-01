@@ -2392,7 +2392,7 @@ name = "kanalcast-core"
 version = "0.2.8"
 dependencies = [
  "aes-gcm",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "chrono-tz",
  "dirs 5.0.1",
