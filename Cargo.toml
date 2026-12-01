@@ -4,6 +4,7 @@ members = [
     "crates/core",
     "crates/cli",
     "apps/desktop/src-tauri",
+    "apps/gpui",
 ]
 
 [workspace.package]
