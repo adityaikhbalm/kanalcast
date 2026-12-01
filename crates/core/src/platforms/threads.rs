@@ -19,6 +19,42 @@ pub struct ThreadsClient {
     user_id: String,
 }
 
+fn long_lived_exchange_params<'a>(
+    app_secret: &'a str,
+    short_token: &'a str,
+) -> [(&'static str, &'a str); 3] {
+    [
+        ("grant_type", "th_exchange_token"),
+        ("client_secret", app_secret),
+        ("access_token", short_token.trim()),
+    ]
+}
+
+fn refresh_token_params(long_token: &str) -> [(&'static str, &str); 2] {
+    [
+        ("grant_type", "th_refresh_token"),
+        ("access_token", long_token.trim()),
+    ]
+}
+
+fn format_long_lived_exchange_error(
+    status: reqwest::StatusCode,
+    raw_body: &str,
+    parsed: &serde_json::Value,
+) -> String {
+    let code = parsed["error"]["code"].as_i64();
+    let subcode = parsed["error"]["error_subcode"].as_i64();
+    let hint = if code == Some(452) || subcode == Some(4279019) {
+        " (Hint: in Development Mode, accept the Threads Tester invite inside Threads Settings -> Account -> Website permissions -> Invites, and verify THREADS_APP_ID / THREADS_APP_SECRET come from Threads API settings rather than main Facebook App settings.)"
+    } else {
+        ""
+    };
+    format!(
+        "Threads long-lived token exchange failed ({status}): {}{hint}",
+        error_snippet(raw_body, 400)
+    )
+}
+
 impl ThreadsClient {
     pub fn from_config(cfg: &AppConfig) -> Result<Self> {
         let app_id =
@@ -98,15 +134,15 @@ impl ThreadsClient {
             .or_else(|| short_resp["user_id"].as_str().map(String::from))
             .unwrap_or_default();
 
-        // Pass short_token in Authorization Bearer header instead of query string.
+        // Meta Threads /access_token requires access_token as a query parameter (From<reqwest::Error>
+        // strips URL query strings before logging or returning errors).
         let long_http = self
             .http
             .get("https://graph.threads.net/access_token")
-            .bearer_auth(short_token)
-            .query(&[
-                ("grant_type", "th_exchange_token"),
-                ("client_secret", self.app_secret.as_str()),
-            ])
+            .query(&long_lived_exchange_params(
+                self.app_secret.as_str(),
+                short_token,
+            ))
             .send()
             .await?;
         let long_status = long_http.status();
@@ -116,10 +152,7 @@ impl ThreadsClient {
         if !long_status.is_success() {
             return Err(KanalCastError::Auth {
                 platform: "threads".into(),
-                message: format!(
-                    "Threads long-lived token exchange failed ({long_status}): {}",
-                    error_snippet(&long_text, 400)
-                ),
+                message: format_long_lived_exchange_error(long_status, &long_text, &long_resp),
             });
         }
 
@@ -144,8 +177,7 @@ impl ThreadsClient {
         let resp_http = self
             .http
             .get("https://graph.threads.net/refresh_access_token")
-            .bearer_auth(&current)
-            .query(&[("grant_type", "th_refresh_token")])
+            .query(&refresh_token_params(&current))
             .send()
             .await?;
         let status = resp_http.status();
@@ -565,5 +597,35 @@ mod tests {
         let (root, extra) = split_thread_posts("Post satu.\n---\nPost dua.\n---\nPost tiga.");
         assert_eq!(root, "Post satu.");
         assert_eq!(extra, vec!["Post dua.", "Post tiga."]);
+    }
+
+    #[test]
+    fn threads_token_exchange_and_refresh_pass_access_token_in_query_params() {
+        let exch = long_lived_exchange_params("sec-123", "  THshortToken  ");
+        assert_eq!(
+            exch,
+            [
+                ("grant_type", "th_exchange_token"),
+                ("client_secret", "sec-123"),
+                ("access_token", "THshortToken"),
+            ]
+        );
+        let refr = refresh_token_params("  THlongToken  ");
+        assert_eq!(
+            refr,
+            [
+                ("grant_type", "th_refresh_token"),
+                ("access_token", "THlongToken"),
+            ]
+        );
+
+        let body = r#"{"error":{"message":"Session key invalid","code":452,"error_subcode":4279019}}"#;
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        let msg = format_long_lived_exchange_error(
+            reqwest::StatusCode::BAD_REQUEST,
+            body,
+            &parsed,
+        );
+        assert!(msg.contains("Website permissions -> Invites"));
     }
 }

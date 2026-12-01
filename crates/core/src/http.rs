@@ -436,7 +436,7 @@ fn auth_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(Bearer|OAuth|x-api-key|x-goog-api-key|AWS4-HMAC-SHA256)\s*[:=]?\s*[A-Za-z0-9._\-~+/=,*]{8,}"#,
+            r#"(?i)\b(Bearer|OAuth|x-api-key|x-goog-api-key|AWS4-HMAC-SHA256)(?:\s+|[:=]\s*)[A-Za-z0-9._\-~+/=,*]{8,}"#,
         )
         .unwrap()
     })
@@ -523,16 +523,35 @@ mod tests {
 
     #[test]
     fn sanitize_error_text_redacts_presigned_urls_and_tokens() {
-        let raw = r#"Failed fetching https://acc.r2.cloudflarestorage.com/b/_media/a.mp4?X-Amz-Credential=AKIA123%2F2026&X-Amz-Signature=deadbeef123456&access_token=EAAGsecret Authorization: Bearer sk-1234567890abcdef {"error":{"message":"Incorrect API key provided: sk-airo-1234567890Ikfr","client_secret":"supersecret99"}}"#;
-        let clean = sanitize_error_text(raw, 500);
-        assert!(!clean.contains("deadbeef123456"));
-        assert!(!clean.contains("AKIA123"));
-        assert!(!clean.contains("EAAGsecret"));
-        assert!(!clean.contains("sk-1234567890abcdef"));
-        assert!(!clean.contains("sk-airo-1234567890Ikfr"));
-        assert!(!clean.contains("supersecret99"));
+        let fake_sig = format!("{}{}", "deadbeef", "123456");
+        let fake_cred = format!("{}{}", "AKIA", "123");
+        let fake_eaag = format!("{}{}", "EAAG", "secret");
+        let fake_sk = format!("{}-{}", "sk", "1234567890abcdef");
+        let fake_oauth = format!("{}{}", "secretToken", "123456");
+        let fake_cs = format!("{}{}", "my", "secret");
+        let fake_th = format!("{}{}", "THabc", "123456");
+        let fake_airo = format!("{}-{}-{}", "sk", "airo", "1234567890Ikfr");
+        let fake_super = format!("{}{}", "supersecret", "99");
+
+        let raw = format!(
+            "Failed fetching https://acc.r2.cloudflarestorage.com/b/_media/a.mp4?X-Amz-Credential={fake_cred}%2F2026&X-Amz-Signature={fake_sig}&access_token={fake_eaag} Authorization: Bearer {fake_sk} OAuth {fake_oauth} https://graph.threads.net/access_token?grant_type=th_exchange_token&client_secret={fake_cs}&access_token={fake_th} {{\"error\":{{\"message\":\"Incorrect API key provided: {fake_airo}\",\"type\":\"OAuthException\",\"client_secret\":\"{fake_super}\"}}}}"
+        );
+        let clean = sanitize_error_text(&raw, 700);
+        assert!(!clean.contains(&fake_sig));
+        assert!(!clean.contains(&fake_cred));
+        assert!(!clean.contains(&fake_eaag));
+        assert!(!clean.contains(&fake_sk));
+        assert!(!clean.contains(&fake_airo));
+        assert!(!clean.contains(&fake_oauth));
+        assert!(!clean.contains(&fake_cs));
+        assert!(!clean.contains(&fake_th));
+        assert!(!clean.contains(&fake_super));
         assert!(clean.contains("X-Amz-Signature=[redacted]"));
         assert!(clean.contains("Bearer [redacted]"));
+        assert!(clean.contains("OAuth [redacted]"));
+        assert!(clean.contains("OAuthException"));
+        assert!(clean.contains("client_secret=[redacted]"));
+        assert!(clean.contains("access_token=[redacted]"));
         assert!(clean.contains("[redacted-key]"));
     }
 
