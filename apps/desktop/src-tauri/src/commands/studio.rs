@@ -5,7 +5,7 @@ use crate::security::{
 use crate::state::{DbState, ServicesState};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::domain::{Draft, RenderRequest};
-use kanalcast_core::media::{validate_for_platform_with_short, MediaEngine};
+use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
 use kanalcast_core::models::{
     AudioPeak, ClipPreset, ClipResult, Platform, ProjectImport,
 };
@@ -344,6 +344,13 @@ pub(crate) async fn scan_project_audio_peaks(
     project: &ProjectImport,
     cfg: &AppConfig,
 ) -> Vec<AudioPeak> {
+    scan_project_audio_envelope(project, cfg).await.0
+}
+
+pub(crate) async fn scan_project_audio_envelope(
+    project: &ProjectImport,
+    cfg: &AppConfig,
+) -> AudioEnvelope {
     let video_path_opt = project
         .master_video_path
         .clone()
@@ -354,11 +361,11 @@ pub(crate) async fn scan_project_audio_peaks(
             let cfg_clone = cfg.clone();
             return tokio::task::spawn_blocking(move || {
                 let media = MediaEngine::from_config(&cfg_clone);
-                media.detect_audio_peaks(&vp).unwrap_or_default()
+                media.analyze_audio_envelope(&vp).unwrap_or_default()
             })
             .await
             .unwrap_or_default();
         }
     }
-    Vec::new()
+    (Vec::new(), Vec::new())
 }

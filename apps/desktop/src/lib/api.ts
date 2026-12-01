@@ -252,8 +252,12 @@ export const api = {
     invoke<SeoPackage>('enhance_seo_ai_cmd', { project, base }),
   detectAiViralClips: (project: ProjectImport, srtContent: string) =>
     invoke<ClipPreset[]>('detect_ai_viral_clips_cmd', { project, srtContent }),
-  detectAiMontages: (project: ProjectImport, srtContent: string) =>
-    invoke<MontagePlan[]>('detect_ai_montages_cmd', { project, srtContent }),
+  detectAiMontages: (project: ProjectImport, srtContent: string, srtPath?: string | null) =>
+    invoke<MontagePlan[]>('detect_ai_montages_cmd', {
+      project,
+      srtContent,
+      srtPath: srtPath ?? null,
+    }),
   analyzeFaceTrack: (
     videoPath: string,
     startSec: number,

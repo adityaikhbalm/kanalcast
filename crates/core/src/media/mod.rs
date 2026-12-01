@@ -4,8 +4,8 @@ mod validation;
 
 pub use filters::{
     build_full_filter_graph, build_full_filter_graph_with_montage, build_kept_speech_segments,
-    build_vertical_filter, build_vertical_filter_advanced, extract_top_audio_peaks,
-    parse_silencedetect_log,
+    build_vertical_filter, build_vertical_filter_advanced, extract_silence_spans_from_rms,
+    extract_top_audio_peaks, parse_silencedetect_log,
 };
 pub use validation::{validate_for_platform, validate_for_platform_with_short};
 
@@ -96,6 +96,9 @@ impl Drop for TempFileGuard {
         let _ = std::fs::remove_file(&self.0);
     }
 }
+
+/// Single-pass audio analysis result: top energy peaks and adaptive silence spans `(start_sec, end_sec)`.
+pub type AudioEnvelope = (Vec<AudioPeak>, Vec<(f64, f64)>);
 
 static ENCODER_CACHE: OnceLock<Mutex<HashMap<String, EncoderCapabilities>>> = OnceLock::new();
 
@@ -283,9 +286,9 @@ impl MediaEngine {
         })
     }
 
-    /// Scans audio energy across a video in 1-second RMS windows via 4 kHz mono PCM streaming
-    /// and returns top vocal energy / laughter / climax peaks spaced at least 22 seconds apart.
-    pub fn detect_audio_peaks(&self, video_path: &Path) -> Result<Vec<AudioPeak>> {
+    /// Scans audio energy across a video in 50 ms mono PCM chunks (4 kHz 16-bit) and returns both
+    /// 1-second vocal energy peaks and adaptive acoustic pause spans `(start_sec, end_sec)` in one pass.
+    pub fn analyze_audio_envelope(&self, video_path: &Path) -> Result<AudioEnvelope> {
         validate_local_video_path(video_path)?;
         let mut child = new_command(&self.ffmpeg_bin)
             .args([
@@ -302,18 +305,31 @@ impl MediaEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| KanalCastError::Media(format!("Audio peak scan failed to start: {e}")))?;
+            .map_err(|e| KanalCastError::Media(format!("Audio envelope scan failed to start: {e}")))?;
 
         let Some(stdout) = child.stdout.take() else {
             let _ = child.wait();
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
 
         let mut reader = BufReader::new(stdout);
-        // 1 second of 4000 Hz 16-bit mono PCM = 8000 bytes.
-        let mut buf = vec![0u8; 8000];
+        // 50 ms of 4000 Hz 16-bit mono PCM = 200 samples = 400 bytes.
+        let mut buf = vec![0u8; 400];
+        let mut frame_dbs: Vec<f64> = Vec::new();
         let mut windows_db: Vec<(f64, f64)> = Vec::new();
         let mut sec_idx = 0usize;
+        let mut sec_frames = 0usize;
+        let mut sec_sum_sq = 0.0_f64;
+        let mut sec_samples = 0usize;
+
+        let rms_to_db = |sum_sq: f64, count: usize| -> f64 {
+            let rms = (sum_sq / count.max(1) as f64).sqrt();
+            if rms > 1e-6 {
+                20.0 * rms.log10()
+            } else {
+                -96.0
+            }
+        };
 
         loop {
             let mut filled = 0usize;
@@ -324,27 +340,43 @@ impl MediaEngine {
                     Err(_) => break,
                 }
             }
-            if filled < 400 {
+            if filled < 40 {
                 break;
             }
             let sample_count = filled / 2;
-            let mut sum_sq = 0.0_f64;
+            let mut frame_sum_sq = 0.0_f64;
             for chunk in buf[..(sample_count * 2)].as_chunks::<2>().0 {
                 let s = i16::from_le_bytes(*chunk) as f64 / 32768.0;
-                sum_sq += s * s;
+                frame_sum_sq += s * s;
             }
-            let rms = (sum_sq / sample_count as f64).sqrt();
-            let db = if rms > 1e-6 {
-                20.0 * rms.log10()
-            } else {
-                -96.0
-            };
-            windows_db.push((sec_idx as f64 + 0.5, db));
-            sec_idx += 1;
+            frame_dbs.push(rms_to_db(frame_sum_sq, sample_count));
+            sec_sum_sq += frame_sum_sq;
+            sec_samples += sample_count;
+            sec_frames += 1;
+
+            if sec_frames == 20 {
+                windows_db.push((sec_idx as f64 + 0.5, rms_to_db(sec_sum_sq, sec_samples)));
+                sec_idx += 1;
+                sec_frames = 0;
+                sec_sum_sq = 0.0;
+                sec_samples = 0;
+            }
+        }
+        if sec_samples >= 200 {
+            windows_db.push((sec_idx as f64 + 0.5, rms_to_db(sec_sum_sq, sec_samples)));
         }
         let _ = child.wait();
 
-        Ok(extract_top_audio_peaks(&windows_db, 10, 22.0))
+        let peaks = extract_top_audio_peaks(&windows_db, 10, 22.0);
+        let silences = extract_silence_spans_from_rms(&frame_dbs, 0.05, 0.15);
+        Ok((peaks, silences))
+    }
+
+    /// Scans audio energy across a video in 1-second RMS windows via 4 kHz mono PCM streaming
+    /// and returns top vocal energy / laughter / climax peaks spaced at least 22 seconds apart.
+    pub fn detect_audio_peaks(&self, video_path: &Path) -> Result<Vec<AudioPeak>> {
+        self.analyze_audio_envelope(video_path)
+            .map(|(peaks, _)| peaks)
     }
 
     /// Runs FFmpeg `silencedetect` on `[start_sec, end_sec]` and returns kept speech intervals

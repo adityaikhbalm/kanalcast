@@ -1538,7 +1538,7 @@
         }
       }
       busyMessage = i18n.t.studio.busyAiMontage;
-      const plans = await api.detectAiMontages(currentProject, currentSrt);
+      const plans = await api.detectAiMontages(currentProject, currentSrt, ytSrtPath || null);
       montagePlans = plans;
       if (plans.length > 0) {
         selectMontagePlan(plans[0]);

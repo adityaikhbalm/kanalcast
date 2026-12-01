@@ -160,6 +160,67 @@ pub fn extract_top_audio_peaks(
     picked
 }
 
+/// Extracts acoustic pause intervals `(start_sec, end_sec)` from short RMS dB buckets
+/// using an adaptive percentile noise-floor threshold.
+pub fn extract_silence_spans_from_rms(
+    frame_dbs: &[f64],
+    frame_dur_sec: f64,
+    min_silence_sec: f64,
+) -> Vec<(f64, f64)> {
+    if frame_dbs.is_empty() || frame_dur_sec <= 0.0 {
+        return Vec::new();
+    }
+    let mut active_dbs: Vec<f64> = frame_dbs
+        .iter()
+        .copied()
+        .filter(|db| db.is_finite() && *db > -90.0)
+        .collect();
+    if active_dbs.is_empty() {
+        return Vec::new();
+    }
+    active_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = active_dbs.len();
+    let p15 = active_dbs[((n - 1) * 15) / 100];
+    let p85 = active_dbs[((n - 1) * 85) / 100];
+    let threshold = if p85 - p15 < 6.0 {
+        -42.0
+    } else {
+        (p15 + 5.5).min(p85 - 8.0).clamp(-46.0, -24.0)
+    };
+
+    let mut spans = Vec::new();
+    let mut run_start: Option<usize> = None;
+    for (idx, &db) in frame_dbs.iter().enumerate() {
+        let is_silent = !db.is_finite() || db <= threshold;
+        match (run_start, is_silent) {
+            (None, true) => run_start = Some(idx),
+            (Some(s), false) => {
+                let start_sec = s as f64 * frame_dur_sec;
+                let end_sec = idx as f64 * frame_dur_sec;
+                if end_sec - start_sec >= min_silence_sec {
+                    spans.push((
+                        (start_sec * 100.0).round() / 100.0,
+                        (end_sec * 100.0).round() / 100.0,
+                    ));
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run_start {
+        let start_sec = s as f64 * frame_dur_sec;
+        let end_sec = frame_dbs.len() as f64 * frame_dur_sec;
+        if end_sec - start_sec >= min_silence_sec {
+            spans.push((
+                (start_sec * 100.0).round() / 100.0,
+                (end_sec * 100.0).round() / 100.0,
+            ));
+        }
+    }
+    spans
+}
+
 /// Legacy signature preserved for backward compatibility and unit tests.
 pub fn build_vertical_filter(
     preset: &ClipPreset,
@@ -296,7 +357,9 @@ pub fn build_full_filter_graph_with_montage(
                     "[{i}:v]setpts=PTS-STARTPTS,fps={target_fps},format=yuv420p,setsar=1[mv{i}]"
                 ));
                 if has_source_audio {
-                    parts.push(format!("[{i}:a]asetpts=PTS-STARTPTS[ma{i}]"));
+                    parts.push(format!(
+                        "[{i}:a]aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS[ma{i}]"
+                    ));
                 }
             }
             let mut cur_v = "[mv0]".to_string();
@@ -327,11 +390,19 @@ pub fn build_full_filter_graph_with_montage(
             ("[v_src]", if has_source_audio { Some("[a_src]") } else { None })
         } else {
             let mut concat_inputs = String::new();
-            for i in 0..n {
-                parts.push(format!("[{i}:v]setpts=PTS-STARTPTS,setsar=1[mv{i}]"));
+            for (i, seg) in montage_segments.iter().enumerate() {
+                parts.push(format!(
+                    "[{i}:v]setpts=PTS-STARTPTS,fps={target_fps},format=yuv420p,setsar=1[mv{i}]"
+                ));
                 concat_inputs.push_str(&format!("[mv{i}]"));
                 if has_source_audio {
-                    parts.push(format!("[{i}:a]asetpts=PTS-STARTPTS[ma{i}]"));
+                    let seg_dur = (seg.1 - seg.0).max(0.1);
+                    let fade_d = (seg_dur * 0.1).min(0.018);
+                    let fade_out_st = (seg_dur - fade_d).max(0.0);
+                    parts.push(format!(
+                        "[{i}:a]aresample=async=1:first_pts=0,asetpts=PTS-STARTPTS,\
+                         afade=t=in:st=0:d={fade_d:.3},afade=t=out:st={fade_out_st:.3}:d={fade_d:.3}[ma{i}]"
+                    ));
                     concat_inputs.push_str(&format!("[ma{i}]"));
                 }
             }

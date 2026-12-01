@@ -1,6 +1,7 @@
+    use super::montage::resolve_llm_montages_json;
     use super::packaging::format_srt_time;
     use super::*;
-    use crate::models::{AudioPeak, ChapterMarker, ProjectImport};
+    use crate::models::{AudioPeak, ChapterMarker, ProjectImport, WordTimestamp};
     use chrono::Utc;
 
     #[test]
@@ -176,4 +177,160 @@
                 assert!(seg.end_sec <= 100.0);
             }
         }
+    }
+
+    #[test]
+    fn utterances_from_words_respect_sentence_decimals_abbreviations_and_pauses() {
+        let words = vec![
+            WordTimestamp { word: "Menurut".into(), start_sec: 1.00, end_sec: 1.35 },
+            WordTimestamp { word: "dr.".into(), start_sec: 1.38, end_sec: 1.58 },
+            WordTimestamp { word: "Budi".into(), start_sec: 1.60, end_sec: 1.92 },
+            WordTimestamp { word: "naik".into(), start_sec: 1.95, end_sec: 2.20 },
+            WordTimestamp { word: "3.5".into(), start_sec: 2.24, end_sec: 2.60 },
+            WordTimestamp { word: "persen.".into(), start_sec: 2.65, end_sec: 3.10 },
+            WordTimestamp { word: "Lalu".into(), start_sec: 3.65, end_sec: 3.90 },
+            WordTimestamp { word: "apakah".into(), start_sec: 3.94, end_sec: 4.30 },
+            WordTimestamp { word: "ini".into(), start_sec: 4.33, end_sec: 4.50 },
+            WordTimestamp { word: "aman?".into(), start_sec: 4.55, end_sec: 4.95 },
+        ];
+
+        let utterances = build_utterances_from_transcript("", Some(&words), 10.0);
+        assert_eq!(utterances.len(), 2);
+        assert_eq!(utterances[0].id, 1);
+        assert_eq!(utterances[0].text, "Menurut dr. Budi naik 3.5 persen.");
+        assert!(utterances[0].ends_sentence);
+        assert!((utterances[0].start_sec - 1.0).abs() < 0.02);
+        assert!((utterances[0].end_sec - 3.1).abs() < 0.02);
+
+        assert_eq!(utterances[1].id, 2);
+        assert_eq!(utterances[1].text, "Lalu apakah ini aman?");
+        assert!(utterances[1].ends_sentence);
+    }
+
+    #[test]
+    fn utterances_from_srt_merge_mid_sentence_cues() {
+        let srt = "\
+1
+00:00:00,000 --> 00:00:02,000
+Kenapa otak kita
+
+2
+00:00:02,100 --> 00:00:04,000
+sering merasa lelah saat
+
+3
+00:00:04,100 --> 00:00:06,000
+kurang tidur semalaman?
+
+4
+00:00:06,800 --> 00:00:09,000
+Ini jawabannya.
+";
+        let utterances = build_utterances_from_transcript(srt, None, 15.0);
+        assert_eq!(utterances.len(), 2);
+        assert_eq!(
+            utterances[0].text,
+            "Kenapa otak kita sering merasa lelah saat kurang tidur semalaman?"
+        );
+        assert!((utterances[0].start_sec - 0.0).abs() < 0.02);
+        assert!((utterances[0].end_sec - 6.0).abs() < 0.02);
+        assert_eq!(utterances[1].text, "Ini jawabannya.");
+        assert!((utterances[1].start_sec - 6.8).abs() < 0.02);
+    }
+
+    #[test]
+    fn llm_utterance_id_selection_completes_sentences_and_snaps_to_silence() {
+        let utterances = vec![
+            TranscriptUtterance {
+                id: 1,
+                start_sec: 1.0,
+                end_sec: 4.0,
+                text: "Ini pembukaan lengkap.".into(),
+                ends_sentence: true,
+            },
+            TranscriptUtterance {
+                id: 2,
+                start_sec: 4.5,
+                end_sec: 7.5,
+                text: "Tetapi masalah utamanya".into(),
+                ends_sentence: false,
+            },
+            TranscriptUtterance {
+                id: 3,
+                start_sec: 7.7,
+                end_sec: 10.2,
+                text: "baru muncul setelah malam kedua.".into(),
+                ends_sentence: true,
+            },
+            TranscriptUtterance {
+                id: 4,
+                start_sec: 10.8,
+                end_sec: 14.0,
+                text: "Kesimpulannya tidur itu penting.".into(),
+                ends_sentence: true,
+            },
+        ];
+        let silences = vec![(0.50, 0.96), (4.05, 4.46), (10.25, 10.75)];
+        let val = serde_json::json!({
+            "montages": [{
+                "label": "Tes Story",
+                "reason": "Alur jelas",
+                "score": 93,
+                "transition": "cut",
+                "segments": [
+                    { "start_id": "u1", "end_id": "u1", "role": "Hook", "note": "Pembuka" },
+                    { "start_id": 2, "end_id": 2, "role": "Inti", "note": "Masalah" }
+                ]
+            }]
+        });
+
+        let resolved = resolve_llm_montages_json(&val, &utterances, &silences, 20.0);
+        assert_eq!(resolved.len(), 1);
+        let segs = &resolved[0].segments;
+        assert_eq!(segs.len(), 2);
+
+        // Segment 1 receives breath lead-in and pause decay without clipping u1 or entering u2.
+        assert!(segs[0].start_sec >= 0.52 && segs[0].start_sec <= 0.96);
+        assert!(segs[0].end_sec >= 4.00 && segs[0].end_sec < 4.46);
+
+        // Segment 2 asked to stop on incomplete u2 -> auto-extends cleanly through end of u3, avoiding u4.
+        assert!(segs[1].start_sec >= 4.08 && segs[1].start_sec <= 4.48);
+        assert!(segs[1].end_sec >= 10.20 && segs[1].end_sec < 10.76);
+    }
+
+    #[test]
+    fn llm_raw_timestamp_fallback_snaps_to_complete_utterance_boundaries() {
+        let utterances = vec![
+            TranscriptUtterance {
+                id: 1,
+                start_sec: 1.0,
+                end_sec: 4.2,
+                text: "Kalimat pertama selesai tuntas.".into(),
+                ends_sentence: true,
+            },
+            TranscriptUtterance {
+                id: 2,
+                start_sec: 5.0,
+                end_sec: 8.5,
+                text: "Kalimat kedua selesai tuntas.".into(),
+                ends_sentence: true,
+            },
+        ];
+        let val = serde_json::json!({
+            "montages": [{
+                "label": "Fallback Snap",
+                "reason": "Test snapping",
+                "transition": "cut",
+                "segments": [
+                    { "start_sec": 1.6, "end_sec": 3.4, "role": "Hook", "note": "" },
+                    { "start_sec": 5.4, "end_sec": 7.8, "role": "Klimaks", "note": "" }
+                ]
+            }]
+        });
+        let resolved = resolve_llm_montages_json(&val, &utterances, &[], 12.0);
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].segments[0].start_sec <= 1.0);
+        assert!(resolved[0].segments[0].end_sec >= 4.2);
+        assert!(resolved[0].segments[1].start_sec <= 5.0);
+        assert!(resolved[0].segments[1].end_sec >= 8.5);
     }
