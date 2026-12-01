@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  appendSavedAtToJson,
   applyPresetToFramingState,
   buildStudioDirtyFingerprint,
   clampClipRange,
@@ -219,5 +220,15 @@ describe('studioReducer pure helpers', () => {
     const fp2 = buildStudioDirtyFingerprint({ ...base, yt_title: 'Judul Baru' });
     assert.equal(fp1, buildStudioDirtyFingerprint(base));
     assert.notEqual(fp1, fp2);
+  });
+
+  it('appends saved_at to pre-serialized workspace JSON without re-serializing', () => {
+    const baseJson = JSON.stringify({ yt_title: 'Test', count: 3 });
+    const stamped = appendSavedAtToJson(baseJson, '2026-12-01T10:00:00.000Z');
+    const parsed = JSON.parse(stamped) as { yt_title: string; count: number; saved_at: string };
+    assert.equal(parsed.yt_title, 'Test');
+    assert.equal(parsed.count, 3);
+    assert.equal(parsed.saved_at, '2026-12-01T10:00:00.000Z');
+    assert.equal(appendSavedAtToJson('{}', '2026-12-01T10:00:00.000Z'), '{"saved_at":"2026-12-01T10:00:00.000Z"}');
   });
 });

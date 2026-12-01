@@ -34,6 +34,7 @@
   import StudioSeoComposer from '../components/studio/StudioSeoComposer.svelte';
   import { i18n } from '../i18n/index.svelte';
   import {
+    appendSavedAtToJson,
     applyPresetToFramingState,
     buildStudioDirtyFingerprint,
     mutateMontageSegments,
@@ -490,7 +491,7 @@
       const fp = buildStudioDirtyFingerprint(payload);
       if (fp === lastSavedFingerprint) return;
       saveIndicator = 'saving';
-      const fullJson = JSON.stringify({ ...payload, saved_at: new Date().toISOString() });
+      const fullJson = appendSavedAtToJson(fp);
       void api
         .saveStudioWorkspace(projectId, fullJson)
         .then(() => {
@@ -1102,10 +1103,11 @@
     try {
       const outPath = await saveProjectFileDialog(payload.project.name);
       if (!outPath) return;
-      const fullJson = JSON.stringify({ ...payload, saved_at: new Date().toISOString() });
+      const fp = buildStudioDirtyFingerprint(payload);
+      const fullJson = appendSavedAtToJson(fp);
       const savedPath = await api.saveProjectFile(outPath, fullJson);
       await api.saveStudioWorkspace(payload.project.id, fullJson);
-      lastSavedFingerprint = buildStudioDirtyFingerprint(payload);
+      lastSavedFingerprint = fp;
       saveIndicator = 'saved';
       toast = { kind: 'ok', text: `${i18n.t.studio.projectFileSavedMsg} ${savedPath}` };
     } catch (err) {

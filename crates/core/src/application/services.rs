@@ -50,20 +50,18 @@ impl<P: CorePorts> CoreServices<P> {
             Ok(v) => (Some(v), None),
             Err(err) => (None, Some(err.to_string())),
         };
-        let credentials = self.ports.secrets().credential_statuses(&config);
+        let vault = self.ports.secrets().status_snapshot(&config);
         let whisper_status = self.ports.media().whisper_status(&config);
-        let saved_secret_keys = self.ports.secrets().saved_secret_keys();
-        let saved_secret_hints = self.ports.secrets().saved_secret_hints();
 
         Ok(SystemTelemetry {
             version: app_version.to_string(),
             ffmpeg_version,
             ffmpeg_error,
             config,
-            credentials,
+            credentials: vault.credentials,
             whisper_status,
-            saved_secret_keys,
-            saved_secret_hints,
+            saved_secret_keys: vault.saved_keys,
+            saved_secret_hints: vault.saved_hints,
         })
     }
 

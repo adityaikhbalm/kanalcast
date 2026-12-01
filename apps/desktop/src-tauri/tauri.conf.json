@@ -18,7 +18,8 @@
         "minWidth": 820,
         "minHeight": 620,
         "resizable": true,
-        "backgroundColor": "#101318"
+        "backgroundColor": "#101318",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --disable-background-networking --disable-sync --disable-default-apps"
       }
     ],
     "security": {

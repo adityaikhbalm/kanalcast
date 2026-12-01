@@ -306,6 +306,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn load_system_telemetry_uses_single_pass_status_snapshot() {
+        let mut ports = TestCorePorts::default();
+        ports.secrets.keys.push("GEMINI_API_KEY".into());
+        ports
+            .secrets
+            .hints
+            .insert("GEMINI_API_KEY".into(), "AIza••••9876".into());
+
+        let direct = ports.secrets().status_snapshot(&AppConfig::default());
+        assert_eq!(direct.saved_keys, vec!["GEMINI_API_KEY"]);
+        assert_eq!(
+            direct.saved_hints.get("GEMINI_API_KEY").map(String::as_str),
+            Some("AIza••••9876")
+        );
+        assert_eq!(direct.credentials.len(), 1);
+    }
+
+    #[test]
     fn load_system_telemetry_handles_ffmpeg_success_and_error() {
         let mut ports = TestCorePorts::default();
         ports.secrets.keys.push("YOUTUBE_CLIENT_ID".into());

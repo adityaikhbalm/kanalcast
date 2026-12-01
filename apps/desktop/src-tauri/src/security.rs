@@ -131,15 +131,39 @@ pub fn validate_binary_name(bin: &str, expected_stem: &str) -> Result<(), String
     Ok(())
 }
 
+pub fn validate_local_ipc_path(
+    path: &Path,
+    label: &str,
+    reject_symlink: bool,
+) -> Result<(), String> {
+    reject_unsafe_ipc_path(path, label, reject_symlink)?;
+    if is_inside_data_dir(path) {
+        return Err(format!(
+            "Refusing to access {label} inside KanalCast config directory."
+        ));
+    }
+    Ok(())
+}
+
 pub fn allow_asset_if_media(app: &tauri::AppHandle, path_str: &str) {
     use tauri::Manager;
-    let p = Path::new(path_str);
-    if path_str.trim().is_empty() || is_inside_data_dir(p) {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let p = Path::new(trimmed);
+    if validate_local_ipc_path(p, "media asset", true).is_err() {
+        return;
+    }
+    let Ok(canon) = std::fs::canonicalize(p) else {
+        return;
+    };
+    if is_inside_data_dir(&canon) {
         return;
     }
     let allowed = ["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"];
-    if validate_allowed_extension(p, &allowed, "media").is_ok() {
-        let _ = app.asset_protocol_scope().allow_file(p);
+    if validate_allowed_extension(&canon, &allowed, "media").is_ok() {
+        let _ = app.asset_protocol_scope().allow_file(&canon);
     }
 }
 
@@ -179,6 +203,14 @@ mod tests {
         assert!(reject_unsafe_ipc_path(Path::new("//server/share/a.mp4"), "test", false).is_err());
         assert!(reject_unsafe_ipc_path(Path::new("../secret.txt"), "test", false).is_err());
         assert!(reject_unsafe_ipc_path(Path::new("clips/demo.mp4"), "test", false).is_ok());
+    }
+
+    #[test]
+    fn validate_local_ipc_path_blocks_unc_traversal_dash_and_allows_local_paths() {
+        assert!(validate_local_ipc_path(Path::new(r"\\fileserver\share\vid.mp4"), "video", true).is_err());
+        assert!(validate_local_ipc_path(Path::new("../secret.mp4"), "video", true).is_err());
+        assert!(validate_local_ipc_path(Path::new("-protocol_whitelist"), "video", true).is_err());
+        assert!(validate_local_ipc_path(Path::new("clips/valid.mp4"), "video", true).is_ok());
     }
 
     #[test]

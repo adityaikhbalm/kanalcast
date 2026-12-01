@@ -161,3 +161,18 @@ export function buildStudioDirtyFingerprint(
 ): string {
   return JSON.stringify(payload);
 }
+
+/** Appends `"saved_at"` to an already serialized workspace payload JSON to avoid double serialization. */
+export function appendSavedAtToJson(
+  payloadJson: string,
+  isoTimestamp = new Date().toISOString(),
+): string {
+  const trimmed = payloadJson.trimEnd();
+  if (trimmed === '{}') {
+    return `{"saved_at":${JSON.stringify(isoTimestamp)}}`;
+  }
+  if (trimmed.endsWith('}')) {
+    return `${trimmed.slice(0, -1)},"saved_at":${JSON.stringify(isoTimestamp)}}`;
+  }
+  return JSON.stringify({ ...JSON.parse(payloadJson), saved_at: isoTimestamp });
+}

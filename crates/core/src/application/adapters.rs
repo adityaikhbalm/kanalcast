@@ -9,7 +9,7 @@ use crate::models::{
 };
 use crate::ports::{
     ConfigStorePort, CorePorts, JobRepositoryPort, MediaProcessorPort, MetricsRepositoryPort,
-    ProjectRepositoryPort, SecretVaultPort,
+    ProjectRepositoryPort, SecretVaultPort, VaultStatusSnapshot,
 };
 use crate::seo::import_project;
 use crate::whisper::whisper_status;
@@ -60,6 +60,16 @@ impl SecretVaultPort for LocalSecretVault {
 
     fn credential_statuses(&self, config: &AppConfig) -> Vec<PlatformCredentialStatus> {
         SecretStore::status_report(config)
+    }
+
+    fn status_snapshot(&self, config: &AppConfig) -> VaultStatusSnapshot {
+        let (credentials, saved_keys, saved_hints) =
+            SecretStore::status_and_saved_key_hints(config);
+        VaultStatusSnapshot {
+            credentials,
+            saved_keys,
+            saved_hints,
+        }
     }
 }
 

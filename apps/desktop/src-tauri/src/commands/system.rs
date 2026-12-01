@@ -1,6 +1,6 @@
 use crate::security::{
     is_inside_data_dir, map_err, reject_unsafe_ipc_path, validate_allowed_extension,
-    validate_binary_name,
+    validate_binary_name, validate_local_ipc_path,
 };
 use crate::state::{DbState, ServicesState, SystemStatus};
 use kanalcast_core::config::{url_origin_key, AppConfig, SecretKey, SecretStore};
@@ -162,14 +162,8 @@ pub async fn detect_encoders_cmd() -> Result<EncoderCapabilities, String> {
 
 #[tauri::command]
 pub async fn reveal_in_folder_cmd(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err("Invalid local path.".into());
-    }
-    let p = PathBuf::from(trimmed);
-    if is_inside_data_dir(&p) {
-        return Err("Refusing to reveal internal KanalCast config directory.".into());
-    }
+    let p = PathBuf::from(path.trim());
+    validate_local_ipc_path(&p, "reveal target", true)?;
     if !p.exists() {
         return Err("Target file or folder does not exist.".into());
     }
@@ -333,7 +327,8 @@ pub async fn read_local_srt_if_exists_cmd(
 #[tauri::command]
 pub async fn read_text_file_cmd(path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&path);
+        let p = Path::new(path.trim());
+        validate_local_ipc_path(p, "script", true)?;
         let sym = std::fs::symlink_metadata(p).map_err(map_err)?;
         if sym.file_type().is_symlink() || !sym.file_type().is_file() {
             return Err("Refusing to read symlinks or non-files.".into());

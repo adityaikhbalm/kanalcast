@@ -1,5 +1,5 @@
 use super::studio::scan_project_audio_peaks;
-use crate::security::{is_inside_data_dir, map_err, validate_allowed_extension};
+use crate::security::{map_err, validate_allowed_extension, validate_local_ipc_path};
 use kanalcast_core::config::{AppConfig, SecretStore};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
@@ -103,10 +103,8 @@ pub async fn fetch_llm_models_cmd(
 
 #[tauri::command]
 pub async fn transcribe_video_srt_cmd(video_path: String) -> Result<String, String> {
-    let vp = PathBuf::from(&video_path);
-    if is_inside_data_dir(&vp) {
-        return Err("Refusing to read files inside KanalCast config directory.".into());
-    }
+    let vp = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&vp, "video", true)?;
     let cfg = tokio::task::spawn_blocking(AppConfig::load)
         .await
         .map_err(map_err)?
@@ -119,15 +117,11 @@ pub async fn transcribe_video_detailed_cmd(
     video_path: String,
     save_srt_path: Option<String>,
 ) -> Result<TranscriptResult, String> {
-    let vp = PathBuf::from(&video_path);
-    if is_inside_data_dir(&vp) {
-        return Err("Refusing to read files inside KanalCast config directory.".into());
-    }
+    let vp = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&vp, "video", true)?;
     let save_p = if let Some(ref raw) = save_srt_path {
         let p = PathBuf::from(raw.trim());
-        if is_inside_data_dir(&p) {
-            return Err("Refusing to write files inside KanalCast config directory.".into());
-        }
+        validate_local_ipc_path(&p, "subtitle output", true)?;
         validate_allowed_extension(&p, &["srt", "vtt"], "subtitle")?;
         Some(p)
     } else {
@@ -239,10 +233,8 @@ pub async fn analyze_face_track_cmd(
     subject_mode: Option<String>,
     model_tier: Option<String>,
 ) -> Result<FaceTrackResult, String> {
-    let vp = PathBuf::from(&video_path);
-    if is_inside_data_dir(&vp) {
-        return Err("Refusing to read media inside KanalCast config directory.".into());
-    }
+    let vp = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&vp, "video", true)?;
     tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);

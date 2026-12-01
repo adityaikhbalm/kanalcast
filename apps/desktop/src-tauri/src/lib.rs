@@ -3,6 +3,7 @@
 mod commands;
 mod security;
 mod state;
+mod webview_perf;
 
 use kanalcast_core::application::{CoreServices, LocalCorePorts};
 use kanalcast_core::config::db_path;
@@ -20,6 +21,13 @@ pub fn run() {
             app.manage(DbState(db));
             app.manage(ServicesState(services));
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Focused(focused) = event {
+                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
+                    webview_perf::set_memory_target_low(&wv, !focused);
+                }
+            }
         })
         .manage(OAuthCancelState(Mutex::new(None)))
         .manage(ManualOAuthState(Mutex::new(None)))

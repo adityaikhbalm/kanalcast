@@ -1,6 +1,6 @@
 use crate::security::{
     allow_asset_if_media, authorize_workspace_media, is_inside_data_dir, map_err,
-    reject_unsafe_ipc_path, validate_allowed_extension,
+    reject_unsafe_ipc_path, validate_allowed_extension, validate_local_ipc_path,
 };
 use crate::state::{DbState, ServicesState};
 use kanalcast_core::config::AppConfig;
@@ -21,14 +21,10 @@ pub async fn capture_thumbnail_cmd(
     output_path: String,
     timestamp_sec: f64,
 ) -> Result<String, String> {
-    let in_p = PathBuf::from(&video_path);
-    if is_inside_data_dir(&in_p) {
-        return Err("Refusing to read media inside KanalCast config directory.".into());
-    }
-    let out_p = PathBuf::from(&output_path);
-    if is_inside_data_dir(&out_p) {
-        return Err("Refusing to write thumbnail inside KanalCast config directory.".into());
-    }
+    let in_p = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&in_p, "thumbnail input media", true)?;
+    let out_p = PathBuf::from(output_path.trim());
+    validate_local_ipc_path(&out_p, "thumbnail output", true)?;
     validate_allowed_extension(&out_p, &["jpg", "jpeg", "png", "webp"], "thumbnail")?;
 
     let saved = tokio::task::spawn_blocking(move || {
@@ -64,10 +60,8 @@ pub async fn import_project_cmd(
     services: tauri::State<'_, ServicesState>,
     path: String,
 ) -> Result<ProjectImport, String> {
-    let in_p = PathBuf::from(&path);
-    if is_inside_data_dir(&in_p) {
-        return Err("Refusing to import files from KanalCast config directory.".into());
-    }
+    let in_p = PathBuf::from(path.trim());
+    validate_local_ipc_path(&in_p, "project import", true)?;
     let svc = services.0.clone();
     let project =
         tokio::task::spawn_blocking(move || svc.import_and_save_project(&in_p).map_err(map_err))
@@ -244,18 +238,14 @@ pub async fn render_vertical_clip_cmd(
         return Err("Refusing to read input media inside KanalCast config directory.".into());
     }
     if let Some(ref s) = srt_path {
-        let sp = Path::new(s);
-        if is_inside_data_dir(sp) {
-            return Err("Refusing to read subtitle inside KanalCast config directory.".into());
-        }
+        let sp = Path::new(s.trim());
+        validate_local_ipc_path(sp, "subtitle", true)?;
         validate_allowed_extension(sp, &["srt", "vtt"], "subtitle")?;
     }
     if let Some(ref bgm) = preset.bgm_path {
         if !bgm.trim().is_empty() {
             let bp = Path::new(bgm.trim());
-            if is_inside_data_dir(bp) {
-                return Err("Refusing to read BGM inside KanalCast config directory.".into());
-            }
+            validate_local_ipc_path(bp, "BGM audio", true)?;
             validate_allowed_extension(
                 bp,
                 &["mp3", "wav", "m4a", "aac", "ogg", "flac"],
@@ -266,9 +256,7 @@ pub async fn render_vertical_clip_cmd(
     if let Some(ref wm) = preset.watermark_path {
         if !wm.trim().is_empty() {
             let wp = Path::new(wm.trim());
-            if is_inside_data_dir(wp) {
-                return Err("Refusing to read watermark inside KanalCast config directory.".into());
-            }
+            validate_local_ipc_path(wp, "watermark image", true)?;
             validate_allowed_extension(wp, &["png", "jpg", "jpeg", "webp"], "watermark image")?;
         }
     }
@@ -323,10 +311,8 @@ pub async fn validate_video_cmd(
     platform: Platform,
     is_short: Option<bool>,
 ) -> Result<Vec<String>, String> {
-    let vp = PathBuf::from(&video_path);
-    if is_inside_data_dir(&vp) {
-        return Err("Refusing to inspect media inside KanalCast config directory.".into());
-    }
+    let vp = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&vp, "video", true)?;
     tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
@@ -343,10 +329,8 @@ pub async fn validate_video_cmd(
 
 #[tauri::command]
 pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>, String> {
-    let vp = PathBuf::from(&video_path);
-    if is_inside_data_dir(&vp) {
-        return Err("Refusing to read media inside KanalCast config directory.".into());
-    }
+    let vp = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&vp, "audio media", true)?;
     tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);

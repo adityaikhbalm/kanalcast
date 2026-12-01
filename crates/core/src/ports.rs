@@ -15,11 +15,27 @@ pub trait ConfigStorePort: Send + Sync + 'static {
     fn save_config(&self, config: &AppConfig) -> Result<()>;
 }
 
+/// Single-pass secret status snapshot across all configured provider slots (never exposes raw secret values).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VaultStatusSnapshot {
+    pub credentials: Vec<PlatformCredentialStatus>,
+    pub saved_keys: Vec<String>,
+    pub saved_hints: HashMap<String, String>,
+}
+
 /// Narrow secret status & credential readiness port (never exposes raw secret values).
 pub trait SecretVaultPort: Send + Sync + 'static {
     fn saved_secret_keys(&self) -> Vec<String>;
     fn saved_secret_hints(&self) -> HashMap<String, String>;
     fn credential_statuses(&self, config: &AppConfig) -> Vec<PlatformCredentialStatus>;
+
+    fn status_snapshot(&self, config: &AppConfig) -> VaultStatusSnapshot {
+        VaultStatusSnapshot {
+            credentials: self.credential_statuses(config),
+            saved_keys: self.saved_secret_keys(),
+            saved_hints: self.saved_secret_hints(),
+        }
+    }
 }
 
 /// Narrow project persistence repository port.
