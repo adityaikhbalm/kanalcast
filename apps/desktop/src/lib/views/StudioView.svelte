@@ -149,6 +149,8 @@
   let wordTimestamps = $state.raw<WordTimestamp[]>([]);
   let audioPeaks = $state.raw<AudioPeak[]>([]);
   let subtitleEditorOpen = $state(false);
+  let studioMounted = true;
+  let cancelBatchRenderRequested = false;
 
   $effect(() => {
     if (suggestedScheduleLocal && suggestedScheduleSeq > lastAppliedSeq) {
@@ -780,28 +782,47 @@
     void refreshRecentProjects();
     void refreshTemplates();
     void refreshEncoderCapabilities();
-    unlistenWhisper = await onWhisperDownloadProgress((p) => {
+    const wUnsub = await onWhisperDownloadProgress((p) => {
       whisperProgress = p;
     });
-    unlistenRender = await onClipRenderProgress((p) => {
+    if (!studioMounted) {
+      wUnsub();
+      return;
+    }
+    unlistenWhisper = wUnsub;
+
+    const rUnsub = await onClipRenderProgress((p) => {
       renderProgress = p;
     });
-    unlistenVision = await onVisionDownloadProgress((p) => {
+    if (!studioMounted) {
+      rUnsub();
+      return;
+    }
+    unlistenRender = rUnsub;
+
+    const vUnsub = await onVisionDownloadProgress((p) => {
       visionProgress = p;
     });
+    if (!studioMounted) {
+      vUnsub();
+      return;
+    }
+    unlistenVision = vUnsub;
+
     if (isTauriRuntime()) {
       try {
-        visionStatus = await api.getVisionStatus();
+        const st = await api.getVisionStatus();
+        if (studioMounted) visionStatus = st;
       } catch {
         // Non-fatal if vision catalog status check fails on mount
       }
     } else {
       visionStatus = buildBrowserPreviewVisionStatus(visionSubjectMode, visionModelTier);
     }
-    if (isTauriRuntime()) {
+    if (studioMounted && isTauriRuntime()) {
       try {
         const savedRaw = await api.loadStudioWorkspace(null);
-        if (savedRaw && !project) {
+        if (studioMounted && savedRaw && !project) {
           const snap = parseWorkspaceSnapshot(savedRaw);
           if (snap) {
             await applyWorkspaceSnapshot(snap);
@@ -814,6 +835,7 @@
   });
 
   onDestroy(() => {
+    studioMounted = false;
     unlistenWhisper?.();
     unlistenRender?.();
     unlistenVision?.();
@@ -1773,11 +1795,18 @@
     if (project && narrationSource !== 'script_file') {
       project = { ...project, narration_text: srtToPlainText(nextSrt) };
     }
+    // Clear stale word-level timings because manual edits invalid old .words.json indices.
+    wordTimestamps = [];
     if (isTauriRuntime()) {
       const targetPath =
         ytSrtPath.trim() || `${project?.root_dir || '.'}/kanalcast_exports/subtitles_edited.srt`;
-      await api.writeSrt(targetPath, nextSrt);
-      ytSrtPath = targetPath;
+      try {
+        await api.writeSrt(targetPath, nextSrt);
+        ytSrtPath = targetPath;
+      } catch (err) {
+        toast = { kind: 'err', text: String(err) };
+        return;
+      }
     }
     subtitleEditorOpen = false;
     toast = { kind: 'ok', text: i18n.t.studio.subtitleEditorSavedMsg };
@@ -2088,6 +2117,17 @@
     await renderVerticalClip(presetItem);
   }
 
+  async function cancelActiveRender() {
+    cancelBatchRenderRequested = true;
+    if (isTauriRuntime()) {
+      try {
+        await api.cancelRender();
+      } catch {
+        // Ignore IPC cancel error if process already exited
+      }
+    }
+  }
+
   async function renderAllRecommendedClips() {
     const src = project?.master_video_path ?? project?.share_video_path;
     const list = project?.recommended_clips ?? [];
@@ -2099,6 +2139,7 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    cancelBatchRenderRequested = false;
     busyAction = 'render_batch';
     busyMessage = i18n.t.studio.renderingAllClips;
     renderProgress = null;
@@ -2107,6 +2148,7 @@
     try {
       const srtPath = await prepareSrtForClip();
       for (let idx = 0; idx < list.length; idx += 1) {
+        if (cancelBatchRenderRequested) break;
         const presetItem = list[idx];
         busyMessage = `${i18n.t.studio.renderingAllClips} (${idx + 1}/${list.length})`;
         const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_${idx + 1}_${Math.floor(presetItem.start_sec)}_${Math.floor(presetItem.end_sec)}.mp4`;
@@ -2118,13 +2160,21 @@
       if (okCount > 0) {
         previewStageMode = 'clip';
       }
-      toast = {
-        kind: 'ok',
-        text: `${i18n.t.studio.clipReady}: ${okCount}/${list.length} ${i18n.t.studio.clipsWord}.`,
-      };
+      toast = cancelBatchRenderRequested
+        ? {
+            kind: 'err',
+            text: `${i18n.t.studio.renderCancelledMsg} (${okCount}/${list.length})`,
+          }
+        : {
+            kind: 'ok',
+            text: `${i18n.t.studio.clipReady}: ${okCount}/${list.length} ${i18n.t.studio.clipsWord}.`,
+          };
     } catch (err) {
-      toast = { kind: 'err', text: String(err) };
+      toast = cancelBatchRenderRequested
+        ? { kind: 'err', text: i18n.t.studio.renderCancelledMsg }
+        : { kind: 'err', text: String(err) };
     } finally {
+      cancelBatchRenderRequested = false;
       busyAction = null;
       busyMessage = null;
       renderProgress = null;
@@ -2153,28 +2203,51 @@
   }
 
   async function handleSaveTemplate(name: string) {
+    const hookByTarget =
+      activeTarget === 'youtube_shorts'
+        ? shortsTitle
+        : activeTarget === 'youtube'
+          ? ytTitle
+          : activeTarget === 'facebook'
+            ? fbTitle
+            : '';
+    const captionByTarget =
+      activeTarget === 'youtube'
+        ? ytDescription
+        : activeTarget === 'youtube_shorts'
+          ? shortsDescription
+          : activeTarget === 'instagram'
+            ? igCaption
+            : activeTarget === 'tiktok'
+              ? ttCaption
+              : activeTarget === 'facebook'
+                ? fbCaption
+                : thText;
+    const tagsByTarget =
+      activeTarget === 'youtube_shorts'
+        ? shortsTagsText
+        : activeTarget === 'youtube'
+          ? ytTagsText
+          : '';
+    const firstCommentByTarget =
+      activeTarget === 'youtube_shorts'
+        ? shortsFirstComment
+        : activeTarget === 'youtube'
+          ? ytFirstComment
+          : activeTarget === 'instagram'
+            ? igFirstComment
+            : activeTarget === 'facebook'
+              ? fbFirstComment
+              : '';
+
     const newTpl: ContentTemplate = {
       id: `tpl-${Date.now()}`,
       name,
       category: activeTarget,
-      hook_template: activeTarget === 'youtube_shorts' ? shortsTitle : ytTitle,
-      caption_template:
-        activeTarget === 'instagram'
-          ? igCaption
-          : activeTarget === 'tiktok'
-            ? ttCaption
-            : activeTarget === 'youtube_shorts'
-              ? shortsDescription
-              : fbCaption,
-      hashtags: activeTarget === 'youtube_shorts' ? shortsTagsText : ytTagsText,
-      first_comment_template:
-        activeTarget === 'youtube_shorts'
-          ? shortsFirstComment
-          : activeTarget === 'youtube'
-            ? ytFirstComment
-            : activeTarget === 'instagram'
-              ? igFirstComment
-              : fbFirstComment,
+      hook_template: hookByTarget,
+      caption_template: captionByTarget,
+      hashtags: tagsByTarget,
+      first_comment_template: firstCommentByTarget,
       crop_mode: clipCropMode,
       auto_track_face: autoTrackFace,
       karaoke_subtitles: karaokeSubtitles,
@@ -2218,28 +2291,33 @@
     if (tpl.show_progress_bar !== undefined) showProgressBar = tpl.show_progress_bar;
     if (tpl.hook_banner_text !== undefined) hookBannerText = tpl.hook_banner_text ?? '';
     if (tpl.outro_cta_text !== undefined) outroCtaText = tpl.outro_cta_text ?? '';
-    if (tpl.hook_template.trim()) {
-      if (activeTarget === 'youtube_shorts') {
-        shortsTitle = tpl.hook_template;
-      } else {
-        ytTitle = tpl.hook_template;
-      }
-    }
-    if (tpl.caption_template.trim()) {
-      igCaption = tpl.caption_template;
-      ttCaption = tpl.caption_template;
-      shortsDescription = tpl.caption_template;
-      fbCaption = tpl.caption_template;
-    }
-    if (tpl.hashtags.trim()) {
-      ytTagsText = tpl.hashtags;
-      shortsTagsText = tpl.hashtags;
-    }
-    if (tpl.first_comment_template.trim()) {
-      ytFirstComment = tpl.first_comment_template;
-      shortsFirstComment = tpl.first_comment_template;
-      igFirstComment = tpl.first_comment_template;
-      fbFirstComment = tpl.first_comment_template;
+
+    const hasHook = tpl.hook_template.trim().length > 0;
+    const hasCap = tpl.caption_template.trim().length > 0;
+    const hasTags = tpl.hashtags.trim().length > 0;
+    const hasComment = tpl.first_comment_template.trim().length > 0;
+
+    if (activeTarget === 'youtube') {
+      if (hasHook) ytTitle = tpl.hook_template;
+      if (hasCap) ytDescription = tpl.caption_template;
+      if (hasTags) ytTagsText = tpl.hashtags;
+      if (hasComment) ytFirstComment = tpl.first_comment_template;
+    } else if (activeTarget === 'youtube_shorts') {
+      if (hasHook) shortsTitle = tpl.hook_template;
+      if (hasCap) shortsDescription = tpl.caption_template;
+      if (hasTags) shortsTagsText = tpl.hashtags;
+      if (hasComment) shortsFirstComment = tpl.first_comment_template;
+    } else if (activeTarget === 'instagram') {
+      if (hasCap) igCaption = tpl.caption_template;
+      if (hasComment) igFirstComment = tpl.first_comment_template;
+    } else if (activeTarget === 'tiktok') {
+      if (hasCap) ttCaption = tpl.caption_template;
+    } else if (activeTarget === 'facebook') {
+      if (hasHook) fbTitle = tpl.hook_template;
+      if (hasCap) fbCaption = tpl.caption_template;
+      if (hasComment) fbFirstComment = tpl.first_comment_template;
+    } else if (activeTarget === 'threads') {
+      if (hasCap) thText = tpl.caption_template;
     }
     toast = { kind: 'ok', text: `${i18n.t.studio.templateAppliedMsg} ${tpl.name}` };
   }
@@ -2462,8 +2540,13 @@
       return;
     }
 
-    const baseMs = scheduleLocal ? new Date(scheduleLocal).getTime() : Date.now();
-    const safeBaseMs = Number.isNaN(baseMs) ? Date.now() : baseMs;
+    const trimmedSched = scheduleLocal.trim();
+    const baseMs = trimmedSched ? new Date(trimmedSched).getTime() : Date.now();
+    if (trimmedSched && Number.isNaN(baseMs)) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoScheduleTime };
+      return;
+    }
+    const safeBaseMs = baseMs;
     const notes: string[] = [];
     let failedCount = 0;
 
@@ -2626,6 +2709,9 @@
     onRemoveRecentProject={removeRecentProject}
     onQuickDownloadWhisper={quickDownloadWhisperOffline}
     {onOpenAiSettings}
+    onCancelRender={busyAction === 'render' || busyAction === 'render_batch'
+      ? cancelActiveRender
+      : undefined}
   />
 
   <div class="studio-grid">

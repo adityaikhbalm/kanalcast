@@ -3,8 +3,9 @@ use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
 use crate::models::{FaceTrackKeyframe, FaceTrackResult};
 use crate::vision::{self, DetectionKind, VisionDetection};
+use std::io::{BufReader, ErrorKind, Read};
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -70,6 +71,7 @@ pub fn analyze_subject_trajectory(
 
 /// Analyzes `[start_sec, end_sec]` using installed ONNX detectors when available (`640x360 @ 4 fps`)
 /// or falls back cleanly to pure-Rust multi-cue saliency (`240x135 @ 4 fps`).
+/// Streams RGB24 frames incrementally from FFmpeg so long clips keep peak RAM near ~1.3 MB.
 pub fn analyze_subject_trajectory_with_options(
     ffmpeg_bin: &str,
     video_path: &Path,
@@ -91,8 +93,8 @@ pub fn analyze_subject_trajectory_with_options(
         (SAMPLE_W, SAMPLE_H)
     };
 
-    let duration = (end_sec - start_sec).clamp(0.5, 180.0);
-    let out = new_command(ffmpeg_bin)
+    let duration = (end_sec - start_sec).clamp(0.5, 600.0);
+    let mut child = new_command(ffmpeg_bin)
         .args([
             "-v",
             "error",
@@ -114,19 +116,119 @@ pub fn analyze_subject_trajectory_with_options(
             "rgb24",
             "-",
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| KanalCastError::Media(format!("FFmpeg face-track sampling failed: {e}")))?;
 
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = err.read_to_string(&mut s);
+            s
+        })
+    });
+    let stdout = child.stdout.take().ok_or_else(|| {
+        let _ = child.kill();
+        let _ = child.wait();
+        KanalCastError::Media("FFmpeg face-track stdout pipe was unavailable.".into())
+    })?;
+
+    let frame_bytes = sample_w * sample_h * 3;
+    let mut reader = BufReader::with_capacity(frame_bytes.min(512 * 1024), stdout);
+    let mut curr_buf = vec![0u8; frame_bytes];
+    let mut prev_buf = vec![0u8; frame_bytes];
+    let mut has_prev = false;
+
+    let win_w = ((sample_w as f64) * 0.3164).round().clamp(4.0, sample_w as f64) as usize;
+    let half_win = win_w / 2;
+
+    let mut raw_points = Vec::new();
+    let mut frames_analyzed = 0usize;
+    let mut face_frames = 0usize;
+    let mut scene_cuts = 0usize;
+    let mut prev_center = 0.5_f32;
+    let mut hold_frames = 0usize;
+    let mut active_engine = if use_ai {
+        format!("ai_{}_{}", status.subject_mode, status.model_tier)
+    } else {
+        "heuristic_fallback".to_string()
+    };
+
+    loop {
+        match reader.read_exact(&mut curr_buf) {
+            Ok(()) => {
+                let idx = frames_analyzed;
+                let time_sec = (idx as f64) / SAMPLE_FPS.max(0.5);
+                let prev_slice = if has_prev { Some(prev_buf.as_slice()) } else { None };
+                let (kf, has_face, is_cut) = if use_ai {
+                    analyze_ai_frame(
+                        &curr_buf,
+                        prev_slice,
+                        sample_w,
+                        sample_h,
+                        time_sec,
+                        idx,
+                        &status.subject_mode,
+                        &status.model_tier,
+                        win_w,
+                        half_win,
+                        &mut prev_center,
+                        &mut hold_frames,
+                        &mut active_engine,
+                    )
+                } else {
+                    analyze_heuristic_frame(
+                        &curr_buf,
+                        prev_slice,
+                        sample_w,
+                        sample_h,
+                        time_sec,
+                        win_w,
+                        half_win,
+                    )
+                };
+                if has_face {
+                    face_frames += 1;
+                }
+                if is_cut {
+                    scene_cuts += 1;
+                }
+                raw_points.push(kf);
+                frames_analyzed += 1;
+                std::mem::swap(&mut prev_buf, &mut curr_buf);
+                has_prev = true;
+            }
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(KanalCastError::Media(format!(
+                    "FFmpeg face-track stream read failed: {e}"
+                )));
+            }
+        }
+    }
+
+    drop(reader);
+    let wait_status = child
+        .wait()
+        .map_err(|e| KanalCastError::Media(format!("FFmpeg wait failed: {e}")))?;
+    let stderr_text = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !wait_status.success() {
         return Err(KanalCastError::Media(format!(
             "FFmpeg face-track decoding error: {}",
-            stderr.lines().take(6).collect::<Vec<_>>().join(" ")
+            stderr_text.lines().take(6).collect::<Vec<_>>().join(" ")
         )));
     }
 
-    let frame_bytes = sample_w * sample_h * 3;
-    if out.stdout.len() < frame_bytes {
+    if frames_analyzed == 0 {
         return Ok(FaceTrackResult {
             keyframes: vec![FaceTrackKeyframe {
                 time_sec: 0.0,
@@ -137,27 +239,18 @@ pub fn analyze_subject_trajectory_with_options(
             frames_analyzed: 0,
             face_frames: 0,
             scene_cuts: 0,
-            engine_used: if use_ai {
-                format!("ai_{}_{}", status.subject_mode, status.model_tier)
-            } else {
-                "heuristic_fallback".into()
-            },
+            engine_used: active_engine,
         });
     }
 
-    let frames: Vec<&[u8]> = out.stdout.chunks_exact(frame_bytes).collect();
-    if use_ai {
-        Ok(analyze_rgb_frames_with_ai(
-            &frames,
-            sample_w,
-            sample_h,
-            SAMPLE_FPS,
-            &status.subject_mode,
-            &status.model_tier,
-        ))
-    } else {
-        Ok(analyze_rgb_frames(&frames, sample_w, sample_h, SAMPLE_FPS))
-    }
+    let smoothed = smooth_and_simplify_trajectory(&raw_points);
+    Ok(FaceTrackResult {
+        keyframes: smoothed,
+        frames_analyzed,
+        face_frames,
+        scene_cuts,
+        engine_used: active_engine,
+    })
 }
 
 fn compute_frame_diff_mean(frame: &[u8], prev: &[u8], w: usize, h: usize) -> f64 {
@@ -277,6 +370,68 @@ pub fn select_primary_detection_center(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn analyze_ai_frame(
+    frame: &[u8],
+    prev: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    time_sec: f64,
+    idx: usize,
+    subject_mode: &str,
+    model_tier: &str,
+    win_w: usize,
+    half_win: usize,
+    prev_center: &mut f32,
+    hold_frames: &mut usize,
+    active_engine: &mut String,
+) -> (FaceTrackKeyframe, bool, bool) {
+    let mean_diff = prev
+        .map(|pf| compute_frame_diff_mean(frame, pf, w, h))
+        .unwrap_or(0.0);
+    let scene_cut = prev.is_some() && mean_diff > 28.0;
+    if scene_cut {
+        *hold_frames = 0;
+    }
+
+    let (dets, active_ids) =
+        vision::infer_on_rgb_frame(frame, w, h, subject_mode, model_tier).unwrap_or_default();
+    if active_ids.is_empty() && idx == 0 {
+        *active_engine = "heuristic_fallback".into();
+    }
+
+    let mut is_subject_face = false;
+    let (center_norm, confidence) = if let Some((cx, conf, is_subject)) =
+        select_primary_detection_center(frame, prev, w, h, &dets, *prev_center, scene_cut)
+    {
+        is_subject_face = is_subject;
+        *hold_frames = 0;
+        *prev_center = cx;
+        (cx, conf)
+    } else if !scene_cut && idx > 0 && *hold_frames < 3 {
+        *hold_frames += 1;
+        (*prev_center, 0.45)
+    } else {
+        let (hkf, _, _) = analyze_heuristic_frame(frame, prev, w, h, time_sec, win_w, half_win);
+        let cx = hkf.center_x_norm;
+        let conf = hkf.confidence * 0.7;
+        *prev_center = cx;
+        (cx, conf)
+    };
+
+    (
+        FaceTrackKeyframe {
+            time_sec,
+            center_x_norm: center_norm,
+            confidence,
+            scene_cut,
+        },
+        is_subject_face,
+        scene_cut,
+    )
+}
+
+#[allow(dead_code)]
 fn analyze_rgb_frames_with_ai(
     frames: &[&[u8]],
     w: usize,
@@ -291,59 +446,34 @@ fn analyze_rgb_frames_with_ai(
     let mut prev_center = 0.5_f32;
     let mut hold_frames = 0usize;
     let mut active_engine = format!("ai_{}_{}", subject_mode, model_tier);
+    let win_w = ((w as f64) * 0.3164).round().clamp(4.0, w as f64) as usize;
+    let half_win = win_w / 2;
 
     for (idx, frame) in frames.iter().enumerate() {
         let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
         let time_sec = (idx as f64) / fps.max(0.5);
-        let mean_diff = prev
-            .map(|pf| compute_frame_diff_mean(frame, pf, w, h))
-            .unwrap_or(0.0);
-        let scene_cut = prev.is_some() && mean_diff > 28.0;
-        if scene_cut {
-            scene_cuts += 1;
-            hold_frames = 0;
-        }
-
-        let (dets, active_ids) =
-            vision::infer_on_rgb_frame(frame, w, h, subject_mode, model_tier)
-                .unwrap_or_default();
-        if active_ids.is_empty() && idx == 0 {
-            active_engine = "heuristic_fallback".into();
-        }
-
-        let (center_norm, confidence) = if let Some((cx, conf, is_subject)) =
-            select_primary_detection_center(frame, prev, w, h, &dets, prev_center, scene_cut)
-        {
-            if is_subject {
-                face_frames += 1;
-            }
-            hold_frames = 0;
-            prev_center = cx;
-            (cx, conf)
-        } else if !scene_cut && idx > 0 && hold_frames < 3 {
-            hold_frames += 1;
-            (prev_center, 0.45)
-        } else {
-            // Fall back cleanly to multi-cue heuristic on frames with zero AI detections.
-            let slice: Vec<&[u8]> = if let Some(pf) = prev {
-                vec![pf, *frame]
-            } else {
-                vec![*frame]
-            };
-            let h_res = analyze_rgb_frames(&slice, w, h, fps);
-            let last = h_res.keyframes.last();
-            let cx = last.map(|k| k.center_x_norm).unwrap_or(prev_center);
-            let conf = last.map(|k| k.confidence * 0.7).unwrap_or(0.3);
-            prev_center = cx;
-            (cx, conf)
-        };
-
-        raw_points.push(FaceTrackKeyframe {
+        let (kf, has_face, is_cut) = analyze_ai_frame(
+            frame,
+            prev,
+            w,
+            h,
             time_sec,
-            center_x_norm: center_norm,
-            confidence,
-            scene_cut,
-        });
+            idx,
+            subject_mode,
+            model_tier,
+            win_w,
+            half_win,
+            &mut prev_center,
+            &mut hold_frames,
+            &mut active_engine,
+        );
+        if has_face {
+            face_frames += 1;
+        }
+        if is_cut {
+            scene_cuts += 1;
+        }
+        raw_points.push(kf);
     }
 
     let smoothed = smooth_and_simplify_trajectory(&raw_points);
@@ -389,8 +519,37 @@ pub fn analyze_rgb_frames(
     for (idx, frame) in frames.iter().enumerate() {
         let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
         let time_sec = (idx as f64) / fps.max(0.5);
+        let (kf, has_face, is_cut) =
+            analyze_heuristic_frame(frame, prev, w, h, time_sec, win_w, half_win);
+        if has_face {
+            face_frames += 1;
+        }
+        if is_cut {
+            scene_cuts += 1;
+        }
+        raw_points.push(kf);
+    }
 
-        // Quick strided pre-pass for scene lighting, global frame motion floor, and outer-border background colors.
+    let smoothed = smooth_and_simplify_trajectory(&raw_points);
+    FaceTrackResult {
+        keyframes: smoothed,
+        frames_analyzed: frames.len(),
+        face_frames,
+        scene_cuts,
+        engine_used: "heuristic_fallback".into(),
+    }
+}
+
+fn analyze_heuristic_frame(
+    frame: &[u8],
+    prev: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    time_sec: f64,
+    win_w: usize,
+    half_win: usize,
+) -> (FaceTrackKeyframe, bool, bool) {
+    // Quick strided pre-pass for scene lighting, global frame motion floor, and outer-border background colors.
         let mut pre_r = 0.0_f64;
         let mut pre_b = 0.0_f64;
         let mut pre_luma = 0.0_f64;
@@ -552,9 +711,6 @@ pub fn analyze_rgb_frames(
         let sampled_pixels = ((y_end - y_start) * (w.saturating_sub(2))).max(1) as f64;
         let mean_diff = total_diff / sampled_pixels;
         let scene_cut = prev.is_some() && mean_diff > 28.0;
-        if scene_cut {
-            scene_cuts += 1;
-        }
 
         // Normalize each cue profile independently to [0, 1] so cues combine predictably.
         normalize_profile(&mut col_skin);
@@ -565,9 +721,6 @@ pub fn analyze_rgb_frames(
 
         let skin_ratio = total_skin_hits as f64 / sampled_pixels;
         let has_face_signal = (0.008..=0.45).contains(&skin_ratio);
-        if has_face_signal {
-            face_frames += 1;
-        }
         let has_motion = prev.is_some() && !scene_cut && mean_diff > 2.2;
         let has_active_speaker =
             has_face_signal && has_motion && (total_skin_motion_hits as f64 / sampled_pixels) > 0.0012;
@@ -629,22 +782,16 @@ pub fn analyze_rgb_frames(
             0.0
         };
 
-        raw_points.push(FaceTrackKeyframe {
+    (
+        FaceTrackKeyframe {
             time_sec,
             center_x_norm: center_norm,
             confidence,
             scene_cut,
-        });
-    }
-
-    let smoothed = smooth_and_simplify_trajectory(&raw_points);
-    FaceTrackResult {
-        keyframes: smoothed,
-        frames_analyzed: frames.len(),
-        face_frames,
-        scene_cuts,
-        engine_used: "heuristic_fallback".into(),
-    }
+        },
+        has_face_signal,
+        scene_cut,
+    )
 }
 
 fn normalize_profile(v: &mut [f64]) {
@@ -690,6 +837,7 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
 
     const DEADBAND: f32 = 0.022;
     const MAX_STEP_PER_SEC: f32 = 1.15;
+    let mut last_speaker_snap_time = -10.0_f64;
 
     for i in 1..raw.len() {
         let pt = &raw[i];
@@ -698,12 +846,16 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
         if pt.scene_cut {
             // Instant snap on hard cuts so we never pan across unrelated shots.
             cur = pt.center_x_norm;
+            last_speaker_snap_time = pt.time_sec;
         } else {
             let delta = pt.center_x_norm - cur;
-            // Multi-speaker podcast snap: if confident subject jumps across frame (>0.26),
-            // treat as active speaker switch rather than drifting across the middle background.
-            if delta.abs() > 0.26 && pt.confidence >= 0.58 {
+            // Multi-speaker podcast snap with 0.75s dwell hysteresis so rapid chatter never whiplashes.
+            if delta.abs() > 0.26
+                && pt.confidence >= 0.58
+                && (pt.time_sec - last_speaker_snap_time) >= 0.75
+            {
                 cur = pt.center_x_norm;
+                last_speaker_snap_time = pt.time_sec;
                 smooth.push(FaceTrackKeyframe {
                     time_sec: pt.time_sec,
                     center_x_norm: (cur * 1000.0).round() / 1000.0,
@@ -1053,5 +1205,41 @@ mod tests {
             .expect("should pick anime head");
         assert!(picked.0 < 0.30, "expected AnimeHead at 0.20, got {}", picked.0);
         assert!(picked.2);
+    }
+
+    #[test]
+    fn speaker_snap_hysteresis_suppresses_back_to_back_whiplash_within_dwell() {
+        let raw = vec![
+            FaceTrackKeyframe {
+                time_sec: 0.00,
+                center_x_norm: 0.25,
+                confidence: 0.90,
+                scene_cut: false,
+            },
+            FaceTrackKeyframe {
+                time_sec: 1.00,
+                center_x_norm: 0.75,
+                confidence: 0.90,
+                scene_cut: false,
+            },
+            FaceTrackKeyframe {
+                time_sec: 1.25,
+                center_x_norm: 0.25,
+                confidence: 0.90,
+                scene_cut: false,
+            },
+            FaceTrackKeyframe {
+                time_sec: 2.00,
+                center_x_norm: 0.25,
+                confidence: 0.90,
+                scene_cut: false,
+            },
+        ];
+        let smoothed = smooth_and_simplify_trajectory(&raw);
+        assert!(smoothed[1].scene_cut, "first speaker switch at 1.0s snaps");
+        assert!(
+            !smoothed[2].scene_cut,
+            "oscillation 0.25s later should be damped rather than snapping immediately"
+        );
     }
 }

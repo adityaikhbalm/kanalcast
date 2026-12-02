@@ -553,6 +553,100 @@ impl MediaEngine {
         }
         Ok(output_wav.to_string_lossy().into_owned())
     }
+
+    /// Splits a large MP3 into fixed-duration copy-muxed segments (`{prefix}_000.mp3`, ...) for
+    /// online Whisper APIs with a 25 MB upload limit.
+    pub fn split_audio_segments(
+        &self,
+        input_mp3: &Path,
+        segment_sec: u32,
+        out_dir: &Path,
+        prefix: &str,
+    ) -> Result<Vec<PathBuf>> {
+        validate_local_video_path(input_mp3)?;
+        std::fs::create_dir_all(out_dir)?;
+        let pattern = out_dir.join(format!("{prefix}_%03d.mp3"));
+        let seg_str = segment_sec.max(60).to_string();
+        let out = new_command(&self.ffmpeg_bin)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-i",
+            ])
+            .arg(input_mp3)
+            .args([
+                "-f",
+                "segment",
+                "-segment_time",
+                &seg_str,
+                "-c",
+                "copy",
+                "-reset_timestamps",
+                "1",
+            ])
+            .arg(&pattern)
+            .output()
+            .map_err(|e| KanalCastError::Media(format!("FFmpeg audio split failed: {e}")))?;
+
+        if !out.status.success() {
+            return Err(KanalCastError::Media(format!(
+                "Audio splitting failed: {}",
+                tail_lines(&String::from_utf8_lossy(&out.stderr), 10)
+            )));
+        }
+
+        let mut chunks = Vec::new();
+        for idx in 0..1000usize {
+            let candidate = out_dir.join(format!("{prefix}_{idx:03}.mp3"));
+            if candidate.is_file() {
+                chunks.push(candidate);
+            } else {
+                break;
+            }
+        }
+        if chunks.is_empty() {
+            return Err(KanalCastError::Media(
+                "FFmpeg audio segmentation produced zero output files.".into(),
+            ));
+        }
+        Ok(chunks)
+    }
+
+    /// Probes the duration (in seconds) of an audio-only file without requiring a video stream.
+    pub fn probe_audio_duration(&self, audio_path: &Path) -> Result<f64> {
+        validate_local_video_path(audio_path)?;
+        let out = new_command(&self.ffprobe_bin)
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+            ])
+            .arg(audio_path)
+            .output()
+            .map_err(|e| KanalCastError::Media(format!("ffprobe audio failed: {e}")))?;
+        if !out.status.success() {
+            return Err(KanalCastError::Media(format!(
+                "ffprobe audio failed: {}",
+                tail_lines(&String::from_utf8_lossy(&out.stderr), 6)
+            )));
+        }
+        let dur: f64 = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .map_err(|_| KanalCastError::Media("Invalid audio duration from ffprobe.".into()))?;
+        if !dur.is_finite() || dur <= 0.0 {
+            return Err(KanalCastError::Media("Audio duration was zero or non-finite.".into()));
+        }
+        Ok(dur)
+    }
 }
 
 #[cfg(test)]

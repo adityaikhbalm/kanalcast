@@ -2,7 +2,7 @@ use crate::security::{
     allow_asset_if_media, authorize_workspace_media, is_inside_data_dir, map_err,
     reject_unsafe_ipc_path, validate_allowed_extension, validate_local_ipc_path,
 };
-use crate::state::{DbState, ServicesState};
+use crate::state::{DbState, RenderCancelState, ServicesState};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::domain::{Draft, RenderRequest};
 use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
@@ -10,6 +10,8 @@ use kanalcast_core::models::{
     AudioPeak, ClipPreset, ClipResult, Platform, ProjectImport,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use tauri::Emitter;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 20 * 1024 * 1024;
@@ -225,8 +227,15 @@ pub async fn load_project_file_cmd(
 }
 
 #[tauri::command]
+pub fn cancel_render_cmd(cancel_state: tauri::State<'_, RenderCancelState>) -> Result<(), String> {
+    cancel_state.0.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn render_vertical_clip_cmd(
     app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, RenderCancelState>,
     input_path: String,
     output_path: String,
     preset: ClipPreset,
@@ -271,6 +280,9 @@ pub async fn render_vertical_clip_cmd(
         .and_then(RenderRequest::validate)
         .map_err(map_err)?;
 
+    let cancel_flag = Arc::clone(&cancel_state.0);
+    cancel_flag.store(false, Ordering::Relaxed);
+
     let app_emit = app.clone();
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
@@ -283,12 +295,13 @@ pub async fn render_vertical_clip_cmd(
         }
         let media = MediaEngine::from_config(&cfg);
         media
-            .render_vertical_clip_with_progress(
+            .render_vertical_clip_with_cancel(
                 &validated_in,
                 &out_p,
                 &effective_preset,
                 srt_path.as_deref().map(Path::new),
                 None,
+                Some(cancel_flag.as_ref()),
                 |progress| {
                     let _ = app_emit.emit("clip-render-progress", progress);
                 },

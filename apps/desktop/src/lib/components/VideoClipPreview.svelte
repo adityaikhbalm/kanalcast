@@ -2,6 +2,7 @@
   import { onDestroy } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
+  import { computeSafeZoneBox } from '../studioReducer';
   import type {
     AudioPeak,
     FaceTrackKeyframe,
@@ -65,6 +66,8 @@
   }: Props = $props();
 
   let videoEl: HTMLVideoElement | null = $state(null);
+  let videoNaturalW = $state(1920);
+  let videoNaturalH = $state(1080);
   let currentTime = $state(0);
   let showSafeZone = $state(true);
   let isPlaying = $state(false);
@@ -95,14 +98,22 @@
     return kfs[kfs.length - 1].center_x_norm;
   }
 
-  // 9:16 crop width inside a 16:9 frame is (9/16)/(16/9) = 31.64% of width.
+  let safeZone = $derived(
+    computeSafeZoneBox(
+      autoTrackFace ? 'crop' : cropMode,
+      cropXOffset,
+      videoNaturalW,
+      videoNaturalH,
+    ),
+  );
+  let cropBoxWidthPct = $derived(safeZone.widthFrac * 100);
   let cropBoxLeftPct = $derived.by(() => {
     if (autoTrackFace && trackKeyframes.length > 0) {
       const rel = Math.max(0, currentTime - startSec);
       const center = interpolatedCenterNorm(rel, trackKeyframes);
-      return Math.min(100 - 31.64, Math.max(0, center * 100 - 31.64 / 2));
+      return Math.min(100 - cropBoxWidthPct, Math.max(0, center * 100 - cropBoxWidthPct / 2));
     }
-    return ((100 - 31.64) / 2) * (1 + cropXOffset);
+    return safeZone.leftFrac * 100;
   });
   let startPct = $derived(Math.min(100, Math.max(0, (startSec / safeDuration) * 100)));
   let widthPct = $derived(
@@ -118,6 +129,8 @@
 
   $effect(() => {
     void videoPath;
+    videoNaturalW = 1920;
+    videoNaturalH = 1080;
     currentTime = 0;
     savedInactiveTime = null;
     segmentPlayEnd = null;
@@ -252,6 +265,10 @@
   }
 
   function handleLoadedMetadata() {
+    if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+      videoNaturalW = videoEl.videoWidth;
+      videoNaturalH = videoEl.videoHeight;
+    }
     if (pendingPlayRange && videoEl) {
       const { start, end } = pendingPlayRange;
       pendingPlayRange = null;
@@ -367,7 +384,7 @@
       {#if cropMode === 'crop' || autoTrackFace}
         <div
           class="crop-frame"
-          style={`left: ${cropBoxLeftPct.toFixed(2)}%; width: 31.64%;`}
+          style={`left: ${cropBoxLeftPct.toFixed(2)}%; width: ${cropBoxWidthPct.toFixed(2)}%;`}
           aria-label="9:16 vertical crop frame"
         >
           <span class="crop-tag {showSafeZone ? 'below-safe' : ''} mono">

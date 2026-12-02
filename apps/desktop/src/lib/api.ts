@@ -298,6 +298,7 @@ export const api = {
       preset,
       srtPath,
     }),
+  cancelRender: () => invoke<void>('cancel_render_cmd'),
   validateVideo: (videoPath: string, platform: Platform, isShort = false) =>
     invoke<string[]>('validate_video_cmd', { videoPath, platform, isShort }),
   scheduleJob: (request: ScheduleRequest) => invoke<ScheduledJob>('schedule_job_cmd', { request }),

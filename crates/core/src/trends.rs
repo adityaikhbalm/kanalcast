@@ -11,13 +11,15 @@ use std::sync::OnceLock;
 
 fn trend_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-zÀ-ÿ0-9]{4,}").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}]{2,}").unwrap())
 }
 
 const STOPWORDS: &[&str] = &[
     "yang", "dengan", "untuk", "dari", "pada", "dalam", "akan", "tidak", "bisa", "cara", "ini",
-    "itu", "dan", "atau", "video", "official", "full", "episode", "part", "shorts", "with", "from",
-    "that", "this", "have", "what", "when", "your", "about", "into", "more", "best", "2025", "2026",
+    "itu", "dan", "atau", "di", "ke", "yg", "ya", "ga", "video", "official", "full", "episode",
+    "part", "shorts", "with", "from", "that", "this", "have", "what", "when", "your", "about",
+    "into", "more", "best", "the", "and", "for", "you", "are", "to", "in", "of", "on", "is",
+    "it", "vs", "by", "at", "my", "we", "no", "2025", "2026",
 ];
 
 /// Fetches live YouTube `mostPopular` videos for `region_code` & optional `category_id`
@@ -82,11 +84,13 @@ pub fn summarize_trends(videos: &[TrendingVideo], tz: Tz) -> TrendFormatBreakdow
         let local_hour = v.published_at.with_timezone(&tz).hour() as u8;
         *hour_counts.entry(local_hour).or_insert(0) += 1;
 
-        let mut seen_in_title = HashSet::new();
-        for m in trend_word_re().find_iter(&v.title) {
-            let w = m.as_str().to_lowercase();
-            if !stops.contains(w.as_str()) && seen_in_title.insert(w.clone()) {
-                *keyword_counts.entry(w).or_insert(0) += 1;
+        let mut seen_in_video = HashSet::new();
+        for text in std::iter::once(v.title.as_str()).chain(v.tags.iter().map(String::as_str)) {
+            for m in trend_word_re().find_iter(text) {
+                let w = m.as_str().to_lowercase();
+                if !stops.contains(w.as_str()) && seen_in_video.insert(w.clone()) {
+                    *keyword_counts.entry(w).or_insert(0) += 1;
+                }
             }
         }
     }

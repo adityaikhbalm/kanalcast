@@ -3,7 +3,7 @@ use crate::error::{KanalCastError, Result};
 use crate::http::download_client;
 use crate::models::{VisionDownloadProgress, VisionModelInfo, VisionStatus};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
@@ -326,6 +326,9 @@ where
     }
     let client = download_client();
     download_onnx_with_progress(&client, spec, &dest, on_progress).await?;
+    if let Ok(mut failed) = failed_model_cache().lock() {
+        failed.remove(spec.id);
+    }
     Ok(dest)
 }
 
@@ -354,6 +357,9 @@ pub fn delete_vision_model(model_id: &str) -> Result<bool> {
     if let Ok(mut cache) = model_cache().lock() {
         cache.remove(spec.id);
     }
+    if let Ok(mut failed) = failed_model_cache().lock() {
+        failed.remove(spec.id);
+    }
     if dest.exists() {
         std::fs::remove_file(&dest)?;
         return Ok(true);
@@ -366,6 +372,11 @@ pub type RunnablePlan = Arc<TypedRunnableModel>;
 fn model_cache() -> &'static Mutex<HashMap<String, RunnablePlan>> {
     static CACHE: OnceLock<Mutex<HashMap<String, RunnablePlan>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn failed_model_cache() -> &'static Mutex<HashSet<String>> {
+    static FAILED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FAILED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
 pub fn load_onnx_plan(path: &Path, input_w: usize, input_h: usize) -> Result<RunnablePlan> {
@@ -799,15 +810,17 @@ pub fn decode_yolox_output(
     nms_detections(out, 0.45)
 }
 
-/// Decodes DeepGHS YOLOv8 Anime Head v2.0 output `[1, 5, 8400]` (`cx, cy, w, h, conf`).
-pub fn decode_anime_head_yolo_output(
+/// Decodes DeepGHS YOLOv8 Anime Head v2.0 output `[1, 5, 8400]` (`cx, cy, w, h, conf`)
+/// with top-left letterbox coordinate unmapping into source normalized bounds `[0, 1]`.
+pub fn decode_anime_head_yolo_letterbox(
     data: &[f32],
     shape: &[usize],
-    input_w: usize,
-    input_h: usize,
+    src_dims: (usize, usize),
+    scale: f32,
     conf_thresh: f32,
 ) -> Vec<VisionDetection> {
-    if shape.len() < 3 || input_w == 0 || input_h == 0 {
+    let (src_w, src_h) = src_dims;
+    if shape.len() < 3 || src_w == 0 || src_h == 0 || scale <= 0.0 {
         return Vec::new();
     }
     let ch = shape[1];
@@ -815,6 +828,8 @@ pub fn decode_anime_head_yolo_output(
     if ch < 5 || data.len() < ch * n {
         return Vec::new();
     }
+    let norm_w = (src_w as f32) * scale;
+    let norm_h = (src_h as f32) * scale;
     let mut out = Vec::new();
     for i in 0..n {
         let score = data[4 * n + i];
@@ -825,10 +840,13 @@ pub fn decode_anime_head_yolo_output(
         let cy = data[n + i];
         let bw = data[2 * n + i];
         let bh = data[3 * n + i];
-        let x1 = ((cx - bw * 0.5) / input_w as f32).clamp(0.0, 1.0);
-        let y1 = ((cy - bh * 0.5) / input_h as f32).clamp(0.0, 1.0);
-        let x2 = ((cx + bw * 0.5) / input_w as f32).clamp(0.0, 1.0);
-        let y2 = ((cy + bh * 0.5) / input_h as f32).clamp(0.0, 1.0);
+        let x1 = ((cx - bw * 0.5) / norm_w).clamp(0.0, 1.0);
+        let y1 = ((cy - bh * 0.5) / norm_h).clamp(0.0, 1.0);
+        let x2 = ((cx + bw * 0.5) / norm_w).clamp(0.0, 1.0);
+        let y2 = ((cy + bh * 0.5) / norm_h).clamp(0.0, 1.0);
+        if x2 <= x1 || y2 <= y1 {
+            continue;
+        }
         out.push(VisionDetection {
             x1_norm: x1,
             y1_norm: y1,
@@ -844,6 +862,114 @@ pub fn decode_anime_head_yolo_output(
         });
     }
     nms_detections(out, 0.45)
+}
+
+/// Decodes DeepGHS YOLOv8 Anime Head v2.0 output `[1, 5, 8400]` (`cx, cy, w, h, conf`).
+pub fn decode_anime_head_yolo_output(
+    data: &[f32],
+    shape: &[usize],
+    input_w: usize,
+    input_h: usize,
+    conf_thresh: f32,
+) -> Vec<VisionDetection> {
+    decode_anime_head_yolo_letterbox(data, shape, (input_w, input_h), 1.0, conf_thresh)
+}
+
+fn run_single_model_on_rgb(
+    spec: &VisionModelSpec,
+    path: &Path,
+    rgb: &[u8],
+    src_w: usize,
+    src_h: usize,
+) -> Result<Vec<VisionDetection>> {
+    let plan = get_cached_plan(spec, path)?;
+    let mut dets = Vec::new();
+    match spec.kind {
+        VisionModelKind::YuNet => {
+            let (data, scale, _, _) = preprocess_letterbox_nchw(
+                rgb,
+                (src_w, src_h),
+                (spec.input_w, spec.input_h),
+                true,
+                false,
+                0.0,
+            );
+            let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
+                .map_err(|e| KanalCastError::Media(format!("YuNet tensor err: {e}")))?;
+            let outputs = plan
+                .run(tvec!(tensor.into()))
+                .map_err(|e| KanalCastError::Media(format!("YuNet run err: {e}")))?;
+            let mut owned_blobs: Vec<Vec<f32>> = Vec::with_capacity(outputs.len());
+            for tv in &outputs {
+                owned_blobs.push(tvalue_to_vec_f32(tv)?);
+            }
+            let mut refs: Vec<(&[f32], &[usize])> = Vec::with_capacity(outputs.len());
+            for (i, tv) in outputs.iter().enumerate() {
+                refs.push((owned_blobs[i].as_slice(), tv.shape()));
+            }
+            dets.extend(decode_yunet_outputs(
+                &refs,
+                spec.input_w,
+                spec.input_h,
+                scale,
+                src_w,
+                src_h,
+                0.50,
+            ));
+        }
+        VisionModelKind::YoloX => {
+            let (data, scale, _, _) = preprocess_letterbox_nchw(
+                rgb,
+                (src_w, src_h),
+                (spec.input_w, spec.input_h),
+                true,
+                false,
+                114.0,
+            );
+            let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
+                .map_err(|e| KanalCastError::Media(format!("YOLOX tensor err: {e}")))?;
+            let outputs = plan
+                .run(tvec!(tensor.into()))
+                .map_err(|e| KanalCastError::Media(format!("YOLOX run err: {e}")))?;
+            if let Some(first) = outputs.first() {
+                let sl = tvalue_to_vec_f32(first)?;
+                dets.extend(decode_yolox_output(
+                    &sl,
+                    first.shape(),
+                    (spec.input_w, spec.input_h),
+                    (src_w, src_h),
+                    scale,
+                    0.34,
+                ));
+            }
+        }
+        VisionModelKind::AnimeHeadYolo => {
+            let (data, scale, _, _) = preprocess_letterbox_nchw(
+                rgb,
+                (src_w, src_h),
+                (spec.input_w, spec.input_h),
+                false,
+                true,
+                114.0,
+            );
+            let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
+                .map_err(|e| KanalCastError::Media(format!("AnimeHead tensor err: {e}")))?;
+            let outputs = plan
+                .run(tvec!(tensor.into()))
+                .map_err(|e| KanalCastError::Media(format!("AnimeHead run err: {e}")))?;
+            if let Some(first) = outputs.first() {
+                let sl = tvalue_to_vec_f32(first)?;
+                dets.extend(decode_anime_head_yolo_letterbox(
+                    &sl,
+                    first.shape(),
+                    (src_w, src_h),
+                    scale,
+                    0.32,
+                ));
+            }
+        }
+    }
+    Ok(dets)
 }
 
 pub fn infer_on_rgb_frame(
@@ -862,96 +988,24 @@ pub fn infer_on_rgb_frame(
         let Some(spec) = find_vision_model(id) else {
             continue;
         };
+        if let Ok(failed) = failed_model_cache().lock() {
+            if failed.contains(spec.id) {
+                continue;
+            }
+        }
         let path = dir.join(spec.filename);
         if !is_valid_onnx_file(&path) {
             continue;
         }
-        let plan = get_cached_plan(spec, &path)?;
-        active_ids.push(spec.id);
-
-        match spec.kind {
-            VisionModelKind::YuNet => {
-                let (data, scale, _, _) = preprocess_letterbox_nchw(
-                    rgb,
-                    (src_w, src_h),
-                    (spec.input_w, spec.input_h),
-                    true,
-                    false,
-                    0.0,
-                );
-                let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
-                    .map_err(|e| KanalCastError::Media(format!("YuNet tensor err: {e}")))?;
-                let outputs = plan
-                    .run(tvec!(tensor.into()))
-                    .map_err(|e| KanalCastError::Media(format!("YuNet run err: {e}")))?;
-                let mut owned_blobs: Vec<Vec<f32>> = Vec::with_capacity(outputs.len());
-                for tv in &outputs {
-                    owned_blobs.push(tvalue_to_vec_f32(tv)?);
-                }
-                let mut refs: Vec<(&[f32], &[usize])> = Vec::with_capacity(outputs.len());
-                for (i, tv) in outputs.iter().enumerate() {
-                    refs.push((owned_blobs[i].as_slice(), tv.shape()));
-                }
-                all_dets.extend(decode_yunet_outputs(
-                    &refs,
-                    spec.input_w,
-                    spec.input_h,
-                    scale,
-                    src_w,
-                    src_h,
-                    0.50,
-                ));
+        match run_single_model_on_rgb(spec, &path, rgb, src_w, src_h) {
+            Ok(dets) => {
+                active_ids.push(spec.id);
+                all_dets.extend(dets);
             }
-            VisionModelKind::YoloX => {
-                let (data, scale, _, _) = preprocess_letterbox_nchw(
-                    rgb,
-                    (src_w, src_h),
-                    (spec.input_w, spec.input_h),
-                    true,
-                    false,
-                    114.0,
-                );
-                let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
-                    .map_err(|e| KanalCastError::Media(format!("YOLOX tensor err: {e}")))?;
-                let outputs = plan
-                    .run(tvec!(tensor.into()))
-                    .map_err(|e| KanalCastError::Media(format!("YOLOX run err: {e}")))?;
-                if let Some(first) = outputs.first() {
-                    let sl = tvalue_to_vec_f32(first)?;
-                    all_dets.extend(decode_yolox_output(
-                        &sl,
-                        first.shape(),
-                        (spec.input_w, spec.input_h),
-                        (src_w, src_h),
-                        scale,
-                        0.34,
-                    ));
-                }
-            }
-            VisionModelKind::AnimeHeadYolo => {
-                let data = preprocess_stretch_nchw(
-                    rgb,
-                    src_w,
-                    src_h,
-                    spec.input_w,
-                    spec.input_h,
-                    false,
-                    true,
-                );
-                let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
-                    .map_err(|e| KanalCastError::Media(format!("AnimeHead tensor err: {e}")))?;
-                let outputs = plan
-                    .run(tvec!(tensor.into()))
-                    .map_err(|e| KanalCastError::Media(format!("AnimeHead run err: {e}")))?;
-                if let Some(first) = outputs.first() {
-                    let sl = tvalue_to_vec_f32(first)?;
-                    all_dets.extend(decode_anime_head_yolo_output(
-                        &sl,
-                        first.shape(),
-                        spec.input_w,
-                        spec.input_h,
-                        0.32,
-                    ));
+            Err(e) => {
+                eprintln!("Vision model '{}' skipped: {e}", spec.id);
+                if let Ok(mut failed) = failed_model_cache().lock() {
+                    failed.insert(spec.id.to_string());
                 }
             }
         }
@@ -1126,5 +1180,21 @@ mod tests {
         assert_eq!(dets.len(), 1);
         assert!(matches!(dets[0].kind, DetectionKind::Animal));
         assert!((dets[0].focus_x_norm - 0.5).abs() < 0.03);
+    }
+
+    #[test]
+    fn decode_anime_head_yolo_letterbox_unmaps_16x9_without_vertical_squash() {
+        // 640x360 letterboxed top-left into 640x640 -> scale = 1.0, active region y in [0, 360].
+        let data = vec![
+            320.0, // cx -> 0.5 of 640
+            180.0, // cy -> 0.5 of 360 (must NOT divide by 640!)
+            64.0,  // w
+            72.0,  // h
+            0.91,  // score
+        ];
+        let dets = decode_anime_head_yolo_letterbox(&data, &[1, 5, 1], (640, 360), 1.0, 0.3);
+        assert_eq!(dets.len(), 1);
+        assert!((dets[0].focus_x_norm - 0.5).abs() < 1e-3);
+        assert!((dets[0].focus_y_norm - 0.5).abs() < 1e-3);
     }
 }

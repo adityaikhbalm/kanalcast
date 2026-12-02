@@ -8,7 +8,8 @@ mod webview_perf;
 use kanalcast_core::application::{CoreServices, LocalCorePorts};
 use kanalcast_core::config::{db_path, AppConfig};
 use kanalcast_core::db::Database;
-use state::{DbState, ManualOAuthState, OAuthCancelState, ServicesState};
+use state::{DbState, ManualOAuthState, OAuthCancelState, RenderCancelState, ServicesState};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
@@ -48,6 +49,7 @@ pub fn run() {
         })
         .manage(OAuthCancelState(Mutex::new(None)))
         .manage(ManualOAuthState(Mutex::new(None)))
+        .manage(RenderCancelState(Arc::new(AtomicBool::new(false))))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
@@ -96,6 +98,7 @@ pub fn run() {
             commands::ai::analyze_face_track_cmd,
             commands::ai::lint_title_cmd,
             commands::system::write_srt_file_cmd,
+            commands::studio::cancel_render_cmd,
             commands::studio::render_vertical_clip_cmd,
             commands::studio::validate_video_cmd,
             commands::analytics::schedule_job_cmd,
