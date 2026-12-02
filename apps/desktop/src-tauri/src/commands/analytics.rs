@@ -57,6 +57,12 @@ pub async fn cancel_job_cmd(
         .get_job(&job_id)
         .map_err(map_err)?
         .ok_or_else(|| format!("Job '{job_id}' not found"))?;
+    if matches!(job.status, JobStatus::Published | JobStatus::ScheduledNative) {
+        return Err(
+            "Cannot cancel a job that is already published or scheduled natively on the platform."
+                .into(),
+        );
+    }
     job.status = JobStatus::Cancelled;
     job.updated_at = Utc::now();
 

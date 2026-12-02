@@ -2,12 +2,12 @@ use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
     api_client, error_snippet, extract_safe_json_error, format_reqwest_error, upload_client,
-    validate_https_url_hosts, validate_numeric_id, validate_outbound_api_base_url,
+    validate_https_url_hosts, validate_numeric_id, validate_public_https_url,
 };
 use crate::models::{
     FacebookOptions, InstagramOptions, Platform, PublishOutcome, VideoMetricSnapshot,
 };
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,8 +34,9 @@ pub enum MediaSource<'a> {
 }
 
 const META_SCOPES: &str = "pages_show_list,pages_read_engagement,pages_manage_posts,\
-                           read_insights,instagram_basic,instagram_content_publish,\
-                           instagram_manage_insights,business_management";
+                           pages_manage_engagement,read_insights,instagram_basic,\
+                           instagram_content_publish,instagram_manage_insights,\
+                           instagram_manage_comments,business_management";
 
 pub struct MetaClient {
     http: reqwest::Client,
@@ -300,10 +301,64 @@ impl MetaClient {
             });
         }
 
-        Ok(resp["access_token"]
+        resp["access_token"]
             .as_str()
-            .unwrap_or(user_token)
-            .to_string())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .ok_or_else(|| KanalCastError::PlatformApi {
+                platform: "facebook".into(),
+                message: format!(
+                    "Meta Graph API did not return a Page Access Token for Page '{page_id}'. Verify pages_manage_posts/pages_manage_engagement permissions: {}",
+                    extract_safe_json_error(&resp)
+                ),
+            })
+    }
+
+    async fn post_facebook_first_comment(
+        &self,
+        page_token: &str,
+        video_id: &str,
+        comment: Option<&str>,
+        native_scheduled: bool,
+        notes: &mut Vec<String>,
+    ) {
+        let Some(raw) = comment else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if native_scheduled {
+            notes.push(
+                "FB first comment skipped for native scheduled posts (available on immediate publish)."
+                    .into(),
+            );
+            return;
+        }
+        let c_resp = self
+            .http
+            .post(format!(
+                "https://graph.facebook.com/{META_GRAPH_VERSION}/{video_id}/comments"
+            ))
+            .bearer_auth(page_token)
+            .form(&[("message", trimmed)])
+            .send()
+            .await;
+        match c_resp {
+            Ok(r) if r.status().is_success() => {}
+            Ok(r) => {
+                let txt = r.text().await.unwrap_or_default();
+                notes.push(format!(
+                    "FB first comment skipped: {}",
+                    error_snippet(&txt, 160)
+                ));
+            }
+            Err(e) => notes.push(format!(
+                "FB first comment skipped: {}",
+                format_reqwest_error(&e)
+            )),
+        }
     }
 
     /// Publishes an Instagram Reel via the official Meta Graph Container workflow.
@@ -344,13 +399,8 @@ impl MetaClient {
         if let Some(ref cover) = opts.cover_url {
             let trimmed = cover.trim();
             if !trimmed.is_empty() {
-                let parsed = validate_outbound_api_base_url(trimmed, "Instagram cover_url")?;
-                if parsed.scheme() != "https" {
-                    return Err(KanalCastError::Validation(
-                        "Instagram cover_url must use https://.".into(),
-                    ));
-                }
-                params.push(("cover_url".into(), trimmed.to_string()));
+                let parsed = validate_public_https_url(trimmed, "Instagram cover_url")?;
+                params.push(("cover_url".into(), parsed.to_string()));
             }
         } else if let Some(ms) = opts.thumb_offset_ms {
             params.push(("thumb_offset".into(), ms.to_string()));
@@ -431,7 +481,7 @@ impl MetaClient {
         let mut finished = false;
         for _ in 0..48 {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let status_resp: serde_json::Value = self
+            let status_http = self
                 .http
                 .get(format!(
                     "https://graph.facebook.com/{META_GRAPH_VERSION}/{creation_id}"
@@ -439,9 +489,22 @@ impl MetaClient {
                 .bearer_auth(&token)
                 .query(&[("fields", "status_code,status")])
                 .send()
-                .await?
-                .json()
                 .await?;
+            let http_status = status_http.status();
+            let status_text = status_http.text().await?;
+            let status_resp: serde_json::Value =
+                serde_json::from_str(&status_text).unwrap_or_default();
+            if !http_status.is_success() || status_resp["error"].is_object() {
+                let detail = if status_resp.is_object() {
+                    extract_safe_json_error(&status_resp)
+                } else {
+                    error_snippet(&status_text, 280)
+                };
+                return Err(KanalCastError::PlatformApi {
+                    platform: "instagram".into(),
+                    message: format!("IG container status check failed ({http_status}): {detail}"),
+                });
+            }
 
             match status_resp["status_code"].as_str().unwrap_or("IN_PROGRESS") {
                 "FINISHED" | "PUBLISHED" => {
@@ -449,11 +512,14 @@ impl MetaClient {
                     break;
                 }
                 "ERROR" | "EXPIRED" => {
+                    let status_detail = status_resp["status"]
+                        .as_str()
+                        .map(|s| error_snippet(s, 300))
+                        .unwrap_or_else(|| extract_safe_json_error(&status_resp));
                     return Err(KanalCastError::PlatformApi {
                         platform: "instagram".into(),
                         message: format!(
-                            "IG media container processing failed: {}",
-                            extract_safe_json_error(&status_resp)
+                            "IG media container processing failed: {status_detail}"
                         ),
                     });
                 }
@@ -673,12 +739,22 @@ impl MetaClient {
                 });
             }
 
+            let mut notes = Vec::new();
+            self.post_facebook_first_comment(
+                &page_token,
+                &video_id,
+                opts.first_comment.as_deref(),
+                native_scheduled,
+                &mut notes,
+            )
+            .await;
+
             return Ok(PublishOutcome {
                 platform: Platform::Facebook,
                 release_url: format!("https://www.facebook.com/reel/{video_id}"),
                 remote_post_id: video_id,
                 native_scheduled,
-                notes: Vec::new(),
+                notes,
             });
         }
 
@@ -767,38 +843,14 @@ impl MetaClient {
         let video_id = validate_numeric_id(video_id_raw, "FB video ID")?.to_string();
 
         let mut notes = Vec::new();
-        if let Some(ref comment) = opts.first_comment {
-            let trimmed = comment.trim();
-            if !trimmed.is_empty() {
-                if native_scheduled {
-                    notes.push(
-                        "FB first comment skipped for native scheduled posts (available on immediate publish)."
-                            .into(),
-                    );
-                } else {
-                    let c_resp = self
-                        .http
-                        .post(format!(
-                            "https://graph.facebook.com/{META_GRAPH_VERSION}/{video_id}/comments"
-                        ))
-                        .bearer_auth(&page_token)
-                        .form(&[("message", trimmed)])
-                        .send()
-                        .await;
-                    match c_resp {
-                        Ok(r) if r.status().is_success() => {}
-                        Ok(r) => {
-                            let txt = r.text().await.unwrap_or_default();
-                            notes.push(format!(
-                                "FB first comment skipped: {}",
-                                error_snippet(&txt, 160)
-                            ));
-                        }
-                        Err(e) => notes.push(format!("FB first comment skipped: {}", format_reqwest_error(&e))),
-                    }
-                }
-            }
-        }
+        self.post_facebook_first_comment(
+            &page_token,
+            &video_id,
+            opts.first_comment.as_deref(),
+            native_scheduled,
+            &mut notes,
+        )
+        .await;
 
         Ok(PublishOutcome {
             platform: Platform::Facebook,
@@ -850,11 +902,10 @@ impl MetaClient {
             let title: String = caption.lines().next().unwrap_or("Instagram Post").chars().take(80).collect();
             let published_at = item["timestamp"]
                 .as_str()
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                .map(|d| d.with_timezone(&Utc))
+                .and_then(crate::platforms::parse_platform_timestamp)
                 .unwrap_or_else(Utc::now);
 
-            let insights: serde_json::Value = self
+            let mut insights: serde_json::Value = self
                 .http
                 .get(format!(
                     "https://graph.facebook.com/{META_GRAPH_VERSION}/{id}/insights"
@@ -866,6 +917,26 @@ impl MetaClient {
                 .json()
                 .await
                 .unwrap_or_default();
+
+            if insights["error"].is_object()
+                || insights["data"]
+                    .as_array()
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true)
+            {
+                insights = self
+                    .http
+                    .get(format!(
+                        "https://graph.facebook.com/{META_GRAPH_VERSION}/{id}/insights"
+                    ))
+                    .bearer_auth(&token)
+                    .query(&[("metric", "reach,likes,comments,shares")])
+                    .send()
+                    .await?
+                    .json()
+                    .await
+                    .unwrap_or_default();
+            }
 
             let mut views = 0u64;
             let mut reach = 0u64;
@@ -1018,8 +1089,7 @@ impl MetaClient {
                 .collect();
             let published_at = item["created_time"]
                 .as_str()
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                .map(|d| d.with_timezone(&Utc))
+                .and_then(crate::platforms::parse_platform_timestamp)
                 .unwrap_or_else(Utc::now);
             let duration_sec = item["length"].as_f64().unwrap_or(0.0);
 

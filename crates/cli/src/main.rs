@@ -497,6 +497,11 @@ async fn main() -> Result<()> {
                     let meta = tt
                         .exchange_code_with_meta(&clean_code, &redir, &effective_verifier)
                         .await?;
+                    if meta.refresh_token.trim().is_empty() {
+                        anyhow::bail!(
+                            "TikTok did not return a refresh_token. Revoke prior app authorization and retry."
+                        );
+                    }
                     SecretStore::set(SecretKey::TiktokRefreshToken, &meta.refresh_token)?;
                     if !meta.open_id.is_empty() {
                         cfg.tiktok_open_id = meta.open_id;

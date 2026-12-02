@@ -6,7 +6,7 @@ mod state;
 mod webview_perf;
 
 use kanalcast_core::application::{CoreServices, LocalCorePorts};
-use kanalcast_core::config::db_path;
+use kanalcast_core::config::{db_path, AppConfig};
 use kanalcast_core::db::Database;
 use state::{DbState, ManualOAuthState, OAuthCancelState, ServicesState};
 use std::sync::{Arc, Mutex};
@@ -17,9 +17,26 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
             let db = Arc::new(Database::open(&db_path()?)?);
+            let _ = kanalcast_core::scheduler::recover_stuck_publishing_jobs(&db);
             let services = Arc::new(CoreServices::new(LocalCorePorts::new(Arc::clone(&db))));
-            app.manage(DbState(db));
+            app.manage(DbState(Arc::clone(&db)));
             app.manage(ServicesState(services));
+
+            // Lightweight background due-queue runner (every 5 minutes while app is open)
+            let db_bg = Arc::clone(&db);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    ticker.tick().await;
+                    let cfg_res = tokio::task::spawn_blocking(AppConfig::load).await;
+                    if let Ok(Ok(cfg)) = cfg_res {
+                        let _ =
+                            kanalcast_core::scheduler::run_due_queue(Some(&db_bg), &cfg, false)
+                                .await;
+                    }
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

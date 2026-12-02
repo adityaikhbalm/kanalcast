@@ -1,11 +1,11 @@
 use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
-    api_client, error_snippet, extract_safe_json_error, validate_https_url_hosts,
-    validate_numeric_id,
+    api_client, error_snippet, extract_safe_json_error, format_reqwest_error,
+    validate_https_url_hosts, validate_numeric_id,
 };
 use crate::models::{Platform, PublishOutcome, ThreadsOptions, VideoMetricSnapshot};
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -298,7 +298,23 @@ impl ThreadsClient {
                     .query(&[("fields", "status,error_message")])
                     .send()
                     .await?;
-                let st_resp: serde_json::Value = st_http.json().await.unwrap_or_default();
+                let st_status = st_http.status();
+                let st_text = st_http.text().await?;
+                let st_resp: serde_json::Value =
+                    serde_json::from_str(&st_text).unwrap_or_default();
+                if !st_status.is_success() || st_resp["error"].is_object() {
+                    let detail = if st_resp.is_object() {
+                        extract_safe_json_error(&st_resp)
+                    } else {
+                        error_snippet(&st_text, 280)
+                    };
+                    return Err(KanalCastError::PlatformApi {
+                        platform: "threads".into(),
+                        message: format!(
+                            "Threads container status check failed ({st_status}): {detail}"
+                        ),
+                    });
+                }
                 match st_resp["status"].as_str().unwrap_or("IN_PROGRESS") {
                     "FINISHED" | "PUBLISHED" => {
                         finished = true;
@@ -369,6 +385,8 @@ impl ThreadsClient {
             .unwrap_or_else(|| format!("https://www.threads.net/t/{post_id}"));
 
         // Publish sequential follow-up replies when multi-post thread chain items are present.
+        // Never fail the whole PublishOutcome after the root post already succeeded, so retries
+        // cannot create duplicate root posts.
         let mut notes = Vec::new();
         let mut parent_id = post_id.clone();
         let mut published_replies = 0usize;
@@ -377,7 +395,7 @@ impl ThreadsClient {
             if reply_text.is_empty() {
                 continue;
             }
-            let reply_create: serde_json::Value = self
+            let reply_create_res = self
                 .http
                 .post(format!("{THREADS_API_BASE}/{user_id}/threads"))
                 .bearer_auth(&token)
@@ -387,9 +405,28 @@ impl ThreadsClient {
                     ("reply_to_id", parent_id.as_str()),
                 ])
                 .send()
-                .await?
-                .json()
-                .await?;
+                .await;
+            let reply_create: serde_json::Value = match reply_create_res {
+                Ok(resp) => match resp.json().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        notes.push(format!(
+                            "Reply #{} container decode failed: {}",
+                            published_replies + 2,
+                            format_reqwest_error(&e)
+                        ));
+                        break;
+                    }
+                },
+                Err(e) => {
+                    notes.push(format!(
+                        "Reply #{} container request failed: {}",
+                        published_replies + 2,
+                        format_reqwest_error(&e)
+                    ));
+                    break;
+                }
+            };
             let Some(reply_creation_id) = reply_create["id"]
                 .as_str()
                 .and_then(|id| validate_numeric_id(id, "Threads reply container").ok())
@@ -402,15 +439,34 @@ impl ThreadsClient {
                 break;
             };
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let reply_pub: serde_json::Value = self
+            let reply_pub_res = self
                 .http
                 .post(format!("{THREADS_API_BASE}/{user_id}/threads_publish"))
                 .bearer_auth(&token)
                 .form(&[("creation_id", reply_creation_id)])
                 .send()
-                .await?
-                .json()
-                .await?;
+                .await;
+            let reply_pub: serde_json::Value = match reply_pub_res {
+                Ok(resp) => match resp.json().await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        notes.push(format!(
+                            "Reply #{} publish decode failed: {}",
+                            published_replies + 2,
+                            format_reqwest_error(&e)
+                        ));
+                        break;
+                    }
+                },
+                Err(e) => {
+                    notes.push(format!(
+                        "Reply #{} publish request failed: {}",
+                        published_replies + 2,
+                        format_reqwest_error(&e)
+                    ));
+                    break;
+                }
+            };
             if let Some(next_id) = reply_pub["id"]
                 .as_str()
                 .and_then(|id| validate_numeric_id(id, "Threads reply post").ok())
@@ -489,8 +545,7 @@ impl ThreadsClient {
                 .collect();
             let published_at = item["timestamp"]
                 .as_str()
-                .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-                .map(|d| d.with_timezone(&Utc))
+                .and_then(crate::platforms::parse_platform_timestamp)
                 .unwrap_or_else(Utc::now);
 
             let insights: serde_json::Value = self

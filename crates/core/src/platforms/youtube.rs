@@ -100,14 +100,17 @@ impl YoutubeClient {
             .await?;
 
         let status = resp.status();
-        let body: serde_json::Value = resp.json().await?;
+        let text = resp.text().await?;
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         if !status.is_success() {
+            let detail = if body.is_object() {
+                extract_safe_json_error(&body)
+            } else {
+                error_snippet(&text, 300)
+            };
             return Err(KanalCastError::Auth {
                 platform: "youtube".into(),
-                message: format!(
-                    "Token exchange failed ({status}): {}",
-                    extract_safe_json_error(&body)
-                ),
+                message: format!("Token exchange failed ({status}): {detail}"),
             });
         }
 
@@ -152,14 +155,17 @@ impl YoutubeClient {
             .await?;
 
         let status = resp.status();
-        let body: serde_json::Value = resp.json().await?;
+        let text = resp.text().await?;
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         if !status.is_success() {
+            let detail = if body.is_object() {
+                extract_safe_json_error(&body)
+            } else {
+                error_snippet(&text, 300)
+            };
             return Err(KanalCastError::Auth {
                 platform: "youtube".into(),
-                message: format!(
-                    "Failed to refresh YouTube token ({status}): {}",
-                    extract_safe_json_error(&body)
-                ),
+                message: format!("Failed to refresh YouTube token ({status}): {detail}"),
             });
         }
 
@@ -259,11 +265,27 @@ impl YoutubeClient {
             }
         }
 
+        let bounded_description: String = final_description.chars().take(5000).collect();
+        let mut bounded_tags: Vec<String> = Vec::new();
+        let mut tag_budget_used = 0usize;
+        for raw_tag in &opts.tags {
+            let tag = raw_tag.trim().trim_start_matches('#');
+            if tag.is_empty() {
+                continue;
+            }
+            let cost = tag.chars().count() + 1;
+            if tag_budget_used + cost > 500 {
+                break;
+            }
+            tag_budget_used += cost;
+            bounded_tags.push(tag.to_string());
+        }
+
         let metadata = serde_json::json!({
             "snippet": {
                 "title": opts.title.chars().take(100).collect::<String>(),
-                "description": final_description,
-                "tags": opts.tags,
+                "description": bounded_description,
+                "tags": bounded_tags,
                 "categoryId": opts.category_id,
                 "defaultLanguage": yt_lang,
                 "defaultAudioLanguage": yt_lang,
@@ -331,7 +353,7 @@ impl YoutubeClient {
                     .send()
                     .await;
                 match res {
-                    Ok(r) if r.status().is_server_error() && attempt < 3 => {
+                    Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt < 3 => {
                         tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
                         continue;
                     }
@@ -768,20 +790,39 @@ impl YoutubeClient {
         Ok(collected)
     }
 
+    async fn yt_get_json(
+        &self,
+        url: url::Url,
+        token: &str,
+        context: &str,
+    ) -> Result<serde_json::Value> {
+        let resp = self.http.get(url).bearer_auth(token).send().await?;
+        let status = resp.status();
+        let body_text = resp.text().await?;
+        if !status.is_success() {
+            return Err(KanalCastError::PlatformApi {
+                platform: "youtube".into(),
+                message: format!("{context} failed ({status}): {}", yt_error_summary(&body_text)),
+            });
+        }
+        serde_json::from_str(&body_text).map_err(|e| KanalCastError::PlatformApi {
+            platform: "youtube".into(),
+            message: format!("{context} returned invalid JSON: {e}"),
+        })
+    }
+
     /// Pulls recent channel videos + deep YouTube Analytics API v2 metrics (watch time, avg view %,
     /// traffic sources, and audience retention curve per video).
     pub async fn sync_analytics(&self, max_videos: usize) -> Result<Vec<VideoMetricSnapshot>> {
         let token = self.refresh_access_token().await?;
 
         // 1. Discover channel uploads playlist
-        let chan: serde_json::Value = self
-            .http
-            .get("https://www.googleapis.com/youtube/v3/channels?part=contentDetails&mine=true")
-            .bearer_auth(&token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let chan_url = url::Url::parse(
+            "https://www.googleapis.com/youtube/v3/channels?part=contentDetails&mine=true",
+        )
+        .unwrap();
+        let chan = self
+            .yt_get_json(chan_url, &token, "YouTube channel lookup")
             .await?;
 
         let uploads_playlist = chan["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
@@ -799,14 +840,8 @@ impl YoutubeClient {
             .append_pair("part", "contentDetails")
             .append_pair("playlistId", uploads_playlist)
             .append_pair("maxResults", &max_videos.clamp(1, 25).to_string());
-        let pl: serde_json::Value = self
-            .http
-            .get(pl_url)
-            .bearer_auth(&token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let pl = self
+            .yt_get_json(pl_url, &token, "YouTube uploads playlistItems")
             .await?;
 
         let video_ids: Vec<String> = pl["items"]
@@ -830,14 +865,8 @@ impl YoutubeClient {
             .query_pairs_mut()
             .append_pair("part", "snippet,statistics,contentDetails")
             .append_pair("id", &video_ids.join(","));
-        let vids: serde_json::Value = self
-            .http
-            .get(vids_url)
-            .bearer_auth(&token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let vids = self
+            .yt_get_json(vids_url, &token, "YouTube videos analytics batch")
             .await?;
 
         let end_date = Utc::now().format("%Y-%m-%d").to_string();
@@ -918,14 +947,8 @@ impl YoutubeClient {
                 "estimatedMinutesWatched,averageViewDuration,averageViewPercentage,subscribersGained,shares",
             )
             .append_pair("filters", &format!("video=={video_id}"));
-        let json: serde_json::Value = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let json = self
+            .yt_get_json(url, token, "YouTube Analytics core report")
             .await?;
 
         if let Some(row) = json["rows"].as_array().and_then(|r| r.first()) {
@@ -957,14 +980,8 @@ impl YoutubeClient {
             .append_pair("metrics", "views")
             .append_pair("filters", &format!("video=={video_id}"))
             .append_pair("sort", "-views");
-        let json: serde_json::Value = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let json = self
+            .yt_get_json(url, token, "YouTube Analytics traffic sources")
             .await?;
 
         let rows = json["rows"].as_array().cloned().unwrap_or_default();
@@ -997,14 +1014,8 @@ impl YoutubeClient {
             .append_pair("metrics", "audienceWatchRatio")
             .append_pair("filters", &format!("video=={video_id}"))
             .append_pair("sort", "elapsedVideoTimeRatio");
-        let json: serde_json::Value = self
-            .http
-            .get(url)
-            .bearer_auth(token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
+        let json = self
+            .yt_get_json(url, token, "YouTube Analytics retention curve")
             .await?;
 
         let rows = json["rows"].as_array().cloned().unwrap_or_default();

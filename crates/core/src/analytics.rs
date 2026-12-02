@@ -46,6 +46,25 @@ pub fn shift_pacific_hours_to_tz(pacific_hours: &[u64], tz: Tz) -> Vec<u64> {
     shifted
 }
 
+fn avg_view_ratio_pct(
+    posts: &[&VideoMetricSnapshot],
+    numerator: impl Fn(&VideoMetricSnapshot) -> u64,
+) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut denom = 0usize;
+    for p in posts {
+        if p.views > 0 {
+            sum += (numerator(p) as f64 / p.views as f64) * 100.0;
+            denom += 1;
+        }
+    }
+    if denom == 0 {
+        0.0
+    } else {
+        sum / denom as f64
+    }
+}
+
 /// Extended report builder combining two clearly separated timing sources:
 /// 1. Own-account data: synced post snapshots (all 5 platforms) + realtime Instagram `online_followers`
 /// 2. Published industry research benchmarks (Buffer, Sprout Social & Hootsuite 2025-2026, local time)
@@ -75,22 +94,8 @@ pub fn build_algorithm_report_with_realtime(
         let total_watch_hours: f64 =
             posts.iter().map(|p| p.watch_time_minutes).sum::<f64>() / 60.0;
 
-        let avg_engagement_rate = if posts.is_empty() {
-            0.0
-        } else {
-            let sum: f64 = posts
-                .iter()
-                .map(|p| {
-                    if p.views == 0 {
-                        0.0
-                    } else {
-                        ((p.likes + p.comments + p.shares + p.saves) as f64 / p.views as f64)
-                            * 100.0
-                    }
-                })
-                .sum();
-            sum / posts.len() as f64
-        };
+        let avg_engagement_rate =
+            avg_view_ratio_pct(&posts, |p| p.likes + p.comments + p.shares + p.saves);
 
         let avg_view_percentage = {
             let valid: Vec<f64> = posts
@@ -273,17 +278,7 @@ fn evaluate_platform_health(
             }
         }
         Platform::Instagram => {
-            let save_share_rate: f64 = posts
-                .iter()
-                .map(|p| {
-                    if p.views == 0 {
-                        0.0
-                    } else {
-                        ((p.saves + p.shares) as f64 / p.views as f64) * 100.0
-                    }
-                })
-                .sum::<f64>()
-                / posts.len() as f64;
+            let save_share_rate = avg_view_ratio_pct(posts, |p| p.saves + p.shares);
             if save_share_rate >= 2.5 {
                 score += 15.0;
                 diagnostics.push(DiagnosticFinding {
@@ -321,20 +316,26 @@ fn evaluate_platform_health(
         Platform::Facebook => {
             if avg_eng >= 4.0 {
                 score += 10.0;
+                diagnostics.push(DiagnosticFinding {
+                    severity: "good".into(),
+                    platform: Some(Platform::Facebook),
+                    metric: format!("Facebook Engagement {avg_eng:.2}%"),
+                    summary: "Interaksi Facebook Video/Reels melampaui ambang distribusi Page (>=4%).".into(),
+                    action: "Pertahankan pancingan diskusi di akhir video dan balas komentar awal untuk menjaga momentum Page.".into(),
+                });
+            } else if avg_eng > 0.0 && avg_eng < 1.5 {
+                score -= 5.0;
+                diagnostics.push(DiagnosticFinding {
+                    severity: "tip".into(),
+                    platform: Some(Platform::Facebook),
+                    metric: format!("Facebook Engagement {avg_eng:.2}%"),
+                    summary: "Interaksi Page Facebook masih rendah (<1.5%).".into(),
+                    action: "Gunakan hook 3 detik pertama lebih tegas dan tambahkan pertanyaan diskusi pada komentar pertama.".into(),
+                });
             }
         }
         Platform::Threads => {
-            let convo_rate: f64 = posts
-                .iter()
-                .map(|p| {
-                    if p.views == 0 {
-                        0.0
-                    } else {
-                        ((p.comments + p.shares) as f64 / p.views as f64) * 100.0
-                    }
-                })
-                .sum::<f64>()
-                / posts.len() as f64;
+            let convo_rate = avg_view_ratio_pct(posts, |p| p.comments + p.shares);
             if convo_rate >= 2.0 {
                 score += 14.0;
                 diagnostics.push(DiagnosticFinding {
@@ -384,27 +385,32 @@ fn compute_best_times(
     let mut platform_heatmaps: HashMap<String, HeatmapMatrix> = HashMap::new();
     let mut platform_heatmap_sources: HashMap<String, String> = HashMap::new();
 
-    // 1. Empirical own-channel performance buckets per platform
+    // 1. Empirical own-channel performance buckets per platform (normalized per platform so
+    // high-view channels do not flatten lower-reach platforms like Threads or Instagram).
     let mut per_platform_buckets: HashMap<(Platform, u8, u8), (f64, usize)> = HashMap::new();
     let mut per_platform_counts: HashMap<Platform, usize> = HashMap::new();
-    let max_views = snapshots
-        .iter()
-        .map(|s| s.views)
-        .max()
-        .unwrap_or(1)
-        .max(1) as f64;
+    let mut per_platform_max_views: HashMap<Platform, f64> = HashMap::new();
+    for snap in snapshots {
+        let entry = per_platform_max_views.entry(snap.platform).or_insert(1.0);
+        *entry = (*entry).max(snap.views as f64);
+    }
 
     for snap in snapshots {
         let local = snap.published_at.with_timezone(&tz);
         let wd = local.weekday().num_days_from_monday() as u8;
         let hr = local.hour() as u8;
+        let plat_max_views = per_platform_max_views
+            .get(&snap.platform)
+            .copied()
+            .unwrap_or(1.0)
+            .max(1.0);
         let eng = if snap.views > 0 {
             ((snap.likes + snap.comments + snap.shares + snap.saves) as f64 / snap.views as f64)
                 * 10.0
         } else {
             0.0
         };
-        let quality = ((snap.views as f64 / max_views) * 0.65
+        let quality = ((snap.views as f64 / plat_max_views) * 0.65
             + (snap.avg_view_percentage / 100.0) * 0.25
             + eng.min(1.0) * 0.10)
             .clamp(0.15, 1.0);

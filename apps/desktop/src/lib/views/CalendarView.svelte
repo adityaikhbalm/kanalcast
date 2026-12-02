@@ -566,7 +566,7 @@
                         <span>{i18n.t.calendar.rescheduleBtn}</span>
                       </button>
                     {/if}
-                    {#if job.status === 'failed'}
+                    {#if job.status === 'failed' || job.status === 'publishing'}
                       <button
                         type="button"
                         class="btn btn-sm btn-amber"
@@ -591,7 +591,8 @@
                           ? i18n.t.calendar.confirmCancelBtn
                           : i18n.t.calendar.cancelBtn}
                       </button>
-                    {:else if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published'}
+                    {/if}
+                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native' || job.status === 'publishing'}
                       <button
                         type="button"
                         class="btn btn-sm {confirmingDeleteId === job.id
@@ -603,7 +604,7 @@
                           ? i18n.t.calendar.confirmDeleteBtn
                           : i18n.t.calendar.deleteBtn}
                       </button>
-                    {:else if !job.release_url}
+                    {:else if job.status !== 'scheduled_queue' && !job.release_url}
                       <span class="muted">-</span>
                     {/if}
                   </div>

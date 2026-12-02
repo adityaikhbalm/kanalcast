@@ -15,7 +15,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::OnceLock;
 use uuid::Uuid;
+
+static QUEUE_RUN_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 const ALLOWED_RELEASE_HOSTS: &[&str] = &[
     "youtube.com",
@@ -115,14 +118,35 @@ fn validate_local_asset_path(path: &Path, allowed_exts: &[&str], label: &str) ->
     Ok(())
 }
 
-fn status_rank(st: JobStatus) -> u8 {
-    match st {
-        JobStatus::Draft => 0,
-        JobStatus::ScheduledQueue => 1,
-        JobStatus::Publishing => 2,
-        JobStatus::Failed => 3,
-        JobStatus::ScheduledNative | JobStatus::Published | JobStatus::Cancelled => 4,
+fn is_terminal_status(st: JobStatus) -> bool {
+    matches!(
+        st,
+        JobStatus::Published | JobStatus::ScheduledNative | JobStatus::Cancelled
+    )
+}
+
+/// Converts any jobs left stuck in `Publishing` (e.g. after an abrupt app close/crash) into
+/// `Failed` on startup so users can inspect/verify on the platform and retry safely.
+pub fn recover_stuck_publishing_jobs(db: &Database) -> usize {
+    let Ok(jobs) = db.list_jobs(None) else {
+        return 0;
+    };
+    let mut recovered = 0usize;
+    let now = Utc::now();
+    for mut job in jobs {
+        if job.status == JobStatus::Publishing {
+            job.status = JobStatus::Failed;
+            job.error_message = Some(
+                "Interrupted while publishing (app closed or crashed). Verify on the platform before retrying."
+                    .into(),
+            );
+            job.updated_at = now;
+            if db.upsert_job(&job).is_ok() {
+                recovered += 1;
+            }
+        }
     }
+    recovered
 }
 
 /// Reconciles local SQLite jobs with the remote Cloudflare R2 queue so Desktop and
@@ -159,12 +183,15 @@ pub fn merge_job_lists(
                 merged.insert(rjob.id.clone(), rjob);
             }
             Some(ljob) => {
-                let r_rank = status_rank(rjob.status);
-                let l_rank = status_rank(ljob.status);
-                let take_remote = if r_rank != l_rank {
-                    // Never revert a terminal status (Published / ScheduledNative / Cancelled)
-                    // back to ScheduledQueue, regardless of clock skew.
-                    r_rank > l_rank
+                let r_term = is_terminal_status(rjob.status);
+                let l_term = is_terminal_status(ljob.status);
+                // Terminal states (Published / ScheduledNative / Cancelled) are sticky against
+                // non-terminal states; otherwise resolve strictly by newest updated_at so a local
+                // reschedule (Failed -> ScheduledQueue) is never reverted by an older remote Failed.
+                let take_remote = if r_term && !l_term {
+                    true
+                } else if l_term && !r_term {
+                    false
                 } else {
                     rjob.updated_at > ljob.updated_at
                 };
@@ -189,7 +216,7 @@ pub async fn sync_queue_with_r2(
     let Ok(r2) = R2Client::from_config(cfg) else {
         return Ok(());
     };
-    let remote = r2.pull_queue().await.unwrap_or_default();
+    let remote = r2.pull_queue().await?;
     let local = db.list_jobs(None)?;
     let merged = merge_job_lists(local, remote, deleted_ids);
     for job in &merged {
@@ -357,6 +384,11 @@ pub async fn run_due_queue_with_options(
     remote_r2_queue: bool,
     require_encryption: bool,
 ) -> Result<QueueRunSummary> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let now = Utc::now();
     let mut notes = Vec::new();
     let mut published = 0usize;
@@ -366,6 +398,13 @@ pub async fn run_due_queue_with_options(
         let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
         r2.pull_queue().await?
     } else if let Some(database) = db {
+        // Reconcile with R2 first so jobs already published by CI cron are not double-published locally.
+        if let Err(err) = sync_queue_with_r2(database, cfg, &[]).await {
+            notes.push(format!(
+                "[WARN] Pre-run R2 sync skipped: {}",
+                sanitize_error_text(&err.to_string(), 200)
+            ));
+        }
         database.list_jobs(None)?
     } else {
         Vec::new()
@@ -386,6 +425,9 @@ pub async fn run_due_queue_with_options(
         job.status = JobStatus::Publishing;
         job.attempts += 1;
         job.updated_at = Utc::now();
+        if let Some(database) = db {
+            let _ = database.upsert_job(job);
+        }
 
         match execute_job_publish(cfg, job, remote_r2_queue).await {
             Ok(outcome) => {
@@ -416,6 +458,7 @@ pub async fn run_due_queue_with_options(
                 let safe_err = sanitize_error_text(&err.to_string(), 350);
                 job.error_message = Some(safe_err.clone());
                 job.status = if job.attempts >= 3 {
+                    cleanup_r2_if_any(cfg, job).await;
                     JobStatus::Failed
                 } else {
                     JobStatus::ScheduledQueue
@@ -437,7 +480,9 @@ pub async fn run_due_queue_with_options(
     if mutated {
         if remote_r2_queue {
             let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
-            r2.push_queue(&jobs).await?;
+            let latest_remote = r2.pull_queue().await.unwrap_or_default();
+            let merged = merge_job_lists(jobs, latest_remote, &[]);
+            r2.push_queue(&merged).await?;
         } else if let Some(database) = db {
             let _ = sync_queue_with_r2(database, cfg, &[]).await;
         }
@@ -474,8 +519,20 @@ pub async fn reschedule_job(
         ));
     }
 
+    let is_future = new_scheduled_for > Utc::now() + chrono::Duration::minutes(2);
+    match &mut job.payload {
+        PlatformPayload::Youtube(ref mut yt) => {
+            yt.publish_at = if is_future { Some(new_scheduled_for) } else { None };
+        }
+        PlatformPayload::Facebook(ref mut fb) => {
+            fb.scheduled_publish_time = if is_future { Some(new_scheduled_for) } else { None };
+        }
+        _ => {}
+    }
+
     job.scheduled_for = new_scheduled_for;
     job.status = JobStatus::ScheduledQueue;
+    job.attempts = 0;
     job.error_message = None;
     job.updated_at = Utc::now();
     db.upsert_job(&job)?;
@@ -488,6 +545,34 @@ pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<S
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
+    if matches!(
+        job.status,
+        JobStatus::Published | JobStatus::ScheduledNative | JobStatus::Publishing
+    ) {
+        return Err(KanalCastError::Validation(
+            "Only failed, draft, cancelled, or queued jobs can be retried.".into(),
+        ));
+    }
+
+    // Clear stale native schedule timestamps so immediate retry does not violate past-date API rules.
+    let min_future = Utc::now() + chrono::Duration::minutes(10);
+    match &mut job.payload {
+        PlatformPayload::Youtube(ref mut yt)
+            if yt.publish_at.map(|dt| dt <= min_future).unwrap_or(false) =>
+        {
+            yt.publish_at = None;
+        }
+        PlatformPayload::Facebook(ref mut fb)
+            if fb
+                .scheduled_publish_time
+                .map(|dt| dt <= min_future)
+                .unwrap_or(false) =>
+        {
+            fb.scheduled_publish_time = None;
+        }
+        _ => {}
+    }
+
     job.status = JobStatus::Publishing;
     job.error_message = None;
     job.attempts += 1;
@@ -517,6 +602,7 @@ pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<S
             job.error_message = Some(sanitize_error_text(&err.to_string(), 350));
             job.updated_at = Utc::now();
             db.upsert_job(&job)?;
+            let _ = sync_queue_with_r2(db, cfg, &[]).await;
             Err(err)
         }
     }
@@ -840,11 +926,23 @@ pub async fn sync_all_analytics_with_options(
     }
 
     if push_r2 && !all_snaps.is_empty() {
-        if require_encryption {
-            let r2 = R2Client::from_config_with_options(cfg, true)?;
-            r2.push_analytics(&all_snaps).await?;
-        } else if let Ok(r2) = R2Client::from_config(cfg) {
-            r2.push_analytics(&all_snaps).await?;
+        let r2_opt = if require_encryption {
+            Some(R2Client::from_config_with_options(cfg, true)?)
+        } else {
+            R2Client::from_config(cfg).ok()
+        };
+        if let Some(r2) = r2_opt {
+            let mut merged_map: HashMap<String, VideoMetricSnapshot> = HashMap::new();
+            for snap in r2.pull_analytics().await.unwrap_or_default() {
+                merged_map.insert(snap.id.clone(), snap);
+            }
+            for snap in &all_snaps {
+                merged_map.insert(snap.id.clone(), snap.clone());
+            }
+            let mut merged: Vec<VideoMetricSnapshot> = merged_map.into_values().collect();
+            merged.sort_by_key(|s| std::cmp::Reverse(s.captured_at));
+            merged.truncate(500);
+            r2.push_analytics(&merged).await?;
         }
     }
 
@@ -909,5 +1007,76 @@ mod tests {
         );
         assert_eq!(sanitize_release_url("javascript:alert(1)"), None);
         assert_eq!(sanitize_release_url("file:///C:/Windows/win.ini"), None);
+    }
+
+    #[test]
+    fn merge_job_lists_allows_reschedule_from_failed_to_scheduled_queue() {
+        let now = Utc::now();
+        let make = |status: JobStatus, updated_offset_secs: i64| ScheduledJob {
+            id: "j_resched".into(),
+            project_id: None,
+            platform: Platform::Threads,
+            status,
+            scheduled_for: now,
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Threads(ThreadsOptions {
+                text: "Halo".into(),
+                attach_video: false,
+                topic_tag: None,
+                reply_control: "everyone".into(),
+                extra_posts: vec![],
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            attempts: 0,
+            created_at: now,
+            updated_at: now + chrono::Duration::seconds(updated_offset_secs),
+        };
+
+        let local_rescheduled = vec![make(JobStatus::ScheduledQueue, 20)];
+        let remote_older_failed = vec![make(JobStatus::Failed, 5)];
+        let merged = merge_job_lists(local_rescheduled, remote_older_failed, &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].status, JobStatus::ScheduledQueue);
+    }
+
+    #[test]
+    fn recover_stuck_publishing_jobs_marks_interrupted_jobs_failed() {
+        let tmp_db = kanalcast_temp_dir().join(format!("test_recover_{}.db", Uuid::new_v4()));
+        let db = Database::open(&tmp_db).expect("open temp db");
+        let now = Utc::now();
+        let stuck = ScheduledJob {
+            id: "j_stuck".into(),
+            project_id: None,
+            platform: Platform::Youtube,
+            status: JobStatus::Publishing,
+            scheduled_for: now,
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Threads(ThreadsOptions {
+                text: "Test".into(),
+                attach_video: false,
+                topic_tag: None,
+                reply_control: "everyone".into(),
+                extra_posts: vec![],
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_job(&stuck).expect("upsert stuck");
+        let count = recover_stuck_publishing_jobs(&db);
+        assert_eq!(count, 1);
+        let reloaded = db.get_job("j_stuck").expect("get").expect("present");
+        assert_eq!(reloaded.status, JobStatus::Failed);
+        assert!(reloaded.error_message.unwrap_or_default().contains("Interrupted"));
+        let _ = std::fs::remove_file(&tmp_db);
     }
 }
