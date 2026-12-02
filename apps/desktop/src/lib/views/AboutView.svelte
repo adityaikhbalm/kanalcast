@@ -31,7 +31,7 @@
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   let autoUpdateEnabled = $derived(status?.config.auto_update_enabled !== false);
-  let installedVersion = $derived(status?.version ?? '0.3.3');
+  let installedVersion = $derived(status?.version ?? '0.3.4');
 
   let ffmpegSummary = $derived.by(() => {
     const raw = status?.ffmpeg_version;
