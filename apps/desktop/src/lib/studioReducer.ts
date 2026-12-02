@@ -1,5 +1,8 @@
 import type {
   ClipPreset,
+  ExcludedMontageHint,
+  ExcludedRange,
+  MontagePlan,
   MontageSegment,
   StudioWorkspaceSnapshot,
   VerticalCropMode,
@@ -175,4 +178,246 @@ export function appendSavedAtToJson(
     return `${trimmed.slice(0, -1)},"saved_at":${JSON.stringify(isoTimestamp)}}`;
   }
   return JSON.stringify({ ...JSON.parse(payloadJson), saved_at: isoTimestamp });
+}
+
+function clipRangesOverlapHeavily(
+  aStart: number,
+  aEnd: number,
+  bStart: number,
+  bEnd: number,
+): boolean {
+  if (!Number.isFinite(aStart) || !Number.isFinite(aEnd) || !Number.isFinite(bStart) || !Number.isFinite(bEnd)) {
+    return false;
+  }
+  const ovS = Math.max(aStart, bStart);
+  const ovE = Math.min(aEnd, bEnd);
+  if (ovE <= ovS) return false;
+  const ov = ovE - ovS;
+  const minLen = Math.max(1.0, Math.min(aEnd - aStart, bEnd - bStart));
+  return ov / minLen >= 0.35 || Math.abs(aStart - bStart) < 15.0;
+}
+
+function segmentOverlapsExcluded(s: number, e: number, ex: ExcludedRange): boolean {
+  if (
+    !Number.isFinite(s) ||
+    !Number.isFinite(e) ||
+    !Number.isFinite(ex.start_sec) ||
+    !Number.isFinite(ex.end_sec)
+  ) {
+    return false;
+  }
+  const ovS = Math.max(s, ex.start_sec);
+  const ovE = Math.min(e, ex.end_sec);
+  if (ovE <= ovS) return false;
+  const ov = ovE - ovS;
+  const minLen = Math.max(0.1, Math.min(e - s, ex.end_sec - ex.start_sec));
+  return ov / minLen >= 0.40 || Math.abs(s - ex.start_sec) < 4.0;
+}
+
+function montagePlansOverlap(existing: MontagePlan, cand: MontagePlan): boolean {
+  const exLabel = existing.label.trim().toLowerCase();
+  const candLabel = cand.label.trim().toLowerCase();
+  if (exLabel && candLabel && exLabel === candLabel) {
+    return true;
+  }
+  if (existing.segments.length === 0 || cand.segments.length === 0) {
+    return false;
+  }
+  const candDur = cand.segments.reduce(
+    (sum, seg) => sum + Math.max(0, seg.end_sec - seg.start_sec),
+    0,
+  );
+  let overlappedSec = 0;
+  let matchedSegs = 0;
+  for (const seg of cand.segments) {
+    const segDur = Math.max(0, seg.end_sec - seg.start_sec);
+    let segOv = 0;
+    let matched = false;
+    for (const exSeg of existing.segments) {
+      const ov = Math.max(0, Math.min(seg.end_sec, exSeg.end_sec) - Math.max(seg.start_sec, exSeg.start_sec));
+      segOv += ov;
+      if (segmentOverlapsExcluded(seg.start_sec, seg.end_sec, exSeg)) {
+        matched = true;
+      }
+    }
+    overlappedSec += Math.min(segDur, segOv);
+    if (matched) matchedSegs += 1;
+  }
+  return (candDur > 0 && overlappedSec / candDur >= 0.45) || matchedSegs * 2 >= cand.segments.length;
+}
+
+function makeUniqueId(baseId: string, usedIds: Set<string>, fallbackPrefix: string): string {
+  const cleanBase = baseId.trim() || fallbackPrefix;
+  if (!usedIds.has(cleanBase)) {
+    usedIds.add(cleanBase);
+    return cleanBase;
+  }
+  let n = 2;
+  while (usedIds.has(`${cleanBase}-${n}`)) {
+    n += 1;
+  }
+  const unique = `${cleanBase}-${n}`;
+  usedIds.add(unique);
+  return unique;
+}
+
+export function buildClipExclusionList(
+  current: ClipPreset[],
+  dismissed: ExcludedRange[],
+): ExcludedRange[] {
+  const seen = new Set<string>();
+  const out: ExcludedRange[] = [];
+  const pushValid = (r: ExcludedRange) => {
+    if (!Number.isFinite(r.start_sec) || !Number.isFinite(r.end_sec) || r.end_sec <= r.start_sec) {
+      return;
+    }
+    const key = `${Math.round(r.start_sec * 10)}:${Math.round(r.end_sec * 10)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      start_sec: r.start_sec,
+      end_sec: r.end_sec,
+      ...(r.label?.trim() ? { label: r.label.trim() } : {}),
+    });
+  };
+  for (const clip of current) {
+    pushValid({ start_sec: clip.start_sec, end_sec: clip.end_sec, label: clip.label });
+  }
+  for (const item of dismissed) {
+    pushValid(item);
+  }
+  return out;
+}
+
+export function buildMontageExclusionList(
+  current: MontagePlan[],
+  dismissed: ExcludedMontageHint[],
+): ExcludedMontageHint[] {
+  const seen = new Set<string>();
+  const out: ExcludedMontageHint[] = [];
+  const pushValid = (hint: ExcludedMontageHint) => {
+    const cleanSegs = hint.segments
+      .filter((s) => Number.isFinite(s.start_sec) && Number.isFinite(s.end_sec) && s.end_sec > s.start_sec)
+      .map((s) => ({
+        start_sec: s.start_sec,
+        end_sec: s.end_sec,
+        ...(s.label?.trim() ? { label: s.label.trim() } : {}),
+      }));
+    const label = hint.label.trim();
+    if (!label && cleanSegs.length === 0) return;
+    const segSig = cleanSegs
+      .map((s) => `${Math.round(s.start_sec * 10)}-${Math.round(s.end_sec * 10)}`)
+      .join(',');
+    const key = `${label.toLowerCase()}|${segSig}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ label, segments: cleanSegs });
+  };
+  for (const plan of current) {
+    pushValid({
+      label: plan.label,
+      segments: plan.segments.map((s) => ({ start_sec: s.start_sec, end_sec: s.end_sec, label: s.role })),
+    });
+  }
+  for (const item of dismissed) {
+    pushValid(item);
+  }
+  return out;
+}
+
+export function mergeVariationClips(
+  existing: ClipPreset[],
+  incoming: ClipPreset[],
+): { merged: ClipPreset[]; added: ClipPreset[] } {
+  const merged = existing.map((c) => ({ ...c }));
+  const usedIds = new Set(merged.map((c) => c.id));
+  const added: ClipPreset[] = [];
+  for (const cand of incoming) {
+    if (
+      !Number.isFinite(cand.start_sec) ||
+      !Number.isFinite(cand.end_sec) ||
+      cand.end_sec <= cand.start_sec + 1.0
+    ) {
+      continue;
+    }
+    if (merged.some((ex) => clipRangesOverlapHeavily(ex.start_sec, ex.end_sec, cand.start_sec, cand.end_sec))) {
+      continue;
+    }
+    const id = makeUniqueId(cand.id, usedIds, 'ai-clip-var');
+    const cloned = { ...cand, id };
+    merged.push(cloned);
+    added.push(cloned);
+  }
+  return { merged, added };
+}
+
+export function removeClipPreset(
+  clips: ClipPreset[],
+  id: string,
+  selectedPresetId: string | null,
+): { clips: ClipPreset[]; removed: ClipPreset | null; nextSelected: ClipPreset | null } {
+  const idx = clips.findIndex((c) => c.id === id);
+  if (idx === -1) {
+    return {
+      clips,
+      removed: null,
+      nextSelected: clips.find((c) => c.id === selectedPresetId) ?? null,
+    };
+  }
+  const removed = clips[idx];
+  const nextClips = clips.filter((_, i) => i !== idx);
+  const nextSelected =
+    selectedPresetId === id
+      ? (nextClips[Math.min(idx, nextClips.length - 1)] ?? null)
+      : (nextClips.find((c) => c.id === selectedPresetId) ?? null);
+  return { clips: nextClips, removed, nextSelected };
+}
+
+export function mergeVariationMontages(
+  existing: MontagePlan[],
+  incoming: MontagePlan[],
+): { merged: MontagePlan[]; added: MontagePlan[] } {
+  const merged = existing.map((p) => ({
+    ...p,
+    segments: p.segments.map((s) => ({ ...s })),
+  }));
+  const usedIds = new Set(merged.map((p) => p.id));
+  const added: MontagePlan[] = [];
+  for (const cand of incoming) {
+    if (cand.segments.length < 2) continue;
+    if (merged.some((ex) => montagePlansOverlap(ex, cand))) {
+      continue;
+    }
+    const id = makeUniqueId(cand.id, usedIds, 'ai-montage-var');
+    const cloned: MontagePlan = {
+      ...cand,
+      id,
+      segments: cand.segments.map((s) => ({ ...s })),
+    };
+    merged.push(cloned);
+    added.push(cloned);
+  }
+  return { merged, added };
+}
+
+export function removeMontagePlan(
+  plans: MontagePlan[],
+  id: string,
+  selectedMontageId: string | null,
+): { plans: MontagePlan[]; removed: MontagePlan | null; nextSelected: MontagePlan | null } {
+  const idx = plans.findIndex((p) => p.id === id);
+  if (idx === -1) {
+    return {
+      plans,
+      removed: null,
+      nextSelected: plans.find((p) => p.id === selectedMontageId) ?? null,
+    };
+  }
+  const removed = plans[idx];
+  const nextPlans = plans.filter((_, i) => i !== idx);
+  const nextSelected =
+    selectedMontageId === id
+      ? (nextPlans[Math.min(idx, nextPlans.length - 1)] ?? null)
+      : (nextPlans.find((p) => p.id === selectedMontageId) ?? null);
+  return { plans: nextPlans, removed, nextSelected };
 }

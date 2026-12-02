@@ -36,8 +36,14 @@
   import {
     appendSavedAtToJson,
     applyPresetToFramingState,
+    buildClipExclusionList,
+    buildMontageExclusionList,
     buildStudioDirtyFingerprint,
+    mergeVariationClips,
+    mergeVariationMontages,
     mutateMontageSegments,
+    removeClipPreset,
+    removeMontagePlan,
   } from '../studioReducer';
   import {
     computeMontageDurationSec,
@@ -55,6 +61,8 @@
     ClipResult,
     ContentTemplate,
     EncoderCapabilities,
+    ExcludedMontageHint,
+    ExcludedRange,
     FaceTrackKeyframe,
     MontagePlan,
     MontageSegment,
@@ -205,6 +213,8 @@
   let selectedMontageId = $state<string | null>(null);
   let montageSegments = $state.raw<MontageSegment[]>([]);
   let montageTransition = $state<'cut' | 'crossfade'>('cut');
+  let dismissedClipRanges = $state<ExcludedRange[]>([]);
+  let dismissedMontages = $state<ExcludedMontageHint[]>([]);
 
   $effect(() => {
     if (!config) return;
@@ -318,7 +328,9 @@
     | 'whisper'
     | 'ai'
     | 'ai_clips'
+    | 'ai_clips_more'
     | 'ai_montage'
+    | 'ai_montage_more'
     | 'render'
     | 'render_batch'
     | 'thumb'
@@ -709,6 +721,8 @@
       selectedMontageId = snap.selected_montage_id ?? null;
       montageSegments = snap.montage_segments ?? [];
       montageTransition = snap.montage_transition === 'crossfade' ? 'crossfade' : 'cut';
+      dismissedClipRanges = [];
+      dismissedMontages = [];
       burnSubtitles = snap.burn_subtitles ?? true;
       karaokeSubtitles = snap.karaoke_subtitles ?? true;
       subtitleStyle = snap.subtitle_style ?? 'cobalt';
@@ -877,6 +891,8 @@
       selectedMontageId = null;
       montageSegments = [];
       montageTransition = 'cut';
+      dismissedClipRanges = [];
+      dismissedMontages = [];
       wordTimestamps = [];
       audioPeaks = [];
       subtitleEditorOpen = false;
@@ -1516,12 +1532,98 @@
     videoPreviewRef?.playMontage(montageSegments);
   }
 
-  async function runAiHighlightMontages() {
+  function deleteMontagePlan(id: string) {
+    const res = removeMontagePlan(montagePlans, id, selectedMontageId);
+    if (!res.removed) return;
+    dismissedMontages = [
+      ...dismissedMontages,
+      {
+        label: res.removed.label,
+        segments: res.removed.segments.map((s) => ({
+          start_sec: s.start_sec,
+          end_sec: s.end_sec,
+          label: s.role,
+        })),
+      },
+    ];
+    montagePlans = res.plans;
+    if (selectedMontageId === id) {
+      if (res.nextSelected) {
+        selectMontagePlan(res.nextSelected);
+      } else {
+        selectedMontageId = null;
+        montageSegments = [];
+      }
+    }
+  }
+
+  function clearAllMontagePlans() {
+    dismissedMontages = [];
+    montagePlans = [];
+    selectedMontageId = null;
+    montageSegments = [];
+    toast = { kind: 'ok', text: i18n.t.studio.montageClearedMsg };
+  }
+
+  function deleteRecommendedClip(id: string) {
+    if (!project) return;
+    const res = removeClipPreset(project.recommended_clips, id, selectedPresetId);
+    if (!res.removed) return;
+    dismissedClipRanges = [
+      ...dismissedClipRanges,
+      {
+        start_sec: res.removed.start_sec,
+        end_sec: res.removed.end_sec,
+        label: res.removed.label,
+      },
+    ];
+    project = { ...project, recommended_clips: res.clips };
+    if (selectedPresetId === id) {
+      if (res.nextSelected) {
+        void selectPreset(res.nextSelected, false);
+      } else {
+        selectedPresetId = null;
+      }
+    }
+  }
+
+  function clearAllRecommendedClips() {
+    if (!project) return;
+    dismissedClipRanges = [];
+    selectedPresetId = null;
+    project = { ...project, recommended_clips: [] };
+    toast = { kind: 'ok', text: i18n.t.studio.aiClipsClearedMsg };
+  }
+
+  async function runAiHighlightMontages(mode: 'fresh' | 'variation' = 'fresh') {
     if (!isTauriRuntime()) {
-      const demoPlans = buildBrowserPreviewMontagePlans(project?.probe?.duration_sec ?? 300);
+      if (mode === 'variation') {
+        const variantStep = Math.max(1, montagePlans.length + dismissedMontages.length);
+        const demoIncoming = buildBrowserPreviewMontagePlans(
+          project?.probe?.duration_sec ?? 300,
+          variantStep,
+        );
+        const { merged, added } = mergeVariationMontages(montagePlans, demoIncoming);
+        if (added.length === 0) {
+          toast = { kind: 'ok', text: i18n.t.studio.montageNoMoreVariations };
+        } else {
+          montagePlans = merged;
+          selectMontagePlan(added[0]);
+          toast = {
+            kind: 'ok',
+            text: `${i18n.t.studio.montageVariationSuccess} +${added.length}`,
+          };
+        }
+        return;
+      }
+      dismissedMontages = [];
+      const demoPlans = buildBrowserPreviewMontagePlans(project?.probe?.duration_sec ?? 300, 0);
       montagePlans = demoPlans;
       if (demoPlans.length > 0) {
         selectMontagePlan(demoPlans[0]);
+      } else {
+        selectedMontageId = null;
+        montageSegments = [];
       }
       toast = {
         kind: 'ok',
@@ -1533,7 +1635,8 @@
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
       return;
     }
-    busyAction = 'ai_montage';
+    const targetProjectId = project.id;
+    busyAction = mode === 'variation' ? 'ai_montage_more' : 'ai_montage';
     toast = null;
     try {
       let currentProject = project;
@@ -1543,6 +1646,7 @@
         busyMessage = i18n.t.studio.busyAiClipsWhisper;
         const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
         const tr = await api.transcribeVideoDetailed(src, srtPath);
+        if (!studioMounted || project?.id !== targetProjectId) return;
         currentSrt = tr.srt;
         wordTimestamps = tr.words;
         ytSrtPath = srtPath;
@@ -1557,20 +1661,49 @@
         }
         if (currentProject.chapters.length <= 1) {
           currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
+          if (!studioMounted || project?.id !== targetProjectId) return;
         }
       }
       busyMessage = i18n.t.studio.busyAiMontage;
-      const plans = await api.detectAiMontages(currentProject, currentSrt, ytSrtPath || null);
-      montagePlans = plans;
-      if (plans.length > 0) {
-        selectMontagePlan(plans[0]);
+      const excluded =
+        mode === 'variation' ? buildMontageExclusionList(montagePlans, dismissedMontages) : [];
+      const plans = await api.detectAiMontages(
+        currentProject,
+        currentSrt,
+        ytSrtPath || null,
+        excluded,
+      );
+      if (!studioMounted || project?.id !== targetProjectId) return;
+      if (mode === 'variation') {
+        const { merged, added } = mergeVariationMontages(montagePlans, plans);
+        if (added.length === 0) {
+          toast = { kind: 'ok', text: i18n.t.studio.montageNoMoreVariations };
+        } else {
+          montagePlans = merged;
+          selectMontagePlan(added[0]);
+          toast = {
+            kind: 'ok',
+            text: `${i18n.t.studio.montageVariationSuccess} +${added.length}`,
+          };
+        }
+      } else {
+        dismissedMontages = [];
+        montagePlans = plans;
+        if (plans.length > 0) {
+          selectMontagePlan(plans[0]);
+        } else {
+          selectedMontageId = null;
+          montageSegments = [];
+        }
+        toast = {
+          kind: 'ok',
+          text: `${i18n.t.studio.montagePlansSuccess} ${plans.length}`,
+        };
       }
-      toast = {
-        kind: 'ok',
-        text: `${i18n.t.studio.montagePlansSuccess} ${plans.length}`,
-      };
     } catch (err) {
-      toast = { kind: 'err', text: String(err), showAiLink: true };
+      if (studioMounted && project?.id === targetProjectId) {
+        toast = { kind: 'err', text: String(err), showAiLink: true };
+      }
     } finally {
       busyAction = null;
       busyMessage = null;
@@ -1598,7 +1731,7 @@
     return Boolean(raw && raw.includes('-->'));
   }
 
-  async function runAiAutoClip() {
+  async function runAiAutoClip(mode: 'fresh' | 'variation' = 'fresh') {
     if (!project) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
       return;
@@ -1607,7 +1740,8 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
-    busyAction = 'ai_clips';
+    const targetProjectId = project.id;
+    busyAction = mode === 'variation' ? 'ai_clips_more' : 'ai_clips';
     toast = null;
     try {
       let currentProject = project;
@@ -1619,6 +1753,7 @@
         busyMessage = i18n.t.studio.busyAiClipsWhisper;
         const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
         const tr = await api.transcribeVideoDetailed(src, srtPath);
+        if (!studioMounted || project?.id !== targetProjectId) return;
         currentSrt = tr.srt;
         wordTimestamps = tr.words;
         ytSrtPath = srtPath;
@@ -1632,21 +1767,51 @@
         }
         if (currentProject.chapters.length <= 1) {
           currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
+          if (!studioMounted || project?.id !== targetProjectId) return;
         }
       }
 
       busyMessage = i18n.t.studio.busyAiClips;
-      const clips = await api.detectAiViralClips(currentProject, currentSrt, ytSrtPath || null);
-      project = { ...currentProject, recommended_clips: clips };
-      if (clips.length > 0) {
-        selectPreset(clips[0], false);
+      const excluded =
+        mode === 'variation'
+          ? buildClipExclusionList(currentProject.recommended_clips, dismissedClipRanges)
+          : [];
+      const clips = await api.detectAiViralClips(
+        currentProject,
+        currentSrt,
+        ytSrtPath || null,
+        excluded,
+      );
+      if (!studioMounted || project?.id !== targetProjectId) return;
+      if (mode === 'variation') {
+        const { merged, added } = mergeVariationClips(currentProject.recommended_clips, clips);
+        if (added.length === 0) {
+          toast = { kind: 'ok', text: i18n.t.studio.aiClipsNoMoreVariations };
+        } else {
+          project = { ...currentProject, recommended_clips: merged };
+          void selectPreset(added[0], false);
+          toast = {
+            kind: 'ok',
+            text: `${i18n.t.studio.aiClipsVariationSuccess} +${added.length} ${i18n.t.studio.clipsWord}.`,
+          };
+        }
+      } else {
+        dismissedClipRanges = [];
+        project = { ...currentProject, recommended_clips: clips };
+        if (clips.length > 0) {
+          void selectPreset(clips[0], false);
+        } else {
+          selectedPresetId = null;
+        }
+        toast = {
+          kind: 'ok',
+          text: `${i18n.t.studio.aiClipsSuccess} ${clips.length} ${i18n.t.studio.clipsWord}.`,
+        };
       }
-      toast = {
-        kind: 'ok',
-        text: `${i18n.t.studio.aiClipsSuccess} ${clips.length} ${i18n.t.studio.clipsWord}.`,
-      };
     } catch (err) {
-      toast = { kind: 'err', text: String(err), showAiLink: true };
+      if (studioMounted && project?.id === targetProjectId) {
+        toast = { kind: 'err', text: String(err), showAiLink: true };
+      }
     } finally {
       busyAction = null;
       busyMessage = null;
@@ -2926,10 +3091,14 @@
               {renderedClips}
               {publishMediaOverrides}
               onRunAiAutoClip={runAiAutoClip}
+              onDeletePreset={deleteRecommendedClip}
+              onClearPresets={clearAllRecommendedClips}
               onRenderAllRecommended={renderAllRecommendedClips}
               onSelectPreset={selectPreset}
               onRenderPreset={renderSpecificPreset}
               onRunAiMontages={runAiHighlightMontages}
+              onDeleteMontagePlan={deleteMontagePlan}
+              onClearMontages={clearAllMontagePlans}
               onAddCurrentRangeToMontage={addCurrentRangeToMontage}
               onSelectMontagePlan={selectMontagePlan}
               onPreviewMontageSegment={(startSec, endSec) => {

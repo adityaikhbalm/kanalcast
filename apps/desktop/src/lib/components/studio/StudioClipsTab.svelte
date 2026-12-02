@@ -28,11 +28,15 @@
     renderedClip: ClipResult | null;
     renderedClips: ClipResult[];
     publishMediaOverrides: Partial<Record<StudioTarget, string>>;
-    onRunAiAutoClip: () => Promise<void> | void;
+    onRunAiAutoClip: (mode?: 'fresh' | 'variation') => Promise<void> | void;
+    onDeletePreset: (id: string) => void;
+    onClearPresets: () => void;
     onRenderAllRecommended: () => Promise<void> | void;
     onSelectPreset: (c: ClipPreset, autoPlay: boolean) => Promise<void> | void;
     onRenderPreset: (c: ClipPreset) => Promise<void> | void;
-    onRunAiMontages: () => Promise<void> | void;
+    onRunAiMontages: (mode?: 'fresh' | 'variation') => Promise<void> | void;
+    onDeleteMontagePlan: (id: string) => void;
+    onClearMontages: () => void;
     onAddCurrentRangeToMontage: () => void;
     onSelectMontagePlan: (plan: MontagePlan) => void;
     onPreviewMontageSegment: (startSec: number, endSec: number) => void;
@@ -62,10 +66,14 @@
     renderedClips,
     publishMediaOverrides,
     onRunAiAutoClip,
+    onDeletePreset,
+    onClearPresets,
     onRenderAllRecommended,
     onSelectPreset,
     onRenderPreset,
     onRunAiMontages,
+    onDeleteMontagePlan,
+    onClearMontages,
     onAddCurrentRangeToMontage,
     onSelectMontagePlan,
     onPreviewMontageSegment,
@@ -108,36 +116,74 @@
     <div class="presets-head">
       <span class="field-label presets-label">{i18n.t.studio.presetsHeading}</span>
       <div class="head-btn-row">
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={() => void onRunAiAutoClip()}
-          disabled={!project || Boolean(busyMessage)}
-        >
-          <Icon name="pulse" size={13} />
-          <span>
-            {busyAction === 'ai_clips'
-              ? i18n.t.studio.aiAutoClippingBtn
-              : i18n.t.studio.aiAutoClipBtn}
-          </span>
-        </button>
-        {#if project && project.recommended_clips.length > 1}
+        {#if !project || project.recommended_clips.length === 0}
           <button
             type="button"
             class="btn btn-sm"
-            onclick={() => void onRenderAllRecommended()}
+            onclick={() => void onRunAiAutoClip('fresh')}
+            disabled={!project || Boolean(busyMessage)}
+          >
+            <Icon name="pulse" size={13} />
+            <span>
+              {busyAction === 'ai_clips'
+                ? i18n.t.studio.aiAutoClippingBtn
+                : i18n.t.studio.aiAutoClipBtn}
+            </span>
+          </button>
+        {:else}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void onRunAiAutoClip('variation')}
             disabled={Boolean(busyMessage)}
           >
-            <Icon name="scissors" size={13} />
-            <span>{i18n.t.studio.renderAllClipsBtn} ({project.recommended_clips.length})</span>
+            <Icon name="pulse" size={13} />
+            <span>
+              {busyAction === 'ai_clips_more'
+                ? i18n.t.studio.aiClipsMoreBusyBtn
+                : i18n.t.studio.aiClipsMoreBtn}
+            </span>
           </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void onRunAiAutoClip('fresh')}
+            disabled={Boolean(busyMessage)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>
+              {busyAction === 'ai_clips'
+                ? i18n.t.studio.aiAutoClippingBtn
+                : i18n.t.studio.aiClipsRegenerateBtn}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={onClearPresets}
+            disabled={Boolean(busyMessage)}
+          >
+            <Icon name="close" size={12} />
+            <span>{i18n.t.studio.aiClipsClearAllBtn}</span>
+          </button>
+          {#if project.recommended_clips.length > 1}
+            <button
+              type="button"
+              class="btn btn-sm"
+              onclick={() => void onRenderAllRecommended()}
+              disabled={Boolean(busyMessage)}
+            >
+              <Icon name="scissors" size={13} />
+              <span>{i18n.t.studio.renderAllClipsBtn} ({project.recommended_clips.length})</span>
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
 
     {#if project && project.recommended_clips.length > 0}
       <div class="preset-list">
-        {#each project.recommended_clips as c}
+        {#each project.recommended_clips as c (c.id)}
           {@const isPresetActive = selectedPresetId === c.id}
           <div class="preset-card {isPresetActive ? 'active' : ''}">
             <button
@@ -161,15 +207,27 @@
                 {/if}
               </div>
             </button>
-            <button
-              type="button"
-              class="btn btn-sm preset-render-btn"
-              disabled={!project || Boolean(busyMessage)}
-              onclick={() => void onRenderPreset(c)}
-            >
-              <Icon name="scissors" size={12} />
-              <span>{i18n.t.studio.renderThisClipBtn}</span>
-            </button>
+            <div class="preset-actions">
+              <button
+                type="button"
+                class="btn btn-sm preset-render-btn"
+                disabled={!project || Boolean(busyMessage)}
+                onclick={() => void onRenderPreset(c)}
+              >
+                <Icon name="scissors" size={12} />
+                <span>{i18n.t.studio.renderThisClipBtn}</span>
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost preset-delete-btn"
+                aria-label={i18n.t.studio.deleteClipAria}
+                title={i18n.t.studio.deleteClipAria}
+                disabled={Boolean(busyMessage)}
+                onclick={() => onDeletePreset(c.id)}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
           </div>
         {/each}
       </div>
@@ -182,33 +240,90 @@
     <div class="presets-head">
       <span class="field-label presets-label">{i18n.t.studio.montageHeading}</span>
       <div class="head-btn-row">
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={() => void onRunAiMontages()}
-          disabled={Boolean(busyMessage)}
-        >
-          <Icon name="pulse" size={13} />
-          <span>
-            {busyAction === 'ai_montage'
-              ? i18n.t.studio.montageAiBusyBtn
-              : i18n.t.studio.montageAiBtn}
-          </span>
-        </button>
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={onAddCurrentRangeToMontage}
-          disabled={clipEnd <= clipStart + 0.5 || Boolean(busyMessage)}
-        >
-          {i18n.t.studio.montageAddFromRangeBtn}
-        </button>
+        {#if montagePlans.length === 0}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void onRunAiMontages('fresh')}
+            disabled={Boolean(busyMessage)}
+          >
+            <Icon name="pulse" size={13} />
+            <span>
+              {busyAction === 'ai_montage'
+                ? i18n.t.studio.montageAiBusyBtn
+                : i18n.t.studio.montageAiBtn}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={onAddCurrentRangeToMontage}
+            disabled={clipEnd <= clipStart + 0.5 || Boolean(busyMessage)}
+          >
+            {i18n.t.studio.montageAddFromRangeBtn}
+          </button>
+          {#if montageSegments.length > 0}
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={onClearMontages}
+              disabled={Boolean(busyMessage)}
+            >
+              <Icon name="close" size={12} />
+              <span>{i18n.t.studio.montageClearAllBtn}</span>
+            </button>
+          {/if}
+        {:else}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void onRunAiMontages('variation')}
+            disabled={Boolean(busyMessage)}
+          >
+            <Icon name="pulse" size={13} />
+            <span>
+              {busyAction === 'ai_montage_more'
+                ? i18n.t.studio.montageMoreBusyBtn
+                : i18n.t.studio.montageMoreBtn}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => void onRunAiMontages('fresh')}
+            disabled={Boolean(busyMessage)}
+          >
+            <Icon name="refresh" size={13} />
+            <span>
+              {busyAction === 'ai_montage'
+                ? i18n.t.studio.montageAiBusyBtn
+                : i18n.t.studio.montageRegenerateBtn}
+            </span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={onClearMontages}
+            disabled={Boolean(busyMessage)}
+          >
+            <Icon name="close" size={12} />
+            <span>{i18n.t.studio.montageClearAllBtn}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={onAddCurrentRangeToMontage}
+            disabled={clipEnd <= clipStart + 0.5 || Boolean(busyMessage)}
+          >
+            {i18n.t.studio.montageAddFromRangeBtn}
+          </button>
+        {/if}
       </div>
     </div>
 
     {#if montagePlans.length > 0}
       <div class="preset-list">
-        {#each montagePlans as plan}
+        {#each montagePlans as plan (plan.id)}
           {@const isPlanActive = selectedMontageId === plan.id}
           <div class="preset-card {isPlanActive ? 'active' : ''}">
             <button
@@ -229,6 +344,18 @@
                 <span class="preset-reason">{plan.reason}</span>
               {/if}
             </button>
+            <div class="preset-actions">
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost preset-delete-btn"
+                aria-label={i18n.t.studio.montageDeletePlanAria}
+                title={i18n.t.studio.montageDeletePlanAria}
+                disabled={Boolean(busyMessage)}
+                onclick={() => onDeleteMontagePlan(plan.id)}
+              >
+                <Icon name="close" size={12} />
+              </button>
+            </div>
           </div>
         {/each}
       </div>
@@ -554,6 +681,23 @@
     flex-shrink: 0;
   }
 
+  .preset-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .preset-delete-btn {
+    min-width: 30px;
+    padding: 4px 6px;
+    color: var(--text-muted);
+  }
+
+  .preset-delete-btn:hover:not(:disabled) {
+    color: var(--danger, #e11d48);
+  }
+
   .montage-builder {
     display: flex;
     flex-direction: column;
@@ -747,6 +891,13 @@
     .preset-card {
       flex-direction: column;
       align-items: stretch;
+    }
+    .preset-actions {
+      justify-content: flex-end;
+    }
+    .preset-delete-btn {
+      min-width: 40px;
+      min-height: 40px;
     }
   }
 </style>

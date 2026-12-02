@@ -353,25 +353,73 @@ pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>
     .map_err(map_err)?
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct EnvelopeCacheKey {
+    path: PathBuf,
+    len_bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+const MAX_ENVELOPE_CACHE_ENTRIES: usize = 8;
+
+fn audio_envelope_cache() -> &'static std::sync::Mutex<Vec<(EnvelopeCacheKey, AudioEnvelope)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(EnvelopeCacheKey, AudioEnvelope)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
 pub(crate) async fn scan_project_audio_envelope(
     project: &ProjectImport,
     cfg: &AppConfig,
 ) -> AudioEnvelope {
-    let video_path_opt = project
+    let Some(vp_str) = project
         .master_video_path
-        .clone()
-        .or_else(|| project.share_video_path.clone());
-    if let Some(vp_str) = video_path_opt {
-        let vp = PathBuf::from(&vp_str);
-        if !is_inside_data_dir(&vp) && vp.is_file() {
-            let cfg_clone = cfg.clone();
-            return tokio::task::spawn_blocking(move || {
-                let media = MediaEngine::from_config(&cfg_clone);
-                media.analyze_audio_envelope(&vp).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-        }
+        .as_ref()
+        .or(project.share_video_path.as_ref())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let vp = PathBuf::from(&vp_str);
+    if is_inside_data_dir(&vp) {
+        return (Vec::new(), Vec::new());
     }
-    (Vec::new(), Vec::new())
+    let cfg_clone = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let Ok(meta) = std::fs::metadata(&vp) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !meta.is_file() {
+            return (Vec::new(), Vec::new());
+        }
+        let key = EnvelopeCacheKey {
+            path: vp.clone(),
+            len_bytes: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if let Ok(mut guard) = audio_envelope_cache().lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                let entry = guard.remove(pos);
+                let cached = entry.1.clone();
+                guard.push(entry);
+                return cached;
+            }
+        }
+        let media = MediaEngine::from_config(&cfg_clone);
+        let env = media.analyze_audio_envelope(&vp).unwrap_or_default();
+        if !env.0.is_empty() || !env.1.is_empty() {
+            if let Ok(mut guard) = audio_envelope_cache().lock() {
+                if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                    guard.remove(pos);
+                } else if guard.len() >= MAX_ENVELOPE_CACHE_ENTRIES {
+                    guard.remove(0);
+                }
+                guard.push((key, env.clone()));
+            }
+        }
+        env
+    })
+    .await
+    .unwrap_or_default()
 }

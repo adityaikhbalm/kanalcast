@@ -10,7 +10,7 @@ use super::packaging::{
 use crate::config::AppConfig;
 use crate::error::Result;
 use crate::models::{
-    AudioPeak, ChapterMarker, ClipPreset, ProjectImport, SeoPackage, WordTimestamp,
+    AudioPeak, ChapterMarker, ClipPreset, ExcludedRange, ProjectImport, SeoPackage, WordTimestamp,
 };
 
 pub(super) fn resolve_content_is_english(cfg: &AppConfig) -> bool {
@@ -84,15 +84,67 @@ fn build_overlapping_utterance_chunks(
     chunks
 }
 
-fn clips_overlap_heavily(a: &ClipPreset, b: &ClipPreset) -> bool {
-    let overlap_s = a.start_sec.max(b.start_sec);
-    let overlap_e = a.end_sec.min(b.end_sec);
+fn range_overlaps_heavily(a_start: f64, a_end: f64, b_start: f64, b_end: f64) -> bool {
+    if !a_start.is_finite() || !a_end.is_finite() || !b_start.is_finite() || !b_end.is_finite() {
+        return false;
+    }
+    let overlap_s = a_start.max(b_start);
+    let overlap_e = a_end.min(b_end);
     if overlap_e <= overlap_s {
         return false;
     }
     let overlap = overlap_e - overlap_s;
-    let min_len = (a.end_sec - a.start_sec).min(b.end_sec - b.start_sec).max(1.0);
-    overlap / min_len >= 0.35 || (a.start_sec - b.start_sec).abs() < 15.0
+    let min_len = (a_end - a_start).min(b_end - b_start).max(1.0);
+    overlap / min_len >= 0.35 || (a_start - b_start).abs() < 15.0
+}
+
+pub(super) fn clips_overlap_heavily(a: &ClipPreset, b: &ClipPreset) -> bool {
+    range_overlaps_heavily(a.start_sec, a.end_sec, b.start_sec, b.end_sec)
+}
+
+fn overlaps_excluded_ranges(start_sec: f64, end_sec: f64, excluded: &[&ExcludedRange]) -> bool {
+    excluded
+        .iter()
+        .any(|ex| range_overlaps_heavily(start_sec, end_sec, ex.start_sec, ex.end_sec))
+}
+
+fn format_excluded_ranges_hint(
+    chunk_start: f64,
+    chunk_end: f64,
+    valid_excluded: &[&ExcludedRange],
+) -> String {
+    if valid_excluded.is_empty() {
+        return String::new();
+    }
+    let mut relevant: Vec<&ExcludedRange> = valid_excluded
+        .iter()
+        .copied()
+        .filter(|ex| ex.end_sec >= chunk_start - 15.0 && ex.start_sec <= chunk_end + 15.0)
+        .collect();
+    if relevant.is_empty() {
+        relevant = valid_excluded.iter().copied().take(12).collect();
+    } else if relevant.len() > 12 {
+        relevant.truncate(12);
+    }
+    let lines: Vec<String> = relevant
+        .into_iter()
+        .map(|ex| {
+            let range = format!(
+                "- {}-{}",
+                format_youtube_timestamp(ex.start_sec),
+                format_youtube_timestamp(ex.end_sec)
+            );
+            if let Some(lbl) = ex.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                format!("{range} ({})", truncate_on_word_boundary(lbl, 48))
+            } else {
+                range
+            }
+        })
+        .collect();
+    format!(
+        "\nALREADY SELECTED OR DISMISSED RANGES (DO NOT REPEAT OR OVERLAP THESE):\n{}\nFind FRESH, DIFFERENT viral moments and narrative angles from OTHER parts of the transcript.\n",
+        lines.join("\n")
+    )
 }
 
 pub async fn detect_ai_viral_clips_with_peaks(
@@ -113,6 +165,33 @@ pub async fn detect_ai_viral_clips_detailed(
     silence_spans: &[(f64, f64)],
     cfg: &AppConfig,
 ) -> Result<Vec<ClipPreset>> {
+    detect_ai_viral_clips_with_exclusions(
+        project,
+        srt_content,
+        words,
+        audio_peaks,
+        silence_spans,
+        &[],
+        cfg,
+    )
+    .await
+}
+
+/// Variation-aware AI Viral Auto-Clipper that avoids previously selected or dismissed timestamp ranges.
+pub async fn detect_ai_viral_clips_with_exclusions(
+    project: &ProjectImport,
+    srt_content: &str,
+    words: Option<&[WordTimestamp]>,
+    audio_peaks: &[AudioPeak],
+    silence_spans: &[(f64, f64)],
+    excluded_ranges: &[ExcludedRange],
+    cfg: &AppConfig,
+) -> Result<Vec<ClipPreset>> {
+    let valid_excluded: Vec<&ExcludedRange> = excluded_ranges
+        .iter()
+        .filter(|ex| ex.start_sec.is_finite() && ex.end_sec.is_finite() && ex.end_sec > ex.start_sec)
+        .collect();
+
     let total_dur = project
         .probe
         .as_ref()
@@ -144,7 +223,11 @@ pub async fn detect_ai_viral_clips_detailed(
     };
 
     if chunks.is_empty() && audio_peaks.is_empty() {
-        return Ok(suggest_clips(&project.chapters, total_dur));
+        let mut fallback = suggest_clips(&project.chapters, total_dur);
+        if !valid_excluded.is_empty() {
+            fallback.retain(|c| !overlaps_excluded_ranges(c.start_sec, c.end_sec, &valid_excluded));
+        }
+        return Ok(fallback);
     }
 
     let is_en = resolve_content_is_english(cfg);
@@ -173,13 +256,14 @@ pub async fn detect_ai_viral_clips_detailed(
                 chunk_peaks.join(", ")
             )
         };
+        let avoid_hint = format_excluded_ranges_hint(chunk_start, chunk_end, &valid_excluded);
 
         let prompt = if use_utterance_ids {
             format!(
                 "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
                  Video title: {}\n\
                  Total video duration: {:.1} seconds. (Segment {}/{}: {:.1}s-{:.1}s)\n\
-                 {lang_hint}{peaks_hint}\n\
+                 {lang_hint}{peaks_hint}{avoid_hint}\n\
                  Indexed spoken utterances (each `uN` is a complete spoken clause/sentence):\n{chunk_text}\n\n\
                  Select {per_chunk_target} standalone high-retention moments (each ~18 to 65 seconds total).\n\
                  CRITICAL RULES:\n\
@@ -199,7 +283,7 @@ pub async fn detect_ai_viral_clips_detailed(
                 "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
                  Video title: {}\n\
                  Total video duration: {:.1} seconds. (Transcript segment {}/{})\n\
-                 {lang_hint}{peaks_hint}\n\
+                 {lang_hint}{peaks_hint}{avoid_hint}\n\
                  Timestamped chapters:\n{chunk_text}\n\n\
                  Select {per_chunk_target} standalone high-retention moments (each 18 to 65 seconds long, never exceeding {:.1}s).\n\
                  Return STRICT JSON ONLY:\n\
@@ -314,10 +398,17 @@ pub async fn detect_ai_viral_clips_detailed(
         llm_candidates.sort_by_key(|a| std::cmp::Reverse(a.score));
         let mut deduped: Vec<ClipPreset> = Vec::new();
         for mut clip in llm_candidates {
+            if overlaps_excluded_ranges(clip.start_sec, clip.end_sec, &valid_excluded) {
+                continue;
+            }
             if deduped.iter().any(|existing| clips_overlap_heavily(existing, &clip)) {
                 continue;
             }
-            clip.id = format!("ai-clip-{}", deduped.len() + 1);
+            clip.id = if valid_excluded.is_empty() {
+                format!("ai-clip-{}", deduped.len() + 1)
+            } else {
+                format!("ai-clip-var-{}", deduped.len() + 1)
+            };
             deduped.push(clip);
             if deduped.len() >= 6 {
                 break;
@@ -374,11 +465,20 @@ pub async fn detect_ai_viral_clips_detailed(
         windows.sort_by_key(|a| std::cmp::Reverse(a.2));
         let mut picked: Vec<ClipPreset> = Vec::new();
         for (start, end, score, preview, peak_hit) in windows {
+            let s_round = (start * 100.0).round() / 100.0;
+            let e_round = (end * 100.0).round() / 100.0;
+            if overlaps_excluded_ranges(s_round, e_round, &valid_excluded) {
+                continue;
+            }
             let cand = ClipPreset {
-                id: format!("transcript-clip-{}", picked.len() + 1),
+                id: if valid_excluded.is_empty() {
+                    format!("transcript-clip-{}", picked.len() + 1)
+                } else {
+                    format!("transcript-clip-var-{}", picked.len() + 1)
+                },
                 label: format!("Clip {}: {preview}", picked.len() + 1),
-                start_sec: (start * 100.0).round() / 100.0,
-                end_sec: (end * 100.0).round() / 100.0,
+                start_sec: s_round,
+                end_sec: e_round,
                 reason: if peak_hit {
                     "Selected from high-energy vocal peak + complete sentence boundaries.".into()
                 } else {
@@ -409,18 +509,35 @@ pub async fn detect_ai_viral_clips_detailed(
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         let mut picked = Vec::new();
-        for (idx, peak) in peaks_by_energy.iter().take(4).enumerate() {
+        for peak in peaks_by_energy {
             let s = (peak.time_sec - 8.0).max(0.0);
             let e = (s + 35.0).min(total_dur);
             if e - s < 8.0 {
                 continue;
             }
+            let s_round = (s * 10.0).round() / 10.0;
+            let e_round = (e * 10.0).round() / 10.0;
+            if overlaps_excluded_ranges(s_round, e_round, &valid_excluded) {
+                continue;
+            }
+            let next_num = picked.len() + 1;
             let cand = ClipPreset {
-                id: format!("audio-peak-{}", idx + 1),
-                label: format!("Audio Highlight #{} ({})", idx + 1, format_youtube_timestamp(peak.time_sec)),
-                start_sec: (s * 10.0).round() / 10.0,
-                end_sec: (e * 10.0).round() / 10.0,
-                reason: format!("Strong audio energy peak ({:.1} dB) detected around {}.", peak.rms_db, format_youtube_timestamp(peak.time_sec)),
+                id: if valid_excluded.is_empty() {
+                    format!("audio-peak-{next_num}")
+                } else {
+                    format!("audio-peak-var-{next_num}")
+                },
+                label: format!(
+                    "Audio Highlight #{next_num} ({})",
+                    format_youtube_timestamp(peak.time_sec)
+                ),
+                start_sec: s_round,
+                end_sec: e_round,
+                reason: format!(
+                    "Strong audio energy peak ({:.1} dB) detected around {}.",
+                    peak.rms_db,
+                    format_youtube_timestamp(peak.time_sec)
+                ),
                 score: Some(80),
                 ..ClipPreset::default()
             };
@@ -428,13 +545,20 @@ pub async fn detect_ai_viral_clips_detailed(
                 continue;
             }
             picked.push(cand);
+            if picked.len() >= 4 {
+                break;
+            }
         }
         if !picked.is_empty() {
             return Ok(picked);
         }
     }
 
-    Ok(suggest_clips(&project.chapters, total_dur))
+    let mut fallback = suggest_clips(&project.chapters, total_dur);
+    if !valid_excluded.is_empty() {
+        fallback.retain(|c| !overlaps_excluded_ranges(c.start_sec, c.end_sec, &valid_excluded));
+    }
+    Ok(fallback)
 }
 
 /// Formats a timestamped `[MM:SS] text` digest of the full `.SRT` transcript within `max_chars`

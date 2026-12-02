@@ -3,13 +3,24 @@ import { describe, it } from 'node:test';
 import {
   appendSavedAtToJson,
   applyPresetToFramingState,
+  buildClipExclusionList,
+  buildMontageExclusionList,
   buildStudioDirtyFingerprint,
   clampClipRange,
   computeSafeZoneBox,
+  mergeVariationClips,
+  mergeVariationMontages,
   mutateMontageSegments,
+  removeClipPreset,
+  removeMontagePlan,
   type StudioFramingState,
 } from '../src/lib/studioReducer.ts';
-import type { ClipPreset, ProjectImport, StudioWorkspaceSnapshot } from '../src/lib/types.ts';
+import type {
+  ClipPreset,
+  MontagePlan,
+  ProjectImport,
+  StudioWorkspaceSnapshot,
+} from '../src/lib/types.ts';
 
 function baseFramingState(): StudioFramingState {
   return {
@@ -230,5 +241,160 @@ describe('studioReducer pure helpers', () => {
     assert.equal(parsed.count, 3);
     assert.equal(parsed.saved_at, '2026-12-01T10:00:00.000Z');
     assert.equal(appendSavedAtToJson('{}', '2026-12-01T10:00:00.000Z'), '{"saved_at":"2026-12-01T10:00:00.000Z"}');
+  });
+
+  it('merges clip variations without heavy overlap and resolves duplicate IDs', () => {
+    const mkClip = (id: string, startSec: number, endSec: number, label = id): ClipPreset => ({
+      id,
+      label,
+      start_sec: startSec,
+      end_sec: endSec,
+      crop_mode: 'pad_blur',
+      crop_x_offset: 0,
+      burn_subtitles: true,
+      target_lufs: -14,
+      reason: 'Hook',
+    });
+
+    const existing = [mkClip('ai-clip-1', 10, 42, 'Hook 1')];
+    const incoming = [
+      mkClip('ai-clip-1', 12, 44, 'Overlap dup'),
+      mkClip('ai-clip-1', 90, 125, 'Fresh Clip'),
+    ];
+    const { merged, added } = mergeVariationClips(existing, incoming);
+    assert.equal(merged.length, 2);
+    assert.equal(added.length, 1);
+    assert.equal(added[0].id, 'ai-clip-1-2');
+    assert.equal(added[0].start_sec, 90);
+  });
+
+  it('removes clip preset cleanly and advances or preserves selection', () => {
+    const mkClip = (id: string, startSec: number, endSec: number): ClipPreset => ({
+      id,
+      label: id,
+      start_sec: startSec,
+      end_sec: endSec,
+      crop_mode: 'pad_blur',
+      crop_x_offset: 0,
+      burn_subtitles: true,
+      target_lufs: -14,
+      reason: '',
+    });
+    const list = [mkClip('c1', 0, 20), mkClip('c2', 30, 55), mkClip('c3', 70, 95)];
+
+    const r1 = removeClipPreset(list, 'c1', 'c1');
+    assert.equal(r1.removed?.id, 'c1');
+    assert.equal(r1.clips.length, 2);
+    assert.equal(r1.nextSelected?.id, 'c2');
+
+    const r2 = removeClipPreset(r1.clips, 'c3', 'c2');
+    assert.equal(r2.removed?.id, 'c3');
+    assert.equal(r2.nextSelected?.id, 'c2');
+
+    const r3 = removeClipPreset(r2.clips, 'c2', 'c2');
+    assert.equal(r3.clips.length, 0);
+    assert.equal(r3.nextSelected, null);
+  });
+
+  it('merges montage variations while deduplicating titles, overlaps, and IDs', () => {
+    const mkPlan = (id: string, label: string, segs: Array<[number, number]>): MontagePlan => ({
+      id,
+      label,
+      reason: 'Alur',
+      score: 90,
+      transition: 'cut',
+      segments: segs.map(([s, e], i) => ({
+        start_sec: s,
+        end_sec: e,
+        role: `Role ${i + 1}`,
+        note: '',
+      })),
+    });
+
+    const existing = [
+      mkPlan('ai-montage-1', 'Montage Pembuka', [
+        [0, 10],
+        [40, 50],
+        [90, 100],
+      ]),
+    ];
+    const incoming = [
+      mkPlan('m-dup-title', 'montage pembuka', [
+        [15, 25],
+        [60, 70],
+      ]),
+      mkPlan('m-heavy-ov', 'Versi Lain', [
+        [0, 10],
+        [40, 50],
+      ]),
+      mkPlan('ai-montage-1', 'Sudut Pandang Kedua', [
+        [15, 25],
+        [62, 72],
+        [120, 130],
+      ]),
+    ];
+
+    const { merged, added } = mergeVariationMontages(existing, incoming);
+    assert.equal(merged.length, 2);
+    assert.equal(added.length, 1);
+    assert.equal(added[0].id, 'ai-montage-1-2');
+    assert.equal(added[0].label, 'Sudut Pandang Kedua');
+  });
+
+  it('removes montage plan cleanly and combines active and dismissed exclusions', () => {
+    const p1: MontagePlan = {
+      id: 'm1',
+      label: 'Plan 1',
+      reason: '',
+      transition: 'cut',
+      segments: [
+        { start_sec: 0, end_sec: 8, role: 'Hook', note: '' },
+        { start_sec: 30, end_sec: 40, role: 'Inti', note: '' },
+      ],
+    };
+    const p2: MontagePlan = {
+      id: 'm2',
+      label: 'Plan 2',
+      reason: '',
+      transition: 'crossfade',
+      segments: [
+        { start_sec: 60, end_sec: 70, role: 'Hook', note: '' },
+        { start_sec: 100, end_sec: 112, role: 'Klimaks', note: '' },
+      ],
+    };
+
+    const res = removeMontagePlan([p1, p2], 'm1', 'm1');
+    assert.equal(res.removed?.id, 'm1');
+    assert.equal(res.plans.length, 1);
+    assert.equal(res.nextSelected?.id, 'm2');
+
+    const clipExclusions = buildClipExclusionList(
+      [
+        {
+          id: 'c1',
+          label: 'Aktif',
+          start_sec: 10,
+          end_sec: 40,
+          crop_mode: 'pad_blur',
+          crop_x_offset: 0,
+          burn_subtitles: true,
+          target_lufs: -14,
+          reason: '',
+        },
+      ],
+      [
+        { start_sec: 10, end_sec: 40, label: 'Duplikat' },
+        { start_sec: 80, end_sec: 110, label: 'Dihapus' },
+      ],
+    );
+    assert.equal(clipExclusions.length, 2);
+
+    const montageExclusions = buildMontageExclusionList(res.plans, [
+      {
+        label: p1.label,
+        segments: p1.segments.map((s) => ({ start_sec: s.start_sec, end_sec: s.end_sec, label: s.role })),
+      },
+    ]);
+    assert.equal(montageExclusions.length, 2);
   });
 });

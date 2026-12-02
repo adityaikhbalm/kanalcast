@@ -14,6 +14,8 @@ import type {
   ClipResult,
   ContentTemplate,
   EncoderCapabilities,
+  ExcludedMontageHint,
+  ExcludedRange,
   FaceTrackResult,
   MetaDiscoveryResponse,
   OAuthCompleteResult,
@@ -250,17 +252,29 @@ export const api = {
   generateSeo: (project: ProjectImport) => invoke<SeoPackage>('generate_seo_cmd', { project }),
   enhanceSeoAi: (project: ProjectImport, base: SeoPackage) =>
     invoke<SeoPackage>('enhance_seo_ai_cmd', { project, base }),
-  detectAiViralClips: (project: ProjectImport, srtContent: string, srtPath?: string | null) =>
+  detectAiViralClips: (
+    project: ProjectImport,
+    srtContent: string,
+    srtPath?: string | null,
+    excludedRanges?: ExcludedRange[],
+  ) =>
     invoke<ClipPreset[]>('detect_ai_viral_clips_cmd', {
       project,
       srtContent,
       srtPath: srtPath ?? null,
+      excludedRanges: excludedRanges?.length ? excludedRanges : null,
     }),
-  detectAiMontages: (project: ProjectImport, srtContent: string, srtPath?: string | null) =>
+  detectAiMontages: (
+    project: ProjectImport,
+    srtContent: string,
+    srtPath?: string | null,
+    excludedMontages?: ExcludedMontageHint[],
+  ) =>
     invoke<MontagePlan[]>('detect_ai_montages_cmd', {
       project,
       srtContent,
       srtPath: srtPath ?? null,
+      excludedMontages: excludedMontages?.length ? excludedMontages : null,
     }),
   analyzeFaceTrack: (
     videoPath: string,
@@ -662,8 +676,43 @@ export function buildBrowserPreviewVisionStatus(
   };
 }
 
-export function buildBrowserPreviewMontagePlans(durationSec = 300): MontagePlan[] {
+export function buildBrowserPreviewMontagePlans(durationSec = 300, variantIndex = 0): MontagePlan[] {
   const safeDur = Math.max(40, durationSec);
+  if (variantIndex > 0) {
+    const vShift = ((variantIndex - 1) % 3) * 12;
+    const v1s1 = Math.min(safeDur - 10, safeDur * 0.16 + vShift);
+    const v1s2 = Math.min(safeDur - 8, Math.max(v1s1 + 9, safeDur * 0.44 + vShift));
+    const v1s3 = Math.min(safeDur - 4, Math.max(v1s2 + 8, safeDur * 0.74 + Math.min(vShift, 12)));
+    return [
+      {
+        id: `montage-preview-var-${variantIndex}-arc`,
+        label: `Variasi Preview #${variantIndex + 1}: Sudut Pandang Lain`,
+        reason: 'Preview variasi Highlight Montage dari segmen berbeda.',
+        score: 91,
+        transition: 'cut',
+        segments: [
+          {
+            start_sec: Number(v1s1.toFixed(1)),
+            end_sec: Number(Math.min(safeDur, v1s1 + 8).toFixed(1)),
+            role: 'Hook',
+            note: 'Hook alternatif',
+          },
+          {
+            start_sec: Number(v1s2.toFixed(1)),
+            end_sec: Number(Math.min(safeDur, v1s2 + 11).toFixed(1)),
+            role: 'Inti',
+            note: 'Argumen kedua',
+          },
+          {
+            start_sec: Number(v1s3.toFixed(1)),
+            end_sec: Number(Math.min(safeDur, v1s3 + 9).toFixed(1)),
+            role: 'Klimaks',
+            note: 'Takeaway cepat',
+          },
+        ],
+      },
+    ];
+  }
   const s1End = Math.min(safeDur * 0.14, 12);
   const s2Start = Math.max(s1End + 2, safeDur * 0.28);
   const s2End = Math.min(safeDur * 0.55, s2Start + 16);
