@@ -31,7 +31,7 @@
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   let autoUpdateEnabled = $derived(status?.config.auto_update_enabled !== false);
-  let installedVersion = $derived(status?.version ?? '0.3.4');
+  let installedVersion = $derived(status?.version ?? '0.3.5');
 
   let ffmpegSummary = $derived.by(() => {
     const raw = status?.ffmpeg_version;
@@ -50,6 +50,13 @@
       return i18n.t.about.envWhisperReadyOnline;
     }
     return i18n.t.about.envWhisperNotReady;
+  });
+
+  let aiSummary = $derived.by(() => {
+    const prov = status?.config.llm_provider?.trim().toLowerCase() ?? '';
+    const model = status?.config.llm_model?.trim() ?? '';
+    if (!prov || prov === 'none') return i18n.t.about.envAiUnconfigured;
+    return model ? `${prov} (${model})` : prov;
   });
 
   let lastCheckedFormatted = $derived.by(() => {
@@ -351,6 +358,10 @@
           <div class="env-row">
             <dt>{i18n.t.about.envWhisperLabel}</dt>
             <dd class="mono env-wrap">{whisperSummary}</dd>
+          </div>
+          <div class="env-row">
+            <dt>{i18n.t.about.envAiLabel}</dt>
+            <dd class="mono env-wrap">{aiSummary}</dd>
           </div>
           <div class="env-row">
             <dt>{i18n.t.about.envTimezoneLabel}</dt>

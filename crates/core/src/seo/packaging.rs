@@ -1,3 +1,4 @@
+use super::ai_analysis::resolve_content_is_english;
 use crate::config::AppConfig;
 use crate::models::{ChapterMarker, ClipPreset, ProjectImport, SeoPackage, TitleScore, VerticalCropMode};
 use regex::Regex;
@@ -232,25 +233,41 @@ pub fn score_title(title: &str) -> TitleScore {
         "apa yang terjadi",
         "kenapa",
         "mengapa",
-        "fakta",
+        "bagaimana",
+        "begini",
         "ternyata",
         "di balik",
-        "begini",
         "selama",
-        "jam",
-        "otak",
-        "tubuh",
-        "rahasia",
         "what happens",
         "why ",
         "how ",
     ];
-    if curiosity_markers.iter().any(|m| lower.contains(m)) {
+    if curiosity_markers.iter().any(|m| lower.contains(m)) || trimmed.contains('?') {
         score += 10;
-        strengths.push("Mengandung pemicu rasa ingin tahu / framing edukatif yang jelas.".into());
+        strengths.push("Mengandung pemicu rasa ingin tahu atau pertanyaan yang jelas.".into());
     }
 
-    // 4. Anti-slop / anti-ALL-CAPS spam check
+    // 4. Anti-slop cliche template check
+    let slop_phrases = [
+        "pembahasan lengkap",
+        "bedah tuntas",
+        "dari awal sampai akhir",
+        "everything you need to know",
+        "full breakdown",
+        "in today's fast-paced world",
+        "let's dive in",
+        "unlock the",
+        "game-changer",
+        "rahasia mengejutkan",
+        "wajib tahu",
+        "wajib tonton",
+    ];
+    if slop_phrases.iter().any(|p| lower.contains(p)) {
+        score -= 12;
+        warnings.push("Hindari frasa klise AI/template generik; pakai poin konkret dari isi video.".into());
+    }
+
+    // 5. Anti-ALL-CAPS spam check
     let alpha_chars: Vec<char> = trimmed.chars().filter(|c| c.is_alphabetic()).collect();
     let upper_ratio = if alpha_chars.is_empty() {
         0.0
@@ -314,47 +331,223 @@ pub fn trim_youtube_tags(tags: Vec<String>) -> Vec<String> {
     out
 }
 
-/// Generates a complete, algorithm-aligned metadata package for YouTube, Instagram Reels,
-/// TikTok, Facebook, and Threads directly from a `ProjectImport` without requiring any external API.
+pub(super) fn is_generic_filename_label(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let alnum_count = trimmed.chars().filter(|c| c.is_alphanumeric()).count();
+    let digit_count = trimmed.chars().filter(|c| c.is_ascii_digit()).count();
+    if alnum_count == 0 || digit_count * 2 > alnum_count {
+        return true;
+    }
+    const GENERIC_TOKENS: &[&str] = &[
+        "vid", "video", "img", "image", "mov", "dsc", "pxl", "rec", "record", "recording",
+        "screen", "screencast", "clip", "cut", "untitled", "final", "draft", "export", "render",
+        "rendered", "output", "master", "share", "episode", "ep", "part", "pt", "fix", "fixed",
+        "edit", "edited", "new", "copy", "raw", "test", "sample", "audio", "mp4", "mkv", "mov",
+    ];
+    const CAM_PREFIXES: &[&str] = &["vid", "img", "mov", "dsc", "pxl", "rec", "clip", "ep"];
+    let tokens: Vec<String> = trimmed
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return true;
+    }
+    tokens.iter().all(|tok| {
+        if GENERIC_TOKENS.contains(&tok.as_str()) {
+            return true;
+        }
+        if tok.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+        if let Some(rest) = tok.strip_prefix('v') {
+            if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+        CAM_PREFIXES.iter().any(|pref| {
+            tok.strip_prefix(pref)
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+        })
+    })
+}
+
+fn is_placeholder_chapter_title(title: &str) -> bool {
+    let lower = title.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "" | "pembukaan" | "intro" | "introduction" | "opening" | "penutup" | "outro"
+    )
+}
+
+fn truncate_clean_phrase(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized
+            .trim_matches(|c: char| c == ',' || c == ';' || c == ':' || c.is_whitespace())
+            .to_string();
+    }
+    let mut out = String::new();
+    for word in normalized.split_whitespace() {
+        let next_len = out.chars().count() + if out.is_empty() { 0 } else { 1 } + word.chars().count();
+        if next_len > max_chars {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    let clean = out
+        .trim_matches(|c: char| c == ',' || c == ';' || c == ':' || c.is_whitespace())
+        .to_string();
+    if clean.is_empty() {
+        normalized.chars().take(max_chars).collect()
+    } else {
+        clean
+    }
+}
+
+fn extract_substantive_sentences(narration: &str) -> Vec<String> {
+    const GREETINGS: &[&str] = &[
+        "halo",
+        "hai",
+        "hello",
+        "hi ",
+        "hey ",
+        "selamat datang",
+        "welcome",
+        "oke guys",
+        "ok guys",
+        "apa kabar",
+        "good morning",
+        "assalamualaikum",
+    ];
+    const LEAD_FILLERS: &[&str] = &[
+        "jadi, ", "jadi ", "nah, ", "nah ", "oke jadi ", "so, ", "so ", "well, ", "alright, ",
+    ];
+
+    let mut out = Vec::new();
+    for raw_seg in narration.split(['.', '?', '!', '\n']) {
+        let mut clean = raw_seg.split_whitespace().collect::<Vec<_>>().join(" ");
+        if clean.is_empty() {
+            continue;
+        }
+        let lower = clean.to_ascii_lowercase();
+        let word_count = clean.split_whitespace().count();
+        if word_count <= 7 && GREETINGS.iter().any(|g| lower.starts_with(g)) {
+            continue;
+        }
+        for prefix in LEAD_FILLERS {
+            if clean.to_ascii_lowercase().starts_with(prefix) && clean.split_whitespace().count() > 5 {
+                clean = clean.chars().skip(prefix.chars().count()).collect::<String>().trim().to_string();
+                break;
+            }
+        }
+        if clean.split_whitespace().count() >= 4 {
+            out.push(clean);
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Generates a clean offline metadata baseline from spoken narration/chapters first,
+/// falling back gracefully without AI slop clichés or raw camera filenames.
 pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPackage {
     let topic = project.name.trim();
-    let is_en = cfg.default_language.eq_ignore_ascii_case("en")
-        || cfg.ui_language.eq_ignore_ascii_case("en");
-    let candidates = if is_en {
-        [
-            format!("{topic}: Everything You Need to Know"),
-            format!("Why {topic} Actually Matters (Full Breakdown)"),
-            format!("{topic} Explained Step by Step"),
-        ]
+    let is_en = resolve_content_is_english(cfg);
+    let sentences = extract_substantive_sentences(&project.narration_text);
+    let meaningful_chaps: Vec<String> = project
+        .chapters
+        .iter()
+        .map(|c| c.title.trim())
+        .filter(|t| !is_placeholder_chapter_title(t))
+        .map(|t| truncate_clean_phrase(t, 62))
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let clean_topic = if is_generic_filename_label(topic) {
+        String::new()
     } else {
-        [
-            format!("{topic}: Pembahasan Lengkap & Poin Pentingnya"),
-            format!("Kenapa {topic} Penting? Fakta & Penjelasan Jelas"),
-            format!("Bedah Tuntas {topic} dari Awal sampai Akhir"),
-        ]
+        truncate_clean_phrase(topic, 58)
     };
-    let mut title_variants: Vec<TitleScore> = candidates.iter().map(|t| score_title(t)).collect();
+
+    let primary_headline = sentences
+        .first()
+        .map(|s| truncate_clean_phrase(s, 62))
+        .filter(|s| !s.is_empty())
+        .or_else(|| meaningful_chaps.first().cloned())
+        .or_else(|| (!clean_topic.is_empty()).then_some(clean_topic.clone()))
+        .unwrap_or_else(|| {
+            if is_en {
+                "Video Draft".to_string()
+            } else {
+                "Draf Video".to_string()
+            }
+        });
+
+    let mut raw_candidates = vec![primary_headline.clone()];
+    if let Some(second_sentence) = sentences.get(1) {
+        let s2 = truncate_clean_phrase(second_sentence, 62);
+        if !s2.is_empty() && s2 != primary_headline {
+            raw_candidates.push(s2);
+        }
+    }
+    if let Some(ch_title) = meaningful_chaps.iter().find(|t| **t != primary_headline) {
+        raw_candidates.push(ch_title.clone());
+    }
+    if !clean_topic.is_empty() && raw_candidates.len() < 3 && clean_topic != primary_headline {
+        raw_candidates.push(clean_topic.clone());
+    }
+    if raw_candidates.len() < 2 {
+        raw_candidates.push(if is_en {
+            format!("{primary_headline} (Key Takeaways)")
+        } else {
+            format!("{primary_headline} (Poin Utama)")
+        });
+    }
+
+    let mut title_variants: Vec<TitleScore> = raw_candidates.iter().map(|t| score_title(t)).collect();
     title_variants.sort_by_key(|t| std::cmp::Reverse(t.score));
 
     let primary_title = title_variants
         .first()
         .map(|t| t.title.clone())
-        .unwrap_or_else(|| topic.to_string());
+        .unwrap_or_else(|| primary_headline.clone());
 
     let chapters_text = build_chapters_block(&project.chapters);
-    let hook_summary = project
-        .narration_text
-        .split("\n\n")
-        .next()
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            if is_en {
-                format!("A clear, structured walkthrough of {topic} from start to finish.")
-            } else {
-                format!("Pembahasan runtut tentang {topic} lengkap dengan poin penting dari awal hingga akhir.")
-            }
-        });
+    let hook_summary = if !sentences.is_empty() {
+        let joined = sentences.iter().take(2).cloned().collect::<Vec<_>>().join(". ");
+        truncate_on_word_boundary(&joined, 280)
+    } else {
+        project
+            .narration_text
+            .split("\n\n")
+            .next()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty())
+            .map(|s| truncate_on_word_boundary(&s, 280))
+            .unwrap_or_else(|| {
+                if !meaningful_chaps.is_empty() {
+                    let chap_list = meaningful_chaps.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+                    if is_en {
+                        format!("Topics covered: {chap_list}.")
+                    } else {
+                        format!("Topik yang dibahas: {chap_list}.")
+                    }
+                } else if is_en {
+                    format!("Summary of {primary_title}.")
+                } else {
+                    format!("Ringkasan topik {primary_title}.")
+                }
+            })
+    };
 
     let mut keywords = extract_keywords(topic, &project.narration_text, &project.chapters);
     for raw_tag in cfg.brand_default_tags.split(',') {
@@ -366,7 +559,7 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
     let youtube_tags = trim_youtube_tags(keywords.clone());
     let youtube_tags_char_count = youtube_tags_char_count(&youtube_tags);
 
-    let hashtags: Vec<String> = keywords
+    let hashtags: Vec<String> = youtube_tags
         .iter()
         .take(5)
         .map(|k| format!("#{}", k.replace([' ', '-'], "")))
@@ -379,29 +572,24 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         format!("\n\n{footer_block}")
     };
 
-    let youtube_description = if is_en {
-        format!(
-            "{hook_summary}\n\n\
-            Chapters:\n\
-            {chapters_text}{footer_section}\n\n\
-            {}",
-            hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
-        )
+    let chapters_section = if chapters_text.trim().is_empty() {
+        String::new()
+    } else if is_en {
+        format!("\n\nChapters:\n{chapters_text}")
     } else {
-        format!(
-            "{hook_summary}\n\n\
-            Daftar Bab:\n\
-            {chapters_text}{footer_section}\n\n\
-            {}",
-            hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
-        )
+        format!("\n\nDaftar Bab:\n{chapters_text}")
     };
+
+    let youtube_description = format!(
+        "{hook_summary}{chapters_section}{footer_section}\n\n{}",
+        hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
+    );
 
     let short_cta = if cfg.brand_short_cta.trim().is_empty() {
         if is_en {
-            "Save this for later and watch the full breakdown on YouTube.".to_string()
+            "Save this clip or check the full video on YouTube.".to_string()
         } else {
-            "Simpan (Save) biar tidak lupa, dan tonton versi lengkapnya di YouTube.".to_string()
+            "Simpan jika bermanfaat, versi lengkapnya ada di YouTube.".to_string()
         }
     } else {
         cfg.brand_short_cta.trim().to_string()
@@ -417,12 +605,12 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
 
     let tiktok_caption = if is_en {
         format!(
-            "{primary_title} | full video on YouTube. {}",
+            "{primary_title} | Full version on YouTube. {}",
             hashtags.join(" ")
         )
     } else {
         format!(
-            "{primary_title} | versi lengkap di YouTube. {}",
+            "{primary_title} | Versi lengkap di YouTube. {}",
             hashtags.join(" ")
         )
     };
@@ -431,7 +619,7 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         format!(
             "{primary_title}\n\n\
             {hook_summary}\n\n\
-            What part stood out most to you? Drop your thoughts below.\n\n\
+            What stood out most in this video? Share your take below.\n\n\
             {}",
             hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
         )
@@ -439,21 +627,22 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         format!(
             "{primary_title}\n\n\
             {hook_summary}\n\n\
-            Bagian mana yang paling relevan menurutmu? Tulis di komentar.\n\n\
+            Poin mana yang menurutmu paling menarik dari bagian ini?\n\n\
             {}",
             hashtags.iter().take(3).cloned().collect::<Vec<_>>().join(" ")
         )
     };
 
     let threads_hook = truncate_on_word_boundary(&hook_summary, 240);
-    let threads_post: String = format!(
-        "{primary_title}\n\n\
-        {threads_hook}\n\n\
-        Pernah mengalami ini juga? Cerita singkat di balasan."
-    )
-    .chars()
-    .take(480)
-    .collect();
+    let threads_question = if is_en {
+        "Have you run into this too?"
+    } else {
+        "Pernah mengalami hal yang sama juga?"
+    };
+    let threads_post: String = format!("{primary_title}\n\n{threads_hook}\n\n{threads_question}")
+        .chars()
+        .take(480)
+        .collect();
 
     let srt_subtitles = build_srt_from_chapters(&project.chapters);
 
@@ -472,6 +661,8 @@ pub fn generate_seo_package(project: &ProjectImport, cfg: &AppConfig) -> SeoPack
         hashtags,
         srt_subtitles,
         chapters: Some(project.chapters.clone()),
+        shorts_title: None,
+        shorts_description: None,
     }
 }
 
@@ -503,32 +694,25 @@ fn extract_keywords(topic: &str, narration: &str, chapters: &[ChapterMarker]) ->
         "adalah", "tidak", "bisa", "akan", "saat", "jika", "kamu", "kita", "mereka", "dalam",
         "lebih", "juga", "tapi", "karena", "bukan", "hanya", "jadi", "oleh", "sebagai", "sudah",
         "belum", "masih", "sangat", "cukup", "seperti", "antara", "setelah", "sebelum", "tetap",
-        "tanpa", "ketika", "membuat", "terjadi", "bagian", "jam", "dapat", "mungkin", "orang",
-        "tetapi", "jangan", "hati", "malam", "pagi", "siang", "sampai", "mulai", "hampir",
-        "sendiri", "sama", "lain", "bahkan", "sering", "sebenarnya", "sedikit", "merasa",
+        "tanpa", "ketika", "membuat", "terjadi", "bagian", "dapat", "mungkin", "orang", "tetapi",
+        "jangan", "sampai", "mulai", "hampir", "sendiri", "sama", "lain", "bahkan", "sering",
+        "sebenarnya", "sedikit", "merasa", "halo", "guys", "kalau", "kalo", "gitu", "gini", "banget",
+        "semua", "this", "that", "with", "from", "your", "about", "what", "when", "where", "which",
+        "there", "their", "they", "have", "will", "would", "could", "just", "like", "really",
+        "video", "pembukaan", "intro",
     ]
     .into_iter()
     .collect();
 
-    let mut tags = Vec::new();
-    let topic_lower = topic.to_ascii_lowercase();
-    if !topic_lower.is_empty() {
-        tags.push(topic_lower.clone());
-        tags.push(format!("efek {topic_lower}"));
-        tags.push(format!("fakta {topic_lower}"));
-    }
-
-    // Score frequent domain words from narration + chapter titles.
+    // Score frequent domain words from narration + non-placeholder chapters first.
     let mut freq: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    let combined = format!(
-        "{} {}",
-        chapters
-            .iter()
-            .map(|c| c.title.as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-        narration
-    );
+    let chap_text = chapters
+        .iter()
+        .map(|c| c.title.as_str())
+        .filter(|t| !is_placeholder_chapter_title(t))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let combined = format!("{chap_text} {narration}");
     for m in keyword_word_re().find_iter(&combined) {
         let w = m.as_str().to_ascii_lowercase();
         if !stopwords.contains(w.as_str()) {
@@ -538,8 +722,12 @@ fn extract_keywords(topic: &str, narration: &str, chapters: &[ChapterMarker]) ->
     let mut ranked: Vec<(String, usize)> = freq.into_iter().collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    for (w, _) in ranked.into_iter().take(12) {
-        tags.push(w);
+    let mut tags: Vec<String> = ranked.into_iter().take(12).map(|(w, _)| w).collect();
+    if !is_generic_filename_label(topic) {
+        let topic_lower = topic.trim().to_ascii_lowercase();
+        if !topic_lower.is_empty() && !tags.iter().any(|t| t == &topic_lower) {
+            tags.push(topic_lower);
+        }
     }
 
     tags

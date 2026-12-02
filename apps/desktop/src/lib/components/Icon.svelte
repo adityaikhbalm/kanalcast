@@ -31,7 +31,9 @@
     | 'grid'
     | 'play'
     | 'save'
-    | 'info';
+    | 'info'
+    | 'edit'
+    | 'plus';
 
   interface Props {
     name: IconName;
@@ -151,6 +153,11 @@
     <circle cx="10" cy="10" r="7.2" />
     <path d="M10 9.4V14" />
     <circle cx="10" cy="6.6" r="0.9" fill="currentColor" stroke="none" />
+  {:else if name === 'edit'}
+    <path d="M13.5 3.5L16.5 6.5L7 16H4V13L13.5 3.5Z" />
+    <path d="M11.5 5.5L14.5 8.5" />
+  {:else if name === 'plus'}
+    <path d="M10 3.5V16.5M3.5 10H16.5" />
   {/if}
 </svg>
 

@@ -489,6 +489,12 @@ pub struct SeoPackage {
     /// Optional timestamped YouTube chapters generated/refined from the video transcript.
     #[serde(default)]
     pub chapters: Option<Vec<ChapterMarker>>,
+    /// Optional dedicated YouTube Shorts title refined by AI separately from long-form.
+    #[serde(default)]
+    pub shorts_title: Option<String>,
+    /// Optional dedicated YouTube Shorts description refined by AI.
+    #[serde(default)]
+    pub shorts_description: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

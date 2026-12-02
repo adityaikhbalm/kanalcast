@@ -8,11 +8,16 @@ import {
   buildStudioDirtyFingerprint,
   clampClipRange,
   computeSafeZoneBox,
+  createManualClipPreset,
+  createManualMontagePlan,
   mergeVariationClips,
   mergeVariationMontages,
   mutateMontageSegments,
   removeClipPreset,
   removeMontagePlan,
+  syncMontagePlanSegments,
+  updateClipPreset,
+  updateMontagePlanMeta,
   type StudioFramingState,
 } from '../src/lib/studioReducer.ts';
 import type {
@@ -396,5 +401,67 @@ describe('studioReducer pure helpers', () => {
       },
     ]);
     assert.equal(montageExclusions.length, 2);
+  });
+
+  it('creates and updates manual clip presets cleanly with range clamping', () => {
+    const first = createManualClipPreset([], 10, 42, 120, 'Klip Manual 1');
+    assert.ok(first.created);
+    assert.equal(first.clips.length, 1);
+    assert.equal(first.created.start_sec, 10);
+    assert.equal(first.created.end_sec, 42);
+
+    const edited = updateClipPreset(
+      first.clips,
+      first.created.id,
+      {
+        label: '  Hook Baru  ',
+        start_sec: 15,
+        end_sec: 200,
+        hook_banner_text: 'Fakta Mengejutkan',
+      },
+      120,
+    );
+    assert.equal(edited.updated?.label, 'Hook Baru');
+    assert.equal(edited.updated?.start_sec, 15);
+    assert.equal(edited.updated?.end_sec, 120);
+    assert.equal(edited.updated?.hook_banner_text, 'Fakta Mengejutkan');
+  });
+
+  it('creates manual montage plans, syncs scene edits, and validates segment updates', () => {
+    const created = createManualMontagePlan(
+      [],
+      'Montage Kustom 1',
+      [{ start_sec: 5, end_sec: 14, role: 'Hook', note: 'Intro' }],
+      'crossfade',
+    );
+    assert.equal(created.plans.length, 1);
+    assert.equal(created.created.segments.length, 1);
+
+    const renamed = updateMontagePlanMeta(created.plans, created.created.id, {
+      label: 'Montage Produk',
+      reason: 'Alur fokus demo',
+    });
+    assert.equal(renamed[0].label, 'Montage Produk');
+
+    // Invalid end <= start + 0.5 should keep prior segment intact.
+    const ignored = mutateMontageSegments(created.created.segments, {
+      type: 'update',
+      index: 0,
+      patch: { start_sec: 20, end_sec: 20.1 },
+    });
+    assert.equal(ignored[0].start_sec, 5);
+
+    const validSegs = mutateMontageSegments(ignored, {
+      type: 'update',
+      index: 0,
+      patch: { start_sec: 6.23, end_sec: 16.47, role: 'Pembuka' },
+    });
+    assert.equal(validSegs[0].start_sec, 6.2);
+    assert.equal(validSegs[0].end_sec, 16.5);
+    assert.equal(validSegs[0].role, 'Pembuka');
+
+    const synced = syncMontagePlanSegments(renamed, created.created.id, validSegs, 'cut');
+    assert.equal(synced[0].transition, 'cut');
+    assert.equal(synced[0].segments[0].role, 'Pembuka');
   });
 });
