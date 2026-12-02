@@ -32,6 +32,7 @@
   let errMsg = $state<string | null>(null);
   let failedThumbs = $state<Record<string, boolean>>({});
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  let refreshSeq = 0;
 
   $effect(() => {
     if (!initializedFromConfig && config) {
@@ -80,21 +81,35 @@
   });
 
   async function refreshTrends() {
+    const seq = ++refreshSeq;
     loading = true;
     errMsg = null;
     keywordFilter = null;
     failedThumbs = {};
     if (!isTauriRuntime()) {
-      report = buildBrowserPreviewTrendRadar(region, categoryId);
-      loading = false;
+      const next = buildBrowserPreviewTrendRadar(region, categoryId);
+      if (seq === refreshSeq) {
+        report = next;
+        loading = false;
+      }
       return;
     }
     try {
-      report = await api.fetchTrendRadar(region, categoryId === '0' ? undefined : categoryId, 30);
+      const fetched = await api.fetchTrendRadar(
+        region,
+        categoryId === '0' ? undefined : categoryId,
+        30,
+      );
+      if (seq !== refreshSeq) return;
+      report = fetched;
     } catch (e) {
-      errMsg = String(e);
+      if (seq === refreshSeq) {
+        errMsg = String(e);
+      }
     } finally {
-      loading = false;
+      if (seq === refreshSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -339,7 +354,22 @@
     {/if}
 
     <!-- Trending Videos List -->
-    <section class="video-grid">
+    {#if visibleVideos.length === 0 && report.videos.length > 0}
+      <section class="panel state-box">
+        <h2 class="state-title">{i18n.t.trends.filteredEmptyTitle}</h2>
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => {
+            formatFilter = 'all';
+            keywordFilter = null;
+          }}
+        >
+          {i18n.t.trends.resetFiltersBtn}
+        </button>
+      </section>
+    {:else}
+      <section class="video-grid">
       {#each visibleVideos as v, idx (v.video_id)}
         <article class="panel video-card">
           <div class="video-thumb-wrap">
@@ -402,7 +432,8 @@
           </div>
         </article>
       {/each}
-    </section>
+      </section>
+    {/if}
   {:else}
     <section class="panel state-box">
       <h2 class="state-title">{i18n.t.trends.emptyTitle}</h2>

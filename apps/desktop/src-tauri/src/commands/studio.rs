@@ -2,14 +2,16 @@ use crate::security::{
     allow_asset_if_media, authorize_workspace_media, is_inside_data_dir, map_err,
     reject_unsafe_ipc_path, validate_allowed_extension, validate_local_ipc_path,
 };
-use crate::state::{DbState, ServicesState};
+use crate::state::{DbState, RenderCancelState, ServicesState};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::domain::{Draft, RenderRequest};
-use kanalcast_core::media::{validate_for_platform_with_short, MediaEngine};
+use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
 use kanalcast_core::models::{
     AudioPeak, ClipPreset, ClipResult, Platform, ProjectImport,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use tauri::Emitter;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 20 * 1024 * 1024;
@@ -225,8 +227,15 @@ pub async fn load_project_file_cmd(
 }
 
 #[tauri::command]
+pub fn cancel_render_cmd(cancel_state: tauri::State<'_, RenderCancelState>) -> Result<(), String> {
+    cancel_state.0.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn render_vertical_clip_cmd(
     app: tauri::AppHandle,
+    cancel_state: tauri::State<'_, RenderCancelState>,
     input_path: String,
     output_path: String,
     preset: ClipPreset,
@@ -271,6 +280,9 @@ pub async fn render_vertical_clip_cmd(
         .and_then(RenderRequest::validate)
         .map_err(map_err)?;
 
+    let cancel_flag = Arc::clone(&cancel_state.0);
+    cancel_flag.store(false, Ordering::Relaxed);
+
     let app_emit = app.clone();
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
@@ -283,12 +295,13 @@ pub async fn render_vertical_clip_cmd(
         }
         let media = MediaEngine::from_config(&cfg);
         media
-            .render_vertical_clip_with_progress(
+            .render_vertical_clip_with_cancel(
                 &validated_in,
                 &out_p,
                 &effective_preset,
                 srt_path.as_deref().map(Path::new),
                 None,
+                Some(cancel_flag.as_ref()),
                 |progress| {
                     let _ = app_emit.emit("clip-render-progress", progress);
                 },
@@ -340,25 +353,73 @@ pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>
     .map_err(map_err)?
 }
 
-pub(crate) async fn scan_project_audio_peaks(
+#[derive(Clone, PartialEq, Eq)]
+struct EnvelopeCacheKey {
+    path: PathBuf,
+    len_bytes: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+const MAX_ENVELOPE_CACHE_ENTRIES: usize = 8;
+
+fn audio_envelope_cache() -> &'static std::sync::Mutex<Vec<(EnvelopeCacheKey, AudioEnvelope)>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<(EnvelopeCacheKey, AudioEnvelope)>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+pub(crate) async fn scan_project_audio_envelope(
     project: &ProjectImport,
     cfg: &AppConfig,
-) -> Vec<AudioPeak> {
-    let video_path_opt = project
+) -> AudioEnvelope {
+    let Some(vp_str) = project
         .master_video_path
-        .clone()
-        .or_else(|| project.share_video_path.clone());
-    if let Some(vp_str) = video_path_opt {
-        let vp = PathBuf::from(&vp_str);
-        if !is_inside_data_dir(&vp) && vp.is_file() {
-            let cfg_clone = cfg.clone();
-            return tokio::task::spawn_blocking(move || {
-                let media = MediaEngine::from_config(&cfg_clone);
-                media.detect_audio_peaks(&vp).unwrap_or_default()
-            })
-            .await
-            .unwrap_or_default();
-        }
+        .as_ref()
+        .or(project.share_video_path.as_ref())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let vp = PathBuf::from(&vp_str);
+    if is_inside_data_dir(&vp) {
+        return (Vec::new(), Vec::new());
     }
-    Vec::new()
+    let cfg_clone = cfg.clone();
+    tokio::task::spawn_blocking(move || {
+        let Ok(meta) = std::fs::metadata(&vp) else {
+            return (Vec::new(), Vec::new());
+        };
+        if !meta.is_file() {
+            return (Vec::new(), Vec::new());
+        }
+        let key = EnvelopeCacheKey {
+            path: vp.clone(),
+            len_bytes: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if let Ok(mut guard) = audio_envelope_cache().lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                let entry = guard.remove(pos);
+                let cached = entry.1.clone();
+                guard.push(entry);
+                return cached;
+            }
+        }
+        let media = MediaEngine::from_config(&cfg_clone);
+        let env = media.analyze_audio_envelope(&vp).unwrap_or_default();
+        if !env.0.is_empty() || !env.1.is_empty() {
+            if let Ok(mut guard) = audio_envelope_cache().lock() {
+                if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                    guard.remove(pos);
+                } else if guard.len() >= MAX_ENVELOPE_CACHE_ENTRIES {
+                    guard.remove(0);
+                }
+                guard.push((key, env.clone()));
+            }
+        }
+        env
+    })
+    .await
+    .unwrap_or_default()
 }

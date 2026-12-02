@@ -160,3 +160,61 @@ export function shiftHeatmapMatrix(matrix: number[][], deltaHours: number): numb
   }
   return out;
 }
+
+/**
+ * Computes the next upcoming `(weekdayMon0, hourInTz:00)` instant interpreted in `targetTz`
+ * and formats it as a local `<input type="datetime-local">` value (`YYYY-MM-DDTHH:MM`).
+ */
+export function computeNextSlotLocalDatetime(
+  weekdayMon0: number,
+  hourInTz: number,
+  targetTz: string,
+  now = new Date(),
+): string {
+  const safeHour = Math.max(0, Math.min(23, Math.floor(hourInTz)));
+  const safeWd = ((Math.floor(weekdayMon0) % 7) + 7) % 7;
+  const pad = (n: number) => String(n).padStart(2, '0');
+
+  const formatLocal = (d: Date) =>
+    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+
+  const cleanTz = (targetTz || '').trim() || 'Asia/Jakarta';
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: cleanTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).formatToParts(now);
+    const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
+    const y = get('year');
+    const m = get('month');
+    const d = get('day');
+    const curHour = get('hour');
+    const currentMon0 = (new Date(Date.UTC(y, m - 1, d)).getUTCDay() + 6) % 7;
+
+    let deltaDays = (safeWd - currentMon0 + 7) % 7;
+    if (deltaDays === 0 && curHour >= safeHour) {
+      deltaDays = 7;
+    }
+
+    const wallUtcMs = Date.UTC(y, m - 1, d + deltaDays, safeHour, 0, 0, 0);
+    const off1 = getTimezoneOffsetMinutes(cleanTz, new Date(wallUtcMs));
+    let utcMs = wallUtcMs - off1 * 60_000;
+    const off2 = getTimezoneOffsetMinutes(cleanTz, new Date(utcMs));
+    utcMs = wallUtcMs - off2 * 60_000;
+
+    return formatLocal(new Date(utcMs));
+  } catch {
+    const currentMon0 = (now.getDay() + 6) % 7;
+    let delta = (safeWd - currentMon0 + 7) % 7;
+    if (delta === 0 && now.getHours() >= safeHour) delta = 7;
+    const target = new Date(now);
+    target.setDate(now.getDate() + delta);
+    target.setHours(safeHour, 0, 0, 0);
+    return formatLocal(target);
+  }
+}

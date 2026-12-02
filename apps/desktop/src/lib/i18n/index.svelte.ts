@@ -55,14 +55,25 @@ class I18nStore {
     return value.toLocaleString(this.bcp47);
   }
 
-  formatDateTime(iso: string): string {
+  formatDateTime(iso: string, timeZone?: string): string {
     try {
-      return new Date(iso).toLocaleString(this.bcp47, {
+      const opts: Intl.DateTimeFormatOptions = {
         dateStyle: 'medium',
         timeStyle: 'short',
-      });
+      };
+      if (timeZone && timeZone.trim()) {
+        opts.timeZone = timeZone.trim();
+      }
+      return new Date(iso).toLocaleString(this.bcp47, opts);
     } catch {
-      return iso;
+      try {
+        return new Date(iso).toLocaleString(this.bcp47, {
+          dateStyle: 'medium',
+          timeStyle: 'short',
+        });
+      } catch {
+        return iso;
+      }
     }
   }
 
@@ -197,6 +208,22 @@ class I18nStore {
         summary: 'TikTok interaction rate is currently below 3%.',
         action:
           'Open the first 2 seconds with your strongest visual contrast and keep hook text inside the upper safe zone.',
+      };
+    }
+    if (d.metric.startsWith('Facebook Engagement')) {
+      if (d.severity === 'good') {
+        return {
+          metric: d.metric,
+          summary: 'Facebook Video/Reels interaction clears the Page distribution threshold (>=4%).',
+          action:
+            'Keep adding a conversation prompt near the end and reply early to comments to sustain Page momentum.',
+        };
+      }
+      return {
+        metric: d.metric,
+        summary: 'Facebook Page interaction rate is currently low (<1.5%).',
+        action:
+          'Sharpen the first 3-second visual hook and pin a discussion question in the first comment.',
       };
     }
     if (d.metric.startsWith('Reply+Repost Rate')) {

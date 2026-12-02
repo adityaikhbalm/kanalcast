@@ -1,4 +1,4 @@
-use crate::captions::{format_cues_to_srt, SubtitleCue};
+use crate::captions::{format_cues_to_srt, parse_srt, SubtitleCue};
 use crate::config::{data_dir, AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
@@ -503,6 +503,18 @@ pub fn load_words_sidecar(srt_path: &Path) -> Option<Vec<WordTimestamp>> {
     if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
         return None;
     }
+    if let (Ok(srt_mtime), Ok(sidecar_mtime)) = (
+        std::fs::metadata(srt_path).and_then(|m| m.modified()),
+        meta.modified(),
+    ) {
+        if srt_mtime
+            .duration_since(sidecar_mtime)
+            .map(|d| d > std::time::Duration::from_secs(2))
+            .unwrap_or(false)
+        {
+            return None;
+        }
+    }
     let raw = std::fs::read_to_string(&sidecar).ok()?;
     let words: Vec<WordTimestamp> = serde_json::from_str(&raw).ok()?;
     if words.is_empty() {
@@ -553,18 +565,19 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
         let flush = |words: &mut Vec<WordTimestamp>,
                      cur_word: &mut String,
                      cur_start: &mut Option<f64>,
-                     cur_end: f64| {
+                     cur_end: &mut f64| {
             let trimmed = cur_word.trim();
             if let Some(s) = cur_start.take() {
                 if !trimmed.is_empty() {
                     words.push(WordTimestamp {
                         word: trimmed.to_string(),
                         start_sec: s.max(0.0),
-                        end_sec: cur_end.max(s + 0.05),
+                        end_sec: (*cur_end).max(s + 0.05),
                     });
                 }
             }
             cur_word.clear();
+            *cur_end = 0.0;
         };
 
         for tok in tokens {
@@ -573,9 +586,11 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
                 continue;
             }
             let trimmed = text.trim();
-            // Skip whisper.cpp special control markers such as [_BEG_], [_TT_123], [BLANK_AUDIO].
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                flush(&mut words, &mut cur_word, &mut cur_start, cur_end);
+            // Skip whisper.cpp special control markers such as [_BEG_], [_TT_123], [BLANK_AUDIO], <|endoftext|>.
+            if (trimmed.starts_with('[') && trimmed.ends_with(']'))
+                || (trimmed.starts_with("<|") && trimmed.ends_with("|>"))
+            {
+                flush(&mut words, &mut cur_word, &mut cur_start, &mut cur_end);
                 continue;
             }
             let from_ms = tok["offsets"]["from"].as_f64().unwrap_or(0.0);
@@ -585,7 +600,7 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
 
             let starts_new = text.starts_with(' ') || text.starts_with('\n');
             if starts_new && !cur_word.is_empty() {
-                flush(&mut words, &mut cur_word, &mut cur_start, cur_end);
+                flush(&mut words, &mut cur_word, &mut cur_start, &mut cur_end);
             }
             if !trimmed.is_empty() {
                 if cur_start.is_none() {
@@ -595,7 +610,7 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
                 cur_end = cur_end.max(e);
             }
         }
-        flush(&mut words, &mut cur_word, &mut cur_start, cur_end);
+        flush(&mut words, &mut cur_word, &mut cur_start, &mut cur_end);
     }
 
     words
@@ -708,12 +723,18 @@ async fn transcribe_video_offline_detailed(
     let wav_run = tmp_wav.clone();
     let prefix_run = out_prefix.clone();
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 8))
+        .unwrap_or(4);
+
     let output = tokio::task::spawn_blocking(move || {
         let mut cmd = Command::new(&cli_clone);
         cmd.arg("-m")
             .arg(&model_clone)
             .arg("-f")
             .arg(&wav_run)
+            .arg("-t")
+            .arg(threads.to_string())
             .arg("-l")
             .arg(&lang)
             .arg("-osrt")
@@ -767,6 +788,94 @@ async fn transcribe_video_offline_detailed(
     })
 }
 
+async fn transcribe_mp3_chunk_online(
+    client: &reqwest::Client,
+    endpoint: &str,
+    api_key: Option<&str>,
+    model: &str,
+    lang: &str,
+    audio_bytes: Vec<u8>,
+) -> Result<(Vec<SubtitleCue>, Vec<WordTimestamp>)> {
+    let build_form = |want_verbose: bool| -> Result<reqwest::multipart::Form> {
+        let part = reqwest::multipart::Part::bytes(audio_bytes.clone())
+            .file_name("audio.mp3")
+            .mime_str("audio/mpeg")
+            .map_err(|e| KanalCastError::Media(format!("Failed to build multipart audio: {e}")))?;
+        let mut form = reqwest::multipart::Form::new()
+            .part("file", part)
+            .text("model", model.to_string())
+            .text(
+                "response_format",
+                if want_verbose { "verbose_json" } else { "srt" },
+            );
+        if want_verbose {
+            form = form
+                .text("timestamp_granularities[]", "word")
+                .text("timestamp_granularities[]", "segment");
+        }
+        if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
+            form = form.text("language", lang.to_string());
+        }
+        Ok(form)
+    };
+
+    let send_req = |form: reqwest::multipart::Form| {
+        let mut req = client.post(endpoint).multipart(form);
+        if !is_localhost_url(endpoint) {
+            if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+                req = req.bearer_auth(key);
+            }
+        }
+        req.send()
+    };
+
+    // First try `verbose_json` with word + segment timestamps (supported by Groq & OpenAI).
+    let resp = send_req(build_form(true)?).await?;
+    let status = resp.status();
+    let body = resp.text().await?;
+    if status.is_success() {
+        if let Some((srt, words)) = parse_openai_verbose_json(&body) {
+            return Ok((parse_srt(&srt), words));
+        }
+    } else if !matches!(status.as_u16(), 400 | 404 | 415 | 422) {
+        return Err(KanalCastError::PlatformApi {
+            platform: "whisper".into(),
+            message: format!(
+                "Whisper transcription failed ({status}): {}",
+                error_snippet(&body, 400)
+            ),
+        });
+    }
+
+    // Fallback to plain `response_format=srt` only when verbose_json is unsupported or unparseable.
+    let resp_srt = send_req(build_form(false)?).await?;
+    let srt_status = resp_srt.status();
+    let srt_text = resp_srt.text().await?;
+    if !srt_status.is_success() {
+        return Err(KanalCastError::PlatformApi {
+            platform: "whisper".into(),
+            message: format!(
+                "Whisper transcription failed ({srt_status}): {}",
+                error_snippet(&srt_text, 400)
+            ),
+        });
+    }
+    if srt_text.trim().is_empty() {
+        return Err(KanalCastError::PlatformApi {
+            platform: "whisper".into(),
+            message: "Whisper returned an empty subtitle transcript.".into(),
+        });
+    }
+    let cues = parse_srt(&srt_text);
+    if cues.is_empty() {
+        return Err(KanalCastError::PlatformApi {
+            platform: "whisper".into(),
+            message: "Whisper returned unparseable subtitle cues.".into(),
+        });
+    }
+    Ok((cues, Vec::new()))
+}
+
 async fn transcribe_video_online_detailed(
     video_path: &Path,
     cfg: &AppConfig,
@@ -790,7 +899,8 @@ async fn transcribe_video_online_detailed(
         "whisper-1".to_string()
     };
 
-    let tmp_mp3 = kanalcast_temp_dir().join(format!("kanalcast_whisper_{}.mp3", Uuid::new_v4()));
+    let tmp_dir = kanalcast_temp_dir();
+    let tmp_mp3 = tmp_dir.join(format!("kanalcast_whisper_{}.mp3", Uuid::new_v4()));
     let _mp3_guard = TempFileGuard(tmp_mp3.clone());
     let media = MediaEngine::from_config(cfg);
     let video_clone = video_path.to_path_buf();
@@ -799,85 +909,97 @@ async fn transcribe_video_online_detailed(
         .await
         .map_err(|e| KanalCastError::Media(format!("Audio extract task failed: {e}")))??;
 
-    let audio_bytes = tokio::fs::read(&tmp_mp3).await?;
-    if audio_bytes.len() > MAX_ONLINE_WHISPER_BYTES && !is_localhost_url(&endpoint) {
-        return Err(KanalCastError::Validation(format!(
-            "Extracted audio is {:.1} MB, exceeding the 25 MB online Whisper API limit. Switch to Offline Whisper mode for unlimited video length.",
-            audio_bytes.len() as f64 / 1_048_576.0
-        )));
-    }
-
+    let audio_meta = tokio::fs::metadata(&tmp_mp3).await?;
     let lang = cfg.default_language.trim().to_string();
     let client = upload_client();
 
-    // First try `verbose_json` with word + segment timestamps (supported by Groq & OpenAI).
-    let build_form = |want_verbose: bool| -> Result<reqwest::multipart::Form> {
-        let part = reqwest::multipart::Part::bytes(audio_bytes.clone())
-            .file_name("audio.mp3")
-            .mime_str("audio/mpeg")
-            .map_err(|e| KanalCastError::Media(format!("Failed to build multipart audio: {e}")))?;
-        let mut form = reqwest::multipart::Form::new()
-            .part("file", part)
-            .text("model", model.clone())
-            .text(
-                "response_format",
-                if want_verbose { "verbose_json" } else { "srt" },
-            );
-        if want_verbose {
-            form = form
-                .text("timestamp_granularities[]", "word")
-                .text("timestamp_granularities[]", "segment");
-        }
-        if !lang.is_empty() && !lang.eq_ignore_ascii_case("auto") {
-            form = form.text("language", lang.clone());
-        }
-        Ok(form)
-    };
-
-    let send_req = |form: reqwest::multipart::Form| {
-        let mut req = client.post(&endpoint).multipart(form);
-        if !is_localhost_url(&endpoint) {
-            if let Some(key) = api_key.as_deref().filter(|k| !k.is_empty()) {
-                req = req.bearer_auth(key);
-            }
-        }
-        req.send()
-    };
-
-    let resp = send_req(build_form(true)?).await?;
-    if resp.status().is_success() {
-        let body = resp.text().await?;
-        if let Some((srt, words)) = parse_openai_verbose_json(&body) {
-            return Ok(TranscriptResult {
-                srt,
-                words,
-                engine: format!("online:{model}"),
-            });
-        }
-    }
-
-    // Graceful fallback to plain `response_format=srt` for third-party proxies that reject `verbose_json`.
-    let resp_srt = send_req(build_form(false)?).await?;
-    let status = resp_srt.status();
-    let srt_text = resp_srt.text().await?;
-    if !status.is_success() {
-        return Err(KanalCastError::PlatformApi {
-            platform: "whisper".into(),
-            message: format!(
-                "Whisper transcription failed ({status}): {}",
-                error_snippet(&srt_text, 400)
-            ),
+    if audio_meta.len() <= MAX_ONLINE_WHISPER_BYTES as u64 || is_localhost_url(&endpoint) {
+        let audio_bytes = tokio::fs::read(&tmp_mp3).await?;
+        let (cues, words) = transcribe_mp3_chunk_online(
+            &client,
+            &endpoint,
+            api_key.as_deref(),
+            &model,
+            &lang,
+            audio_bytes,
+        )
+        .await?;
+        let srt = format_cues_to_srt(&cues);
+        return Ok(TranscriptResult {
+            srt,
+            words,
+            engine: format!("online:{model}"),
         });
     }
-    if srt_text.trim().is_empty() {
-        return Err(KanalCastError::PlatformApi {
-            platform: "whisper".into(),
-            message: "Whisper returned an empty subtitle transcript.".into(),
-        });
+
+    // Automatically segment oversized remote audio into 40-min (~14.4 MB) MP3 chunks and stitch
+    // subtitle + word timestamps seamlessly.
+    let seg_prefix = format!("kanalcast_wchunk_{}", Uuid::new_v4());
+    let media_split = MediaEngine::from_config(cfg);
+    let split_src = tmp_mp3.clone();
+    let split_dir = tmp_dir.clone();
+    let chunk_paths = tokio::task::spawn_blocking(move || {
+        media_split.split_audio_segments(&split_src, 2400, &split_dir, &seg_prefix)
+    })
+    .await
+    .map_err(|e| KanalCastError::Media(format!("Audio chunk split task failed: {e}")))??;
+    let _chunk_guards: Vec<TempFileGuard> =
+        chunk_paths.iter().cloned().map(TempFileGuard).collect();
+
+    let mut all_cues: Vec<SubtitleCue> = Vec::new();
+    let mut all_words: Vec<WordTimestamp> = Vec::new();
+    let mut offset_sec = 0.0_f64;
+
+    for chunk_path in &chunk_paths {
+        let chunk_bytes = tokio::fs::read(chunk_path).await?;
+        if chunk_bytes.len() > MAX_ONLINE_WHISPER_BYTES {
+            return Err(KanalCastError::Validation(format!(
+                "Audio segment {} is {:.1} MB, exceeding 25 MB online Whisper limit.",
+                chunk_path.display(),
+                chunk_bytes.len() as f64 / 1_048_576.0
+            )));
+        }
+        let media_probe = MediaEngine::from_config(cfg);
+        let probe_path = chunk_path.clone();
+        let probed_dur = tokio::task::spawn_blocking(move || media_probe.probe_audio_duration(&probe_path))
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+
+        let (cues, words) = transcribe_mp3_chunk_online(
+            &client,
+            &endpoint,
+            api_key.as_deref(),
+            &model,
+            &lang,
+            chunk_bytes,
+        )
+        .await?;
+
+        let mut max_local_end = 0.0_f64;
+        for mut cue in cues {
+            max_local_end = max_local_end.max(cue.end_sec);
+            cue.start_sec += offset_sec;
+            cue.end_sec += offset_sec;
+            all_cues.push(cue);
+        }
+        for mut w in words {
+            max_local_end = max_local_end.max(w.end_sec);
+            w.start_sec += offset_sec;
+            w.end_sec += offset_sec;
+            all_words.push(w);
+        }
+        let fallback_dur = if max_local_end > 0.0 {
+            max_local_end
+        } else {
+            2400.0
+        };
+        offset_sec += probed_dur.unwrap_or(fallback_dur);
     }
+
     Ok(TranscriptResult {
-        srt: srt_text,
-        words: Vec::new(),
+        srt: format_cues_to_srt(&all_cues),
+        words: all_words,
         engine: format!("online:{model}"),
     })
 }
@@ -973,5 +1095,52 @@ mod tests {
         assert!(srt.contains("Tips editing"));
         assert_eq!(words.len(), 2);
         assert_eq!(words[1].word, "editing");
+    }
+
+    #[test]
+    fn whisper_cpp_json_resets_cur_end_and_skips_angle_control_tokens() {
+        let json = r#"{
+          "transcription": [{
+            "tokens": [
+              {"text": "<|startoftranscript|>", "offsets": {"from": 0, "to": 5000}},
+              {"text": " Awal", "offsets": {"from": 500, "to": 2500}},
+              {"text": "<|endoftext|>", "offsets": {"from": 0, "to": 9000}},
+              {"text": " Dua", "offsets": {"from": 2600, "to": 2800}}
+            ]
+          }]
+        }"#;
+        let words = parse_whisper_cpp_json_words(json);
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].word, "Awal");
+        assert_eq!(words[1].word, "Dua");
+        assert!((words[1].end_sec - 2.8).abs() < 0.01);
+    }
+
+    #[test]
+    fn load_words_sidecar_rejects_stale_sidecar_when_srt_is_newer() {
+        let dir = kanalcast_temp_dir();
+        let srt = dir.join(format!("test_sidecar_{}.srt", Uuid::new_v4()));
+        let sidecar = words_sidecar_path(&srt);
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHalo\n").unwrap();
+        save_words_sidecar(
+            &srt,
+            &[WordTimestamp {
+                word: "Halo".into(),
+                start_sec: 0.0,
+                end_sec: 0.9,
+            }],
+        )
+        .unwrap();
+        assert!(load_words_sidecar(&srt).is_some());
+
+        // Set .srt modified time 5 seconds in the future -> sidecar is stale -> None
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+        let f = std::fs::OpenOptions::new().write(true).open(&srt).unwrap();
+        f.set_modified(future).unwrap();
+        drop(f);
+
+        assert!(load_words_sidecar(&srt).is_none());
+        let _ = std::fs::remove_file(&srt);
+        let _ = std::fs::remove_file(&sidecar);
     }
 }

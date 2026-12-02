@@ -402,6 +402,22 @@ pub struct MontagePlan {
     pub segments: Vec<MontageSegment>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExcludedRange {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExcludedMontageHint {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub segments: Vec<ExcludedRange>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FaceTrackKeyframe {
     pub time_sec: f64,

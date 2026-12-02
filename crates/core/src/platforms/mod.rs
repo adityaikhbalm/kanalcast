@@ -12,6 +12,25 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Parses RFC3339 timestamps as well as Meta Graph / Threads ISO-8601 timestamps that use
+/// numeric offsets without a colon (`+0000` / `-0700`).
+pub(crate) fn parse_platform_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(clean) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_str(clean, "%Y-%m-%dT%H:%M:%S%z") {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = DateTime::parse_from_str(clean, "%Y-%m-%dT%H:%M:%S%.f%z") {
+        return Some(dt.with_timezone(&Utc));
+    }
+    None
+}
+
 /// Constant-time comparison via fixed-length SHA-256 digests so OAuth `state` comparison
 /// never leaks length or prefix timing.
 pub fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -449,5 +468,16 @@ mod tests {
         assert!(!constant_time_eq("state_abc_123", "state_abc_124"));
         assert!(!constant_time_eq("short", "longer_value"));
         assert!(!constant_time_eq("", "nonempty"));
+    }
+
+    #[test]
+    fn parse_platform_timestamp_handles_rfc3339_and_meta_plus0000() {
+        let z = parse_platform_timestamp("2026-05-01T12:30:00Z").expect("rfc3339 Z");
+        assert_eq!(z.to_rfc3339(), "2026-05-01T12:30:00+00:00");
+
+        let meta = parse_platform_timestamp("2026-05-01T12:30:00+0000").expect("meta +0000");
+        assert_eq!(meta.to_rfc3339(), "2026-05-01T12:30:00+00:00");
+
+        assert!(parse_platform_timestamp("not-a-timestamp").is_none());
     }
 }

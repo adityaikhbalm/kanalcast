@@ -6,9 +6,10 @@ mod state;
 mod webview_perf;
 
 use kanalcast_core::application::{CoreServices, LocalCorePorts};
-use kanalcast_core::config::db_path;
+use kanalcast_core::config::{db_path, AppConfig};
 use kanalcast_core::db::Database;
-use state::{DbState, ManualOAuthState, OAuthCancelState, ServicesState};
+use state::{DbState, ManualOAuthState, OAuthCancelState, RenderCancelState, ServicesState};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
@@ -17,9 +18,26 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
             let db = Arc::new(Database::open(&db_path()?)?);
+            let _ = kanalcast_core::scheduler::recover_stuck_publishing_jobs(&db);
             let services = Arc::new(CoreServices::new(LocalCorePorts::new(Arc::clone(&db))));
-            app.manage(DbState(db));
+            app.manage(DbState(Arc::clone(&db)));
             app.manage(ServicesState(services));
+
+            // Lightweight background due-queue runner (every 5 minutes while app is open)
+            let db_bg = Arc::clone(&db);
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+                loop {
+                    ticker.tick().await;
+                    let cfg_res = tokio::task::spawn_blocking(AppConfig::load).await;
+                    if let Ok(Ok(cfg)) = cfg_res {
+                        let _ =
+                            kanalcast_core::scheduler::run_due_queue(Some(&db_bg), &cfg, false)
+                                .await;
+                    }
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -31,6 +49,7 @@ pub fn run() {
         })
         .manage(OAuthCancelState(Mutex::new(None)))
         .manage(ManualOAuthState(Mutex::new(None)))
+        .manage(RenderCancelState(Arc::new(AtomicBool::new(false))))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
@@ -79,6 +98,7 @@ pub fn run() {
             commands::ai::analyze_face_track_cmd,
             commands::ai::lint_title_cmd,
             commands::system::write_srt_file_cmd,
+            commands::studio::cancel_render_cmd,
             commands::studio::render_vertical_clip_cmd,
             commands::studio::validate_video_cmd,
             commands::analytics::schedule_job_cmd,

@@ -75,6 +75,7 @@ pub fn upload_client() -> reqwest::Client {
                 .dns_resolver(Arc::new(SafeDnsResolver))
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(120))
                 .timeout(Duration::from_secs(1800))
                 .build()
                 .unwrap_or_else(|_| reqwest::Client::new())
@@ -111,6 +112,7 @@ pub fn download_client() -> reqwest::Client {
             });
             reqwest::Client::builder()
                 .user_agent(APP_USER_AGENT)
+                .dns_resolver(Arc::new(SafeDnsResolver))
                 .redirect(policy)
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(1800))
@@ -256,6 +258,53 @@ fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
                 || is_docs
         }
     }
+}
+
+/// Validates a public `https://` media/cover URL (permits query parameters for signed CDNs
+/// while rejecting userinfo, fragments, localhost, loopback, and private/metadata IPs).
+pub fn validate_public_https_url(raw: &str, label: &str) -> Result<url::Url> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        KanalCastError::Validation(format!("Invalid {label}: malformed URL."))
+    })?;
+    if parsed.scheme() != "https" {
+        return Err(KanalCastError::Validation(format!(
+            "Rejected {label}: must use https://."
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(KanalCastError::Validation(format!(
+            "Rejected {label}: credentials in URL are not allowed."
+        )));
+    }
+    if parsed.fragment().is_some() {
+        return Err(KanalCastError::Validation(format!(
+            "Rejected {label}: URL fragments (#) are not allowed."
+        )));
+    }
+    let host = parsed.host_str().ok_or_else(|| {
+        KanalCastError::Validation(format!("Rejected {label}: missing host."))
+    })?;
+    let bare = host
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches('.')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    if bare == "localhost" {
+        return Err(KanalCastError::Validation(format!(
+            "Rejected {label}: localhost URLs are not allowed."
+        )));
+    }
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        if is_loopback_ip(ip) || is_forbidden_non_public_ip(ip) {
+            return Err(KanalCastError::Validation(format!(
+                "Rejected {label}: non-public or loopback IP addresses are not allowed."
+            )));
+        }
+    }
+    Ok(parsed)
 }
 
 /// Strictly validates a user-configured AI/Whisper base URL:
@@ -446,7 +495,7 @@ fn json_secret_field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|app_secret|secret_access_key)"\s*:\s*")[^"]+(")"#,
+            r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|app_secret|secret_access_key|fb_exchange_token|code_verifier)"\s*:\s*")[^"]+(")"#,
         )
         .unwrap()
     })
@@ -455,7 +504,7 @@ fn json_secret_field_re() -> &'static Regex {
 fn provider_key_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|EAA[A-Za-z0-9]{16,})\b"#)
+        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|EAA[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9._\-]{12,}|1//0[A-Za-z0-9._\-]{12,}|act\.[A-Za-z0-9._\-]{12,}|rft\.[A-Za-z0-9._\-]{12,})"#)
             .unwrap()
     })
 }
@@ -475,8 +524,9 @@ pub fn error_snippet(body: &str, max_chars: usize) -> String {
     sanitize_error_text(body, max_chars)
 }
 
-/// Extracts only safe diagnostic fields (`error`, `error_description`, `error.message`, `error.code`)
-/// from an OAuth or JSON API error object so raw token payloads are never dumped into logs.
+/// Extracts safe diagnostic fields (`error.code`, `error_subcode`, `error_user_title`,
+/// `error_user_msg`, YouTube `errors[0].reason`, or Meta container `status`) so raw token payloads
+/// are never dumped into logs.
 pub fn extract_safe_json_error(val: &serde_json::Value) -> String {
     let err_obj = &val["error"];
     if err_obj.is_object() {
@@ -485,21 +535,59 @@ pub fn extract_safe_json_error(val: &serde_json::Value) -> String {
             .map(|c| c.to_string())
             .or_else(|| err_obj["code"].as_str().map(String::from))
             .unwrap_or_default();
+        let subcode = err_obj["error_subcode"]
+            .as_i64()
+            .map(|c| c.to_string())
+            .or_else(|| err_obj["error_subcode"].as_str().map(String::from))
+            .unwrap_or_default();
+        let yt_reason = err_obj["errors"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|first| first["reason"].as_str())
+            .unwrap_or("")
+            .trim();
         let msg = err_obj["message"]
             .as_str()
             .or_else(|| err_obj["error_user_msg"].as_str())
-            .unwrap_or("API error");
-        let combined = if code.is_empty() {
+            .unwrap_or("API error")
+            .trim();
+        let user_title = err_obj["error_user_title"].as_str().unwrap_or("").trim();
+        let user_msg = err_obj["error_user_msg"].as_str().unwrap_or("").trim();
+
+        let mut tag_parts = Vec::new();
+        if !code.is_empty() {
+            tag_parts.push(code);
+        }
+        if !subcode.is_empty() {
+            tag_parts.push(format!("sub:{subcode}"));
+        }
+        if !yt_reason.is_empty() {
+            tag_parts.push(yt_reason.to_string());
+        }
+
+        let mut combined = if tag_parts.is_empty() {
             msg.to_string()
         } else {
-            format!("[{code}] {msg}")
+            format!("[{}] {}", tag_parts.join("/"), msg)
         };
-        return sanitize_error_text(&combined, 300);
+
+        let extra_user = match (!user_title.is_empty(), !user_msg.is_empty() && user_msg != msg) {
+            (true, true) => format!("{user_title}: {user_msg}"),
+            (true, false) => user_title.to_string(),
+            (false, true) => user_msg.to_string(),
+            (false, false) => String::new(),
+        };
+        if !extra_user.is_empty() {
+            combined.push_str(&format!(" ({extra_user})"));
+        }
+
+        return sanitize_error_text(&combined, 320);
     }
     let err_str = err_obj.as_str().unwrap_or("");
     let desc = val["error_description"]
         .as_str()
         .or_else(|| val["message"].as_str())
+        .or_else(|| val["status"].as_str())
         .unwrap_or("");
     let combined = match (err_str.is_empty(), desc.is_empty()) {
         (false, false) => format!("{err_str}: {desc}"),
@@ -507,7 +595,7 @@ pub fn extract_safe_json_error(val: &serde_json::Value) -> String {
         (true, false) => desc.to_string(),
         (true, true) => "Unexpected API response (missing required token/id field).".to_string(),
     };
-    sanitize_error_text(&combined, 300)
+    sanitize_error_text(&combined, 320)
 }
 
 #[cfg(test)]
@@ -583,5 +671,59 @@ mod tests {
         assert!(validate_r2_bucket("../escape").is_err());
         assert!(validate_numeric_id("123456789012345", "META_PAGE_ID").is_ok());
         assert!(validate_numeric_id("12345/me?fields=token", "META_PAGE_ID").is_err());
+        assert!(validate_public_https_url("https://cdn.example.com/cover.jpg?sig=abc", "cover").is_ok());
+        assert!(validate_public_https_url("https://169.254.169.254/latest", "cover").is_err());
+    }
+
+    #[test]
+    fn extract_safe_json_error_includes_subcode_reason_and_status() {
+        let meta_val = serde_json::json!({
+            "error": {
+                "code": 190,
+                "error_subcode": 463,
+                "message": "Error validating access token",
+                "error_user_title": "Session Expired",
+                "error_user_msg": "Please reconnect your Meta account."
+            }
+        });
+        let meta_msg = extract_safe_json_error(&meta_val);
+        assert!(meta_msg.contains("190"));
+        assert!(meta_msg.contains("sub:463"));
+        assert!(meta_msg.contains("Session Expired"));
+        assert!(meta_msg.contains("Please reconnect your Meta account."));
+
+        let yt_val = serde_json::json!({
+            "error": {
+                "code": 403,
+                "message": "The request cannot be completed because you have exceeded your quota.",
+                "errors": [{ "reason": "quotaExceeded" }]
+            }
+        });
+        let yt_msg = extract_safe_json_error(&yt_val);
+        assert!(yt_msg.contains("403/quotaExceeded"));
+
+        let container_val = serde_json::json!({
+            "status_code": "ERROR",
+            "status": "Error: Uploaded video codec is unsupported."
+        });
+        assert!(extract_safe_json_error(&container_val).contains("codec is unsupported"));
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_oauth_provider_tokens_and_verifiers() {
+        let fake_g_access = format!("{}.{}", "ya29", "a0AfB_exampleToken123456");
+        let fake_g_refresh = format!("{}//{}", "1", "0g_exampleRefresh987654");
+        let fake_tt_access = format!("{}.{}", "act", "exampleTiktokAccess12345");
+        let fake_tt_refresh = format!("{}.{}", "rft", "exampleTiktokRefresh1234");
+        let raw = format!(
+            "{{\"fb_exchange_token\":\"fbsec123\",\"code_verifier\":\"pkce999\"}} {fake_g_access} {fake_g_refresh} {fake_tt_access} {fake_tt_refresh}"
+        );
+        let clean = sanitize_error_text(&raw, 400);
+        assert!(!clean.contains("fbsec123"));
+        assert!(!clean.contains("pkce999"));
+        assert!(!clean.contains("exampleToken123456"));
+        assert!(!clean.contains("exampleRefresh987654"));
+        assert!(!clean.contains("exampleTiktokAccess12345"));
+        assert!(!clean.contains("exampleTiktokRefresh1234"));
     }
 }

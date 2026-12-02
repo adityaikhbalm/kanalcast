@@ -5,11 +5,14 @@ use kanalcast_core::db::Database;
 use kanalcast_core::models::{PlatformCredentialStatus, WhisperStatus};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 pub struct DbState(pub Arc<Database>);
 
 pub struct ServicesState(pub Arc<CoreServices<LocalCorePorts>>);
+
+pub struct RenderCancelState(pub Arc<AtomicBool>);
 
 pub struct OAuthCancelState(pub Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
 

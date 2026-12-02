@@ -38,6 +38,7 @@
     onRemoveRecentProject: (id: string) => Promise<void> | void;
     onQuickDownloadWhisper: () => Promise<void> | void;
     onOpenAiSettings: () => void;
+    onCancelRender?: () => Promise<void> | void;
   }
 
   let {
@@ -69,6 +70,7 @@
     onRemoveRecentProject,
     onQuickDownloadWhisper,
     onOpenAiSettings,
+    onCancelRender,
   }: Props = $props();
 </script>
 
@@ -305,7 +307,19 @@
 {#if busyMessage}
   <div class="banner banner-amber" role="status" aria-live="polite">
     <div class="busy-stack">
-      <span>{busyMessage}</span>
+      <div class="busy-head">
+        <span>{busyMessage}</span>
+        {#if onCancelRender}
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            onclick={() => void onCancelRender?.()}
+          >
+            <Icon name="close" size={12} />
+            <span>{i18n.t.studio.cancelRenderBtn}</span>
+          </button>
+        {/if}
+      </div>
       {#if renderProgress}
         <div class="render-prog-meta mono">
           <span>
@@ -522,6 +536,14 @@
     flex-direction: column;
     gap: 6px;
     width: 100%;
+  }
+
+  .busy-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
   }
 
   .render-prog-meta {

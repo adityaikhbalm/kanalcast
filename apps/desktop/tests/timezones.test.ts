@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  computeNextSlotLocalDatetime,
   formatHourDelta,
   formatTimezoneCompact,
   formatTimezoneShort,
@@ -48,5 +49,18 @@ describe('timezones audience-to-PC conversion', () => {
     assert.equal(formatTimezoneCompact('Asia/Makassar'), 'WITA · Asia/Makassar');
     assert.equal(formatHourDelta(12, 'id'), '+12 jam');
     assert.equal(formatHourDelta(-2, 'en'), '-2h');
+  });
+
+  it('computes next slot in target timezone and returns exact corresponding instant', () => {
+    // 2026-01-15T12:00:00Z = Thursday 07:00 EST (New York) / Thursday 19:00 WIB (Jakarta)
+    const ref = new Date('2026-01-15T12:00:00Z');
+
+    // Thursday (3) 16:00 in America/New_York -> same day 21:00:00Z
+    const nySameDay = computeNextSlotLocalDatetime(3, 16, 'America/New_York', ref);
+    assert.equal(new Date(nySameDay).toISOString(), '2026-01-15T21:00:00.000Z');
+
+    // Thursday (3) 19:00 in Asia/Jakarta when curHour is 19 -> wraps +7 days to next Thursday 12:00:00Z
+    const jktNextWeek = computeNextSlotLocalDatetime(3, 19, 'Asia/Jakarta', ref);
+    assert.equal(new Date(jktNextWeek).toISOString(), '2026-01-22T12:00:00.000Z');
   });
 });

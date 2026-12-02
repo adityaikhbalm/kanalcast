@@ -457,3 +457,18 @@ Fitur pro jalan mulus
             res_xfade.duration_sec
         );
     }
+
+    #[test]
+    fn extract_silence_spans_detects_real_pauses_and_ignores_flat_tone() {
+        let mut frames = vec![-14.0_f64; 120];
+        for f in &mut frames[40..60] {
+            *f = -48.0;
+        }
+        let spans = extract_silence_spans_from_rms(&frames, 0.05, 0.15);
+        assert_eq!(spans.len(), 1);
+        assert!((spans[0].0 - 2.0).abs() < 0.06);
+        assert!((spans[0].1 - 3.0).abs() < 0.06);
+
+        let flat = vec![-18.0_f64; 60];
+        assert!(extract_silence_spans_from_rms(&flat, 0.05, 0.15).is_empty());
+    }

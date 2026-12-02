@@ -230,6 +230,17 @@ export interface MontagePlan {
   segments: MontageSegment[];
 }
 
+export interface ExcludedRange {
+  start_sec: number;
+  end_sec: number;
+  label?: string;
+}
+
+export interface ExcludedMontageHint {
+  label: string;
+  segments: ExcludedRange[];
+}
+
 export interface VisionModelInfo {
   id: string;
   label: string;

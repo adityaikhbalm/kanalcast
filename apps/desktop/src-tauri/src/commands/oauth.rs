@@ -390,6 +390,12 @@ pub async fn oauth_complete_manual_cmd(
                 .exchange_code_with_meta(&code, &redir, &ver)
                 .await
                 .map_err(map_err)?;
+            if meta.refresh_token.trim().is_empty() {
+                return Err(
+                    "TikTok did not return a refresh_token. Revoke app authorization in TikTok settings and retry."
+                        .to_string(),
+                );
+            }
             SecretStore::set(SecretKey::TiktokRefreshToken, &meta.refresh_token)
                 .map_err(map_err)?;
             if !meta.open_id.is_empty() {

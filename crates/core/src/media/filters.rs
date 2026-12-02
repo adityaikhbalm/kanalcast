@@ -160,6 +160,67 @@ pub fn extract_top_audio_peaks(
     picked
 }
 
+/// Extracts acoustic pause intervals `(start_sec, end_sec)` from short RMS dB buckets
+/// using an adaptive percentile noise-floor threshold.
+pub fn extract_silence_spans_from_rms(
+    frame_dbs: &[f64],
+    frame_dur_sec: f64,
+    min_silence_sec: f64,
+) -> Vec<(f64, f64)> {
+    if frame_dbs.is_empty() || frame_dur_sec <= 0.0 {
+        return Vec::new();
+    }
+    let mut active_dbs: Vec<f64> = frame_dbs
+        .iter()
+        .copied()
+        .filter(|db| db.is_finite() && *db > -90.0)
+        .collect();
+    if active_dbs.is_empty() {
+        return Vec::new();
+    }
+    active_dbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = active_dbs.len();
+    let p15 = active_dbs[((n - 1) * 15) / 100];
+    let p85 = active_dbs[((n - 1) * 85) / 100];
+    let threshold = if p85 - p15 < 6.0 {
+        -42.0
+    } else {
+        (p15 + 5.5).min(p85 - 8.0).clamp(-46.0, -24.0)
+    };
+
+    let mut spans = Vec::new();
+    let mut run_start: Option<usize> = None;
+    for (idx, &db) in frame_dbs.iter().enumerate() {
+        let is_silent = !db.is_finite() || db <= threshold;
+        match (run_start, is_silent) {
+            (None, true) => run_start = Some(idx),
+            (Some(s), false) => {
+                let start_sec = s as f64 * frame_dur_sec;
+                let end_sec = idx as f64 * frame_dur_sec;
+                if end_sec - start_sec >= min_silence_sec {
+                    spans.push((
+                        (start_sec * 100.0).round() / 100.0,
+                        (end_sec * 100.0).round() / 100.0,
+                    ));
+                }
+                run_start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = run_start {
+        let start_sec = s as f64 * frame_dur_sec;
+        let end_sec = frame_dbs.len() as f64 * frame_dur_sec;
+        if end_sec - start_sec >= min_silence_sec {
+            spans.push((
+                (start_sec * 100.0).round() / 100.0,
+                (end_sec * 100.0).round() / 100.0,
+            ));
+        }
+    }
+    spans
+}
+
 /// Legacy signature preserved for backward compatibility and unit tests.
 pub fn build_vertical_filter(
     preset: &ClipPreset,
@@ -296,7 +357,9 @@ pub fn build_full_filter_graph_with_montage(
                     "[{i}:v]setpts=PTS-STARTPTS,fps={target_fps},format=yuv420p,setsar=1[mv{i}]"
                 ));
                 if has_source_audio {
-                    parts.push(format!("[{i}:a]asetpts=PTS-STARTPTS[ma{i}]"));
+                    parts.push(format!(
+                        "[{i}:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[ma{i}]"
+                    ));
                 }
             }
             let mut cur_v = "[mv0]".to_string();
@@ -327,11 +390,19 @@ pub fn build_full_filter_graph_with_montage(
             ("[v_src]", if has_source_audio { Some("[a_src]") } else { None })
         } else {
             let mut concat_inputs = String::new();
-            for i in 0..n {
-                parts.push(format!("[{i}:v]setpts=PTS-STARTPTS,setsar=1[mv{i}]"));
+            for (i, seg) in montage_segments.iter().enumerate() {
+                parts.push(format!(
+                    "[{i}:v]setpts=PTS-STARTPTS,fps={target_fps},format=yuv420p,setsar=1[mv{i}]"
+                ));
                 concat_inputs.push_str(&format!("[mv{i}]"));
                 if has_source_audio {
-                    parts.push(format!("[{i}:a]asetpts=PTS-STARTPTS[ma{i}]"));
+                    let seg_dur = (seg.1 - seg.0).max(0.1);
+                    let fade_d = (seg_dur * 0.1).min(0.018);
+                    let fade_out_st = (seg_dur - fade_d).max(0.0);
+                    parts.push(format!(
+                        "[{i}:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,\
+                         afade=t=in:st=0:d={fade_d:.3},afade=t=out:st={fade_out_st:.3}:d={fade_d:.3}[ma{i}]"
+                    ));
                     concat_inputs.push_str(&format!("[ma{i}]"));
                 }
             }
@@ -348,12 +419,16 @@ pub fn build_full_filter_graph_with_montage(
         let mut concat_inputs = String::new();
         for (idx, &(s, e)) in kept_segments.iter().enumerate() {
             parts.push(format!(
-                "[0:v]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS[jv{idx}]"
+                "[0:v]trim=start={s:.3}:end={e:.3},setpts=PTS-STARTPTS,fps={target_fps},format=yuv420p,setsar=1[jv{idx}]"
             ));
             concat_inputs.push_str(&format!("[jv{idx}]"));
             if has_source_audio {
+                let seg_dur = (e - s).max(0.1);
+                let fade_d = (seg_dur * 0.1).min(0.015);
+                let fade_out_st = (seg_dur - fade_d).max(0.0);
                 parts.push(format!(
-                    "[0:a]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS[ja{idx}]"
+                    "[0:a]atrim=start={s:.3}:end={e:.3},asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0,\
+                     afade=t=in:st=0:d={fade_d:.3},afade=t=out:st={fade_out_st:.3}:d={fade_d:.3}[ja{idx}]"
                 ));
                 concat_inputs.push_str(&format!("[ja{idx}]"));
             }
@@ -366,7 +441,13 @@ pub fn build_full_filter_graph_with_montage(
             ("[v_src]", None)
         }
     } else {
-        ("[0:v]", if has_source_audio { Some("[0:a]") } else { None })
+        parts.push("[0:v]setpts=PTS-STARTPTS[v_src]".to_string());
+        if has_source_audio {
+            parts.push("[0:a]asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0[a_src]".to_string());
+            ("[v_src]", Some("[a_src]"))
+        } else {
+            ("[v_src]", None)
+        }
     };
 
     // 2. Vertical 9:16 Reframing -> `[vbase]`
@@ -381,29 +462,35 @@ pub fn build_full_filter_graph_with_montage(
     } else {
         match preset.crop_mode {
             VerticalCropMode::Crop => {
-                let target_crop_w = ((src_h as f64) * 9.0 / 16.0).round().max(16.0) as u32;
-                let crop_w = target_crop_w.min(src_w);
-                let max_pan = (src_w.saturating_sub(crop_w)) as f64 / 2.0;
-                let crop_x = (((src_w.saturating_sub(crop_w)) as f64 / 2.0)
-                    + (offset as f64 * max_pan))
-                    .round()
-                    .clamp(0.0, src_w.saturating_sub(crop_w) as f64)
-                    as u32;
-                parts.push(format!(
-                    "{v_in}crop={crop_w}:{src_h}:{crop_x}:0,scale=1080:1920:flags=lanczos,setsar=1[vbase]"
-                ));
+                if src_w * 16 < src_h * 9 {
+                    parts.push(format!(
+                        "{v_in}scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1[vbase]"
+                    ));
+                } else {
+                    let target_crop_w = ((src_h as f64) * 9.0 / 16.0).round().max(16.0) as u32;
+                    let crop_w = target_crop_w.min(src_w);
+                    let max_pan = (src_w.saturating_sub(crop_w)) as f64 / 2.0;
+                    let crop_x = (((src_w.saturating_sub(crop_w)) as f64 / 2.0)
+                        + (offset as f64 * max_pan))
+                        .round()
+                        .clamp(0.0, src_w.saturating_sub(crop_w) as f64)
+                        as u32;
+                    parts.push(format!(
+                        "{v_in}crop={crop_w}:{src_h}:{crop_x}:0,scale=1080:1920:flags=lanczos,setsar=1[vbase]"
+                    ));
+                }
             }
             VerticalCropMode::PadBlur => {
                 parts.push(format!(
                     "{v_in}split=2[bg][fg];\
                      [bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:2,eq=brightness=-0.18:saturation=0.85[bg2];\
-                     [fg]scale=1080:-2:flags=lanczos[fg2];\
+                     [fg]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg2];\
                      [bg2][fg2]overlay=(W-w)/2:(H-h)/2,setsar=1[vbase]"
                 ));
             }
             VerticalCropMode::PadSolid => {
                 parts.push(format!(
-                    "{v_in}scale=1080:-2:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#101318,setsar=1[vbase]"
+                    "{v_in}scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos,pad=1080:1920:(ow-iw)/2:(oh-ih)/2:color=#101318,setsar=1[vbase]"
                 ));
             }
             VerticalCropMode::SplitTopFace => {
@@ -465,8 +552,9 @@ pub fn build_full_filter_graph_with_montage(
     // 4. Optional Thin Top Retention Progress Bar (pure numeric expression, zero injection risk)
     if preset.show_progress_bar {
         parts.push(format!(
-            "color=c=#5CA4F6:s=1080x8:d={eff_dur:.3}[pbar];\
-             {cur_v}[pbar]overlay=x='-w+(t/{eff_dur:.3})*w':y=0:shortest=1[v_pb]"
+            "color=c=#5CA4F6:s=1080x8:r={target_fps}:d={:.3}[pbar];\
+             {cur_v}[pbar]overlay=x='-w+(t/{eff_dur:.3})*w':y=0:shortest=1[v_pb]",
+            eff_dur + 2.0
         ));
         cur_v = "[v_pb]".to_string();
     }
@@ -487,6 +575,7 @@ pub fn build_full_filter_graph_with_montage(
 
     // 6. Audio DSP Chain: Voice Enhance + Optional BGM Sidechain Auto-Ducking + Loudnorm -> `[aout]`
     let lufs = preset.target_lufs.clamp(-20.0, -10.0);
+    let fade_out_st = (eff_dur - 0.6).max(0.0);
     let has_output_audio = if let Some(a_in) = a_in_opt {
         let vox_chain = if preset.voice_enhance {
             format!(
@@ -500,8 +589,8 @@ pub fn build_full_filter_graph_with_montage(
         if let Some(bgm_idx) = bgm_input_idx {
             let bgm_vol = preset.bgm_volume.clamp(0.05, 0.80);
             parts.push(format!(
-                "[a_vox]asplit=2[vox_mix][vox_sc];\
-                 [{bgm_idx}:a]atrim=0:{eff_dur:.3},asetpts=PTS-STARTPTS,volume={bgm_vol:.2}[bg_base];\
+                "[a_vox]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[vox_mix][vox_sc];\
+                 [{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{eff_dur:.3},asetpts=PTS-STARTPTS,volume={bgm_vol:.2},afade=t=out:st={fade_out_st:.3}:d=0.600[bg_base];\
                  [bg_base][vox_sc]sidechaincompress=threshold=0.03:ratio=7:attack=12:release=240[bg_ducked];\
                  [vox_mix][bg_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0,loudnorm=I={lufs:.1}:TP=-1.5:LRA=11[aout]"
             ));
@@ -514,7 +603,7 @@ pub fn build_full_filter_graph_with_montage(
     } else if let Some(bgm_idx) = bgm_input_idx {
         let bgm_vol = preset.bgm_volume.clamp(0.05, 0.80);
         parts.push(format!(
-            "[{bgm_idx}:a]atrim=0:{eff_dur:.3},asetpts=PTS-STARTPTS,volume={bgm_vol:.2},loudnorm=I={lufs:.1}:TP=-1.5:LRA=11[aout]"
+            "[{bgm_idx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=0:{eff_dur:.3},asetpts=PTS-STARTPTS,afade=t=out:st={fade_out_st:.3}:d=0.600,loudnorm=I={lufs:.1}:TP=-1.5:LRA=11,volume={bgm_vol:.2}[aout]"
         ));
         true
     } else {

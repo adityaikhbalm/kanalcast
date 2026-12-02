@@ -118,19 +118,44 @@ impl Default for AssRenderOptions {
     }
 }
 
+fn strip_inline_subtitle_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Parses standard `.SRT` (or `.VTT`) text into timed `SubtitleCue` items.
 pub fn parse_srt(srt: &str) -> Vec<SubtitleCue> {
-    let normalized = srt.replace("\r\n", "\n").replace('\r', "\n");
-    let mut cues = Vec::new();
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
-        if lines.is_empty() {
-            continue;
+    let normalized = srt
+        .trim_start_matches('\u{feff}')
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut blocks: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for raw_line in normalized.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(trimmed);
         }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut cues = Vec::new();
+    for lines in blocks {
         let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
             continue;
         };
@@ -146,16 +171,16 @@ pub fn parse_srt(srt: &str) -> Vec<SubtitleCue> {
         if end_sec <= start_sec {
             continue;
         }
-        let text = lines[(ts_idx + 1)..]
-            .join(" ")
+        let joined = lines[(ts_idx + 1)..].join(" ");
+        let cleaned = strip_inline_subtitle_tags(&joined)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if !text.is_empty() {
+        if !cleaned.is_empty() {
             cues.push(SubtitleCue {
                 start_sec,
                 end_sec,
-                text,
+                text: cleaned,
             });
         }
     }
@@ -246,7 +271,8 @@ pub fn montage_output_layout(segments: &[(f64, f64)], crossfade_sec: f64) -> (Ve
         let dur = (e - s).max(0.1);
         layout.push((cursor, dur));
         let fade_after = if idx + 1 < n {
-            crossfade_sec.clamp(0.0, dur * 0.45)
+            let next_dur = (segments[idx + 1].1 - segments[idx + 1].0).max(0.1);
+            crossfade_sec.clamp(0.0, dur.min(next_dur) * 0.45)
         } else {
             0.0
         };
@@ -344,28 +370,43 @@ fn match_cue_words(
     let mut matched = Vec::with_capacity(cue_words.len());
     let mut cursor = 0usize;
     let mut exact_hits = 0usize;
+    let mut non_empty_count = 0usize;
     let clip_dur = (clip_end_sec - clip_start_sec).max(0.1);
+    let safe_max_s = (clip_dur - 0.05).max(0.0);
 
     for word in cue_words {
         let norm = normalize_word_token(word);
+        if norm.is_empty() {
+            let (fallback_s, fallback_e) = matched
+                .last()
+                .map(|&(_prev_s, prev_e): &(f64, f64)| {
+                    (prev_e.min(safe_max_s), (prev_e + 0.05).min(clip_dur))
+                })
+                .unwrap_or((0.0, 0.05_f64.min(clip_dur)));
+            matched.push((fallback_s, fallback_e.max(fallback_s + 0.05).min(clip_dur.max(fallback_s + 0.05))));
+            continue;
+        }
+        non_empty_count += 1;
         let mut found_idx = None;
         for (offset, cand) in candidates.iter().enumerate().skip(cursor).take(5) {
             let cn = normalize_word_token(&cand.word);
-            if !norm.is_empty() && (cn == norm || cn.contains(&norm) || norm.contains(&cn)) {
+            let long_overlap =
+                norm.len() >= 3 && cn.len() >= 3 && (cn.contains(&norm) || norm.contains(&cn));
+            if !cn.is_empty() && (cn == norm || long_overlap) {
                 found_idx = Some(offset);
                 break;
             }
         }
         let idx = found_idx?;
         let w = candidates[idx];
-        let s = (w.start_sec - clip_start_sec).clamp(0.0, clip_dur);
-        let e = (w.end_sec - clip_start_sec).clamp(s + 0.05, clip_dur);
+        let s = (w.start_sec - clip_start_sec).clamp(0.0, safe_max_s);
+        let e = (w.end_sec - clip_start_sec).clamp(s + 0.05, clip_dur.max(s + 0.05));
         matched.push((s, e));
         cursor = idx + 1;
         exact_hits += 1;
     }
 
-    if exact_hits == cue_words.len() {
+    if exact_hits == non_empty_count && exact_hits > 0 {
         Some(matched)
     } else {
         None
@@ -443,22 +484,29 @@ fn build_ass_core(
     // Amber  #F5B841 -> &H0041B8F5
     // White  #F3F5F8 -> &H00F8F5F3
     let style_key = opts.style_name.trim().to_ascii_lowercase();
-    let (highlight_bgr, is_karaoke, border_style, outline_w, back_col) = match style_key.as_str() {
-        "amber" => ("&H0041B8F5", opts.karaoke, 1, 5, "&H900B0F1A"),
-        "karaoke" | "teal" => ("&H00BFD42D", opts.karaoke, 1, 5, "&H900B0F1A"),
-        "box" => ("&H0041B8F5", opts.karaoke, 3, 12, "&H40101318"),
-        "classic" => ("&H00F8F5F3", false, 1, 5, "&H900B0F1A"),
-        // Default "cobalt": Studio Graphite & Calm Cobalt
-        _ => ("&H00F6A45C", opts.karaoke, 1, 5, "&H900B0F1A"),
-    };
+    let (highlight_bgr, is_karaoke, border_style, outline_w, outline_col, back_col) =
+        match style_key.as_str() {
+            "amber" => ("&H0041B8F5", opts.karaoke, 1, 5, "&H00120E0C", "&H900B0F1A"),
+            "karaoke" | "teal" => ("&H00BFD42D", opts.karaoke, 1, 5, "&H00120E0C", "&H900B0F1A"),
+            "box" => ("&H0041B8F5", opts.karaoke, 3, 12, "&H40101318", "&H40101318"),
+            "classic" => ("&H00F8F5F3", false, 1, 5, "&H00120E0C", "&H900B0F1A"),
+            // Default "cobalt": Studio Graphite & Calm Cobalt
+            _ => ("&H00F6A45C", opts.karaoke, 1, 5, "&H00120E0C", "&H900B0F1A"),
+        };
 
     // Safe zone alignment:
     // MarginL=80, MarginR=135 clears the right-side Like/Comment/Share rail on Shorts/Reels/TikTok.
     // bottom_safe uses MarginV=420 (strictly above 320-510px bottom UI dead-zone).
-    let (alignment, margin_v) = match opts.position.trim().to_ascii_lowercase().as_str() {
+    let pos_norm = opts.position.trim().to_ascii_lowercase();
+    let (alignment, margin_v) = match pos_norm.as_str() {
         "middle" | "center" => (5, 0),
         "upper_mid" | "upper" => (2, 680),
         _ => (2, 420),
+    };
+    let (outro_align, outro_mv) = if matches!(pos_norm.as_str(), "middle" | "center") {
+        (2, 260)
+    } else {
+        (5, 0)
     };
 
     let mut out = format!(
@@ -466,13 +514,13 @@ fn build_ass_core(
          ScriptType: v4.00+\n\
          PlayResX: 1080\n\
          PlayResY: 1920\n\
-         WrapStyle: 2\n\
+         WrapStyle: 0\n\
          ScaledBorderAndShadow: yes\n\n\
          [V4+ Styles]\n\
          Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
-         Style: Default,{font},{font_size},&H00F8F5F3,&H00F8F5F3,&H00120E0C,{back_col},-1,0,0,0,100,100,0,0,{border_style},{outline_w},2,{alignment},80,135,{margin_v},1\n\
+         Style: Default,{font},{font_size},&H00F8F5F3,&H00F8F5F3,{outline_col},{back_col},-1,0,0,0,100,100,0,0,{border_style},{outline_w},2,{alignment},80,135,{margin_v},1\n\
          Style: HookBanner,{font},52,&H00F8F5F3,&H00F8F5F3,&H00181310,&H28181310,-1,0,0,0,100,100,0,0,3,14,0,8,90,135,230,1\n\
-         Style: OutroCta,{font},50,&H0041B8F5,&H00F8F5F3,&H00181310,&H28181310,-1,0,0,0,100,100,0,0,3,14,0,5,90,135,0,1\n\n\
+         Style: OutroCta,{font},50,&H0041B8F5,&H00F8F5F3,&H00181310,&H28181310,-1,0,0,0,100,100,0,0,3,14,0,{outro_align},90,135,{outro_mv},1\n\n\
          [Events]\n\
          Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     );
@@ -549,13 +597,15 @@ fn build_ass_core(
                                 None => Some((chunk_start_raw, chunk_end_raw)),
                             };
                             if let Some((ms, me)) = mapped {
-                                let text = escape_ass_text(&chunk.join(" "));
-                                out.push_str(&format!(
-                                    "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
-                                    format_ass_timestamp(ms + out_offset_sec),
-                                    format_ass_timestamp(me + out_offset_sec),
-                                    text
-                                ));
+                                if me > ms + 0.01 {
+                                    let text = escape_ass_text(&chunk.join(" "));
+                                    out.push_str(&format!(
+                                        "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+                                        format_ass_timestamp(ms + out_offset_sec),
+                                        format_ass_timestamp(me + out_offset_sec),
+                                        text
+                                    ));
+                                }
                             }
                         } else {
                             let chunk_chars_f = chunk
@@ -568,12 +618,17 @@ fn build_ass_core(
                             for (active_idx, word) in chunk.iter().enumerate() {
                                 let (ws_raw, we_raw) = if let Some(ref spans) = matched_word_spans {
                                     let (s0, e0) = spans[word_offset + active_idx];
-                                    let next_s = if active_idx + 1 < chunk_len {
-                                        spans[word_offset + active_idx + 1].0.max(e0)
+                                    let we = if active_idx + 1 < chunk_len {
+                                        let next_s = spans[word_offset + active_idx + 1].0;
+                                        if next_s > s0 + 0.02 {
+                                            e0.max(s0 + 0.05).min(next_s)
+                                        } else {
+                                            e0.max(s0 + 0.02)
+                                        }
                                     } else {
-                                        e0
+                                        e0.max(s0 + 0.05)
                                     };
-                                    (s0, next_s.max(s0 + 0.05))
+                                    (s0, we)
                                 } else {
                                     let w_dur = (chunk_end_raw - chunk_start_raw)
                                         * (word.chars().count().max(1) as f64 / chunk_chars_f);
@@ -701,7 +756,13 @@ fn parse_srt_timestamp(raw: &str) -> Option<f64> {
         [mm, ss] => (0.0, mm.parse::<f64>().ok()?, ss.parse::<f64>().ok()?),
         _ => return None,
     };
-    let ms: f64 = ms_part.parse().ok()?;
+    let digits: String = ms_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let ms = match digits.len() {
+        0 => return None,
+        1 => digits.parse::<f64>().ok()? * 100.0,
+        2 => digits.parse::<f64>().ok()? * 10.0,
+        _ => digits[..3].parse::<f64>().ok()?,
+    };
     Some(h * 3600.0 + m * 60.0 + s + ms / 1000.0)
 }
 
@@ -829,5 +890,33 @@ Penjelasan inti tengah
         assert!(used_words);
         assert!(ass.contains("Klimaks"));
         assert!(ass.contains("0:00:01.10"));
+    }
+
+    #[test]
+    fn match_cue_words_near_clip_end_never_panics_and_parses_vtt_bom_tags() {
+        let vtt = "\u{feff}WEBVTT\n\n00:01.5 --> 00:05.25\n<i>Halo</i> <b>dunia</b> - hebat!\n\n";
+        let cues = parse_srt(vtt);
+        assert_eq!(cues.len(), 1);
+        assert!((cues[0].start_sec - 1.5).abs() < 0.01);
+        assert!((cues[0].end_sec - 5.25).abs() < 0.01);
+        assert_eq!(cues[0].text, "Halo dunia - hebat!");
+
+        // Place last word within the last 10 ms of the clip (previously panicked on clamp(s + 0.05, clip_dur)).
+        let words = vec![
+            WordTimestamp { word: "Halo".into(), start_sec: 1.5, end_sec: 2.0 },
+            WordTimestamp { word: "dunia".into(), start_sec: 2.1, end_sec: 2.7 },
+            WordTimestamp { word: "hebat!".into(), start_sec: 4.98, end_sec: 5.20 },
+        ];
+        let (ass, used_words) = build_clip_ass(
+            Some("1\n00:00:01,500 --> 00:00:05,200\nHalo dunia - hebat!\n\n"),
+            Some(&words),
+            1.5,
+            5.0,
+            None,
+            &AssRenderOptions::default(),
+        );
+        assert!(used_words);
+        assert!(ass.contains("WrapStyle: 0"));
+        assert!(ass.contains("hebat!"));
     }
 }

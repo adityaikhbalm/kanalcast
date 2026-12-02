@@ -252,18 +252,27 @@ impl TiktokClient {
 
         for _ in 0..24 {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let raw = self
+            let st_http = self
                 .http
                 .post("https://open.tiktokapis.com/v2/post/publish/status/fetch/")
                 .bearer_auth(access_token)
                 .header("Content-Type", "application/json; charset=UTF-8")
                 .json(&serde_json::json!({ "publish_id": publish_id }))
                 .send()
-                .await?
-                .text()
                 .await?;
-
+            let http_status = st_http.status();
+            let raw = st_http.text().await?;
             let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            let api_err_code = parsed["error"]["code"].as_str().unwrap_or("ok");
+            if !http_status.is_success() || (!api_err_code.is_empty() && api_err_code != "ok") {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "tiktok".into(),
+                    message: format!(
+                        "TikTok publish status check failed ({http_status}): {}",
+                        error_snippet(&raw, 300)
+                    ),
+                });
+            }
             let status = parsed["data"]["status"].as_str().unwrap_or("PROCESSING_UPLOAD");
 
             if status == "SEND_TO_USER_INBOX" {
@@ -309,6 +318,56 @@ impl TiktokClient {
         })
     }
 
+    async fn upload_chunk_with_retry(
+        &self,
+        upload_url: &str,
+        chunk_idx: usize,
+        start: usize,
+        end: usize,
+        total_size: usize,
+        chunk: Vec<u8>,
+    ) -> Result<()> {
+        let content_range = format!("bytes {start}-{end}/{total_size}");
+        let content_len = chunk.len().to_string();
+        let mut attempt = 0u8;
+        let put = loop {
+            attempt += 1;
+            let res = self
+                .upload_http
+                .put(upload_url)
+                .header("Content-Type", "video/mp4")
+                .header("Content-Length", &content_len)
+                .header("Content-Range", &content_range)
+                .body(chunk.clone())
+                .send()
+                .await;
+            match res {
+                Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt < 3 => {
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+                    continue;
+                }
+                Ok(r) => break r,
+                Err(_) if attempt < 3 => {
+                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        if !put.status().is_success() && put.status().as_u16() != 206 {
+            let st = put.status();
+            let txt = put.text().await.unwrap_or_default();
+            return Err(KanalCastError::PlatformApi {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok chunk {chunk_idx} upload failed ({st}): {}",
+                    error_snippet(&txt, 300)
+                ),
+            });
+        }
+        Ok(())
+    }
+
     /// Uploads video bytes to TikTok via chunked `FILE_UPLOAD` (<=64 MiB single chunk, else 10 MiB).
     /// Supports both `UPLOAD` (Inbox Draft for pre-audit apps) and `DIRECT_POST` (audited apps).
     pub async fn upload_video_bytes(
@@ -329,26 +388,8 @@ impl TiktokClient {
                 start + chunk_size - 1
             };
             let slice = video_bytes[start..=end].to_vec();
-            let put = self
-                .upload_http
-                .put(&upload_url)
-                .header("Content-Type", "video/mp4")
-                .header("Content-Length", slice.len().to_string())
-                .header("Content-Range", format!("bytes {start}-{end}/{video_size}"))
-                .body(slice)
-                .send()
+            self.upload_chunk_with_retry(&upload_url, i, start, end, video_size, slice)
                 .await?;
-            if !put.status().is_success() && put.status().as_u16() != 206 {
-                let st = put.status();
-                let txt = put.text().await.unwrap_or_default();
-                return Err(KanalCastError::PlatformApi {
-                    platform: "tiktok".into(),
-                    message: format!(
-                        "TikTok chunk {i} upload failed ({st}): {}",
-                        error_snippet(&txt, 300)
-                    ),
-                });
-            }
         }
 
         self.poll_publish_outcome(&access_token, &publish_id).await
@@ -378,26 +419,8 @@ impl TiktokClient {
             file.seek(std::io::SeekFrom::Start(start as u64)).await?;
             file.read_exact(&mut buf).await?;
 
-            let put = self
-                .upload_http
-                .put(&upload_url)
-                .header("Content-Type", "video/mp4")
-                .header("Content-Length", len.to_string())
-                .header("Content-Range", format!("bytes {start}-{end}/{file_size}"))
-                .body(buf)
-                .send()
+            self.upload_chunk_with_retry(&upload_url, i, start, end, file_size, buf)
                 .await?;
-            if !put.status().is_success() && put.status().as_u16() != 206 {
-                let st = put.status();
-                let txt = put.text().await.unwrap_or_default();
-                return Err(KanalCastError::PlatformApi {
-                    platform: "tiktok".into(),
-                    message: format!(
-                        "TikTok chunk {i} upload failed ({st}): {}",
-                        error_snippet(&txt, 300)
-                    ),
-                });
-            }
         }
 
         self.poll_publish_outcome(&access_token, &publish_id).await
@@ -434,7 +457,11 @@ impl TiktokClient {
             }
             let title = v["title"].as_str().unwrap_or("TikTok Video").to_string();
             let ts = v["create_time"].as_i64().unwrap_or(0);
-            let published_at = Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now);
+            let published_at = if ts > 0 {
+                Utc.timestamp_opt(ts, 0).single().unwrap_or_else(Utc::now)
+            } else {
+                Utc::now()
+            };
 
             out.push(VideoMetricSnapshot {
                 id: format!("tt_{}_{}", id, Utc::now().format("%Y%m%d")),

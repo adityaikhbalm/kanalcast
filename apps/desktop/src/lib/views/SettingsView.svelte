@@ -117,27 +117,43 @@
       const normalized = normalizeConfig(status.config);
       const nextJson = JSON.stringify(normalized);
       if (nextJson !== lastSyncedJson) {
-        draft = normalized;
+        const shouldPreserveDraft = draft !== null && hasUnsavedChanges;
         lastSyncedConfig = { ...normalized };
         lastSyncedJson = nextJson;
-        whisperViewMode = normalized.whisper_mode === 'online' ? 'online' : 'offline';
-        whisperModeManuallyChosen = false;
-        ytCatCustomMode = !YT_CATEGORY_ID_SET.has(normalized.youtube_default_category_id.trim());
-        httpsRedirectUri = normalized.oauth_https_redirect_uri ?? '';
+        if (!shouldPreserveDraft) {
+          draft = normalized;
+          whisperViewMode = normalized.whisper_mode === 'online' ? 'online' : 'offline';
+          whisperModeManuallyChosen = false;
+          ytCatCustomMode = !YT_CATEGORY_ID_SET.has(normalized.youtube_default_category_id.trim());
+          httpsRedirectUri = normalized.oauth_https_redirect_uri ?? '';
+        }
       }
     }
   });
 
   onMount(async () => {
-    unlistenWhisper = await onWhisperDownloadProgress((p) => {
+    const wUnlisten = await onWhisperDownloadProgress((p) => {
       whisperProgress = p;
     });
-    unlistenVision = await onVisionDownloadProgress((p) => {
+    if (!settingsMounted) {
+      wUnlisten();
+      return;
+    }
+    unlistenWhisper = wUnlisten;
+
+    const vUnlisten = await onVisionDownloadProgress((p) => {
       visionProgress = p;
     });
+    if (!settingsMounted) {
+      vUnlisten();
+      return;
+    }
+    unlistenVision = vUnlisten;
+
     if (isTauriRuntime()) {
       try {
-        visionStatus = await api.getVisionStatus();
+        const st = await api.getVisionStatus();
+        if (settingsMounted) visionStatus = st;
       } catch {
         // Non-fatal if vision catalog status check fails on startup
       }
@@ -151,6 +167,9 @@
 
   onDestroy(() => {
     settingsMounted = false;
+    if (oauthLocalBusy !== null && isTauriRuntime()) {
+      void api.oauthCancelLocalhost();
+    }
     unlistenWhisper?.();
     unlistenVision?.();
     if (vaultAutoHideTimer) {
@@ -538,7 +557,8 @@
       (draft.whisper_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase() !==
         (lastSyncedConfig.whisper_base_url ?? '').trim().replace(/\/+$/, '').toLowerCase();
     const hasNewWhisperKey = (inlineSecrets['WHISPER_API_KEY'] ?? '').trim().length > 0;
-    if (baseChanged && !hasNewWhisperKey && isSecretSaved('WHISPER_API_KEY')) {
+    const isLocalWhisper = isLocalhostBaseUrl(draft.whisper_base_url ?? '');
+    if (baseChanged && !hasNewWhisperKey && !isLocalWhisper && isSecretSaved('WHISPER_API_KEY')) {
       msg = { kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr };
       return;
     }
@@ -778,6 +798,10 @@
             : ['TIKTOK_CLIENT_KEY', 'TIKTOK_CLIENT_SECRET'];
       await flushPendingAccountSecrets(credKeys);
       manualSession = await api.oauthStartManual(provider, redir);
+      if (lastSyncedConfig) {
+        lastSyncedConfig = { ...lastSyncedConfig, oauth_https_redirect_uri: redir };
+        lastSyncedJson = JSON.stringify(lastSyncedConfig);
+      }
       manualCodeInput = '';
     } catch (e) {
       msg = { kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` };

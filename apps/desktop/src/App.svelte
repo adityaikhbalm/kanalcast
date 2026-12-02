@@ -5,7 +5,7 @@
   import Icon, { type IconName } from './lib/components/Icon.svelte';
   import TimezoneQuickSelect from './lib/components/TimezoneQuickSelect.svelte';
   import { i18n, type Locale } from './lib/i18n/index.svelte';
-  import { formatTimezoneCompact } from './lib/timezones';
+  import { computeNextSlotLocalDatetime, formatTimezoneCompact } from './lib/timezones';
   import { theme } from './lib/theme.svelte';
   import type { AlgorithmReport, ScheduledJob, SystemStatus } from './lib/types';
   import {
@@ -227,21 +227,19 @@
         }
       }
       tzPopoverOpen = false;
+    } catch (err) {
+      loadError = String(err);
     } finally {
       savingTimezone = false;
     }
   }
 
   function nextDateForSlot(weekdayMon0: number, hour: number): string {
-    const now = new Date();
-    const currentMon0 = (now.getDay() + 6) % 7;
-    let delta = (weekdayMon0 - currentMon0 + 7) % 7;
-    if (delta === 0 && now.getHours() >= hour) delta = 7;
-    const target = new Date(now);
-    target.setDate(now.getDate() + delta);
-    target.setHours(hour, 0, 0, 0);
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${target.getFullYear()}-${pad(target.getMonth() + 1)}-${pad(target.getDate())}T${pad(target.getHours())}:00`;
+    return computeNextSlotLocalDatetime(
+      weekdayMon0,
+      hour,
+      status?.config?.timezone || 'Asia/Jakarta',
+    );
   }
 
   function handlePickSlot(weekday: number, hour: number) {
@@ -389,7 +387,7 @@
         {#if !sidebarCollapsed}
           <div class="brand-text">
             <div class="brand-name">KanalCast</div>
-            <div class="brand-sub mono">v{status?.version ?? '0.2.4'}</div>
+            <div class="brand-sub mono">v{status?.version ?? '0.3.4'}</div>
           </div>
         {/if}
       </div>
