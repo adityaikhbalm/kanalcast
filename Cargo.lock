@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-cli"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2522,7 +2522,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-core"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-desktop"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "chrono",
  "kanalcast-core",

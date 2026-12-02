@@ -4,8 +4,8 @@ use super::montage::{
     refine_segment_with_pauses, snap_sec_range_to_utterances, TranscriptUtterance,
 };
 use super::packaging::{
-    build_chapters_block, format_youtube_timestamp, score_title, suggest_clips,
-    trim_youtube_tags, truncate_on_word_boundary, youtube_tags_char_count,
+    build_chapters_block, format_youtube_timestamp, is_generic_filename_label, score_title,
+    suggest_clips, trim_youtube_tags, truncate_on_word_boundary, youtube_tags_char_count,
 };
 use crate::config::AppConfig;
 use crate::error::Result;
@@ -659,8 +659,8 @@ fn clean_offline_chapter_title(raw: &str, fallback_title: &str) -> String {
         .split(['.', '?', '!', '\n', ';'])
         .next()
         .unwrap_or(raw)
-        .replace(" — ", ", ")
-        .replace('—', "-")
+        .replace(" \u{2014} ", ", ")
+        .replace('\u{2014}', "-")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
@@ -790,8 +790,8 @@ pub(super) fn sanitize_chapters(raw_items: &[serde_json::Value], total_dur: f64)
             .as_str()
             .unwrap_or("")
             .trim()
-            .replace(" — ", ", ")
-            .replace('—', "-")
+            .replace(" \u{2014} ", ", ")
+            .replace('\u{2014}', "-")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -890,21 +890,26 @@ pub async fn detect_chapters_from_srt(
     }
 
     let lang_hint = if is_en {
-        "Write chapter titles in concise, natural English (2-6 words each, never use em-dash '—')."
+        "Write chapter titles in crisp, natural English (2-6 words each, grounded strictly in the spoken transcript, zero buzzwords, never use em dash)."
     } else {
-        "Tulis judul bab dalam Bahasa Indonesia alami singkat (2-6 kata, jangan pernah pakai tanda em-dash '—')."
+        "Tulis judul bab dalam Bahasa Indonesia alami singkat (2-6 kata, berdasarkan isi pembicaraan di transkrip, tanpa buzzword klise, jangan pakai em dash)."
+    };
+    let file_note = if is_generic_filename_label(&project.name) {
+        "(generic filename, ignore completely)".to_string()
+    } else {
+        project.name.clone()
     };
     let prompt = format!(
-        "You are an expert YouTube video editor creating clickable YouTube chapters.\n\
-         Video topic: {}\n\
+        "You are an expert YouTube video editor creating topic chapters directly from a spoken video transcript.\n\
+         File/project label (LOW PRIORITY reference only; derive chapters strictly from what is spoken in the transcript): {file_note}\n\
          Total duration: {:.1} seconds.\n\
          {lang_hint}\n\
          Timestamped transcript:\n{sampled}\n\n\
-         Segment the entire video into 3 to 8 clear topic chapters covering 00:00 through the conclusion.\n\
+         Segment the entire video into 3 to 8 concrete topic chapters covering 00:00 through the conclusion.\n\
          Rules: first chapter MUST start at start_sec: 0, timestamps must increase monotonically, and each chapter must be at least 15 seconds apart.\n\
          Return STRICT JSON ONLY:\n\
-         {{\"chapters\": [{{\"start_sec\": 0, \"title\": \"Opening Hook\"}}]}}",
-        project.name, total_dur
+         {{\"chapters\": [{{\"start_sec\": 0, \"title\": \"Opening Context\"}}]}}",
+        total_dur
     );
 
     let min_chaps = if total_dur >= 45.0 { 3 } else { 2 };
@@ -929,12 +934,11 @@ pub async fn detect_chapters_from_srt(
     }
 }
 
-/// Optional LLM packaging enhancer (Gemini / OpenAI / OpenAI-Compatible / Anthropic).
-pub async fn enhance_seo_with_llm(
+pub(super) fn build_seo_enhance_prompt(
     project: &ProjectImport,
     base: &SeoPackage,
     cfg: &AppConfig,
-) -> Result<SeoPackage> {
+) -> (String, f64, bool) {
     let style_block = if cfg.brand_ai_instructions.trim().is_empty() {
         String::new()
     } else {
@@ -953,20 +957,22 @@ pub async fn enhance_seo_with_llm(
         .or_else(|| project.chapters.last().map(|c| c.end_sec))
         .unwrap_or(60.0);
     let is_en = resolve_content_is_english(cfg);
-    let sampled_srt = build_sampled_srt_for_llm(&base.srt_subtitles, 12_000);
+    let sampled_srt = build_sampled_srt_for_llm(&base.srt_subtitles, 14_000);
     let transcript_block = if !sampled_srt.is_empty() {
-        format!("Timestamped transcript:\n{sampled_srt}")
-    } else {
+        format!("PRIMARY SOURCE OF TRUTH - Timestamped Spoken Transcript:\n{sampled_srt}")
+    } else if !project.narration_text.trim().is_empty() {
         format!(
-            "Narration excerpt: {}",
-            project.narration_text.chars().take(6000).collect::<String>()
+            "PRIMARY SOURCE OF TRUTH - Spoken Narration Transcript:\n{}",
+            project.narration_text.chars().take(8000).collect::<String>()
         )
+    } else {
+        "No transcript available yet; rely cautiously on existing chapter markers without inventing details.".into()
     };
 
-    let needs_chapters = project.chapters.len() <= 1 && !sampled_srt.is_empty() && total_dur >= 35.0;
-    let chapters_instruction = if needs_chapters {
+    let can_refine_chapters = !sampled_srt.is_empty() && total_dur >= 35.0;
+    let chapters_instruction = if can_refine_chapters {
         format!(
-            "Existing chapters only contain a single placeholder. Derive 3 to 8 accurate YouTube chapters across the full {:.0}s timeline from the [MM:SS] transcript above, put them in JSON `chapters`: [{{\"start_sec\": 0, \"title\": \"...\"}}], AND list those exact `MM:SS Title` lines inside `youtube_description`.",
+            "CHAPTERS: Derive 3 to 8 concrete YouTube chapters covering 0..{:.0}s directly from the [MM:SS] spoken transcript (never copy a raw filename). Return them in JSON `chapters`: [{{\"start_sec\": 0, \"title\": \"...\"}}] AND list those exact `MM:SS Title` lines inside `youtube_description`.",
             total_dur
         )
     } else {
@@ -976,41 +982,65 @@ pub async fn enhance_seo_with_llm(
         )
     };
     let lang_rule = if is_en {
-        "Write all titles, descriptions, tags, captions, and Threads copy in natural English (never use em-dash '—')."
+        "Write all titles, descriptions, chapters, tags, Shorts copy, captions, and Threads copy in crisp, natural human English (never use em dash)."
     } else {
-        "Tulis semua judul, deskripsi, tag, caption, dan Threads dalam Bahasa Indonesia alami (jangan pernah pakai em-dash '—')."
+        "Tulis semua judul, deskripsi, daftar bab, tag, teks Shorts, caption, dan Threads dalam Bahasa Indonesia alami seperti kreator manusia (jangan pernah pakai em dash)."
+    };
+
+    let filename_ref = if is_generic_filename_label(&project.name) {
+        format!("{} (generic camera/draft filename - DO NOT copy into titles or tags)", project.name)
+    } else {
+        project.name.clone()
     };
 
     let prompt = format!(
-        "You are an expert YouTube & short-form content strategist.\n\
-        Topic: {}\n\
-        Total duration: {:.1} seconds.\n\
-        {lang_rule}\n\
-        {transcript_block}\n\
-        {chapters_instruction}{style_block}\n\
-        Return ONLY valid JSON (never use em-dash '—') with keys:\n\
-        - primary_title (string, 42-62 chars, high curiosity without clickbait)\n\
-        - alt_titles (array of 3 strings)\n\
-        - chapters (optional array of {{\"start_sec\": number, \"title\": string}} starting at 0)\n\
-        - youtube_description (string summarizing video value + full timestamped chapters list + hashtags)\n\
-        - youtube_tags (array of 12-18 relevant search tags, total <= 480 chars)\n\
-        - instagram_caption (string <= 1500 chars with 4-5 niche hashtags)\n\
-        - tiktok_caption (string <= 300 chars with strong SEO hook + 4 hashtags)\n\
-        - facebook_caption (string with discussion question)\n\
-        - threads_post (string <= 480 chars conversational insight + 1 open question, no em-dash)",
-        project.name,
+        "You are an experienced human YouTube & short-form editor writing metadata strictly from the spoken video content.\n\n\
+         {transcript_block}\n\n\
+         Source filename/project label (LOW PRIORITY reference only; ignore completely if generic or different from what speakers actually discuss): {filename_ref}\n\
+         Total duration: {:.1} seconds.\n\
+         {lang_rule}{style_block}\n\
+         STRICT ANTI-SLOP & GROUNDING RULES:\n\
+         - Ground EVERY title, description, chapter, tag, Shorts title/description, and caption ONLY in real topics, arguments, examples, and facts spoken in the transcript above. NEVER invent stats, claims, or topics.\n\
+         - NEVER mirror the raw filename if better specific angles exist inside the spoken audio.\n\
+         - FORBIDDEN AI SLOP PHRASES: \"Pembahasan Lengkap\", \"Bedah Tuntas\", \"Di era digital\", \"Mari kita selami\", \"Rahasia di balik\", \"Kunci sukses\", \"Simak sampai habis\", \"Bagian mana yang paling relevan\", \"Everything You Need to Know\", \"Full Breakdown\", \"In today's fast-paced world\", \"Let's dive in\", \"Unlock\", \"Elevate\", \"Game-changer\", \"Delve\".\n\
+         - Keep hooks sharp, concrete, and conversational; avoid filler fluff, excessive emojis, and em dashes.\n\n\
+         {chapters_instruction}\n\n\
+         Return ONLY valid JSON with keys:\n\
+         - primary_title (string, 40-62 chars, specific curiosity hook grounded in transcript)\n\
+         - alt_titles (array of 3 genuinely different title angles)\n\
+         - chapters (optional array of {{\"start_sec\": number, \"title\": string}} starting at 0)\n\
+         - youtube_description (string: 2-3 tight summary sentences referencing real transcript takeaways + chapters list + 3 relevant hashtags)\n\
+         - youtube_tags (array of 12-18 concrete search tags from spoken topics, total <= 480 chars)\n\
+         - shorts_title (string <= 75 chars, punchy vertical hook distinct from primary_title)\n\
+         - shorts_description (string, 1-3 direct sentences + #Shorts + 3 niche hashtags)\n\
+         - instagram_caption (string <= 1400 chars, value takeaway + natural question + 4-5 hashtags)\n\
+         - tiktok_caption (string <= 280 chars, direct hook + 4 hashtags)\n\
+         - facebook_caption (string, brief insight + grounded discussion prompt)\n\
+         - threads_post (string <= 480 chars, human conversational insight + 1 specific question, no em dash)",
         total_dur,
     );
+
+    (prompt, total_dur, can_refine_chapters)
+}
+
+/// Optional LLM packaging enhancer (Gemini / OpenAI / OpenAI-Compatible / Anthropic).
+pub async fn enhance_seo_with_llm(
+    project: &ProjectImport,
+    base: &SeoPackage,
+    cfg: &AppConfig,
+) -> Result<SeoPackage> {
+    let is_en = resolve_content_is_english(cfg);
+    let (prompt, total_dur, can_refine_chapters) = build_seo_enhance_prompt(project, base, cfg);
 
     let raw_text = call_configured_llm(cfg, &prompt, true).await?;
     let cleaned = extract_json_object(&raw_text);
     let parsed: serde_json::Value = serde_json::from_str(cleaned)?;
 
-    let sanitize = |s: &str| s.trim().replace(" — ", ", ").replace('—', ", ");
+    let sanitize = |s: &str| s.trim().replace(" \u{2014} ", ", ").replace('\u{2014}', ", ");
 
     let mut out = base.clone();
     let mut final_chapters = project.chapters.clone();
-    if needs_chapters {
+    if can_refine_chapters {
         let mut parsed_chaps = parsed["chapters"]
             .as_array()
             .map(|arr| sanitize_chapters(arr, total_dur))
@@ -1018,7 +1048,7 @@ pub async fn enhance_seo_with_llm(
         if parsed_chaps.len() >= 2 {
             populate_chapter_excerpts(&mut parsed_chaps, &base.srt_subtitles);
             final_chapters = parsed_chaps;
-        } else {
+        } else if final_chapters.len() <= 1 {
             let offline = detect_chapters_from_srt_offline(&base.srt_subtitles, total_dur, is_en);
             if offline.len() >= 2 {
                 final_chapters = offline;
@@ -1080,6 +1110,18 @@ pub async fn enhance_seo_with_llm(
         if !tags.is_empty() {
             out.youtube_tags = trim_youtube_tags(tags);
             out.youtube_tags_char_count = youtube_tags_char_count(&out.youtube_tags);
+        }
+    }
+    if let Some(st) = parsed["shorts_title"].as_str() {
+        let clean = sanitize(st);
+        if !clean.is_empty() {
+            out.shorts_title = Some(clean);
+        }
+    }
+    if let Some(sd) = parsed["shorts_description"].as_str() {
+        let clean = sanitize(sd);
+        if !clean.is_empty() {
+            out.shorts_description = Some(clean);
         }
     }
     if let Some(c) = parsed["instagram_caption"].as_str() {

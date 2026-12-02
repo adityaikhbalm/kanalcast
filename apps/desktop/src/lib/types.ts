@@ -327,6 +327,8 @@ export interface SeoPackage {
   hashtags: string[];
   srt_subtitles: string;
   chapters?: ChapterMarker[] | null;
+  shorts_title?: string | null;
+  shorts_description?: string | null;
 }
 
 export type StudioTarget =

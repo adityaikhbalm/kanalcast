@@ -39,11 +39,16 @@
     buildClipExclusionList,
     buildMontageExclusionList,
     buildStudioDirtyFingerprint,
+    createManualClipPreset,
+    createManualMontagePlan,
     mergeVariationClips,
     mergeVariationMontages,
     mutateMontageSegments,
     removeClipPreset,
     removeMontagePlan,
+    syncMontagePlanSegments,
+    updateClipPreset,
+    updateMontagePlanMeta,
   } from '../studioReducer';
   import {
     computeMontageDurationSec,
@@ -1196,12 +1201,16 @@
     ytTitle = pkg.primary_title;
     ytDescription = pkg.youtube_description;
     ytTagsText = pkg.youtube_tags.join(', ');
-    shortsTitle = pkg.primary_title.includes('#Shorts')
-      ? pkg.primary_title.slice(0, 100)
-      : `${pkg.primary_title.slice(0, 91)} #Shorts`;
-    shortsDescription = pkg.instagram_caption.includes('#Shorts')
-      ? pkg.instagram_caption
-      : `${pkg.instagram_caption}\n\n#Shorts`;
+    shortsTitle = pkg.shorts_title?.trim()
+      ? pkg.shorts_title.trim().slice(0, 100)
+      : pkg.primary_title.includes('#Shorts')
+        ? pkg.primary_title.slice(0, 100)
+        : `${pkg.primary_title.slice(0, 91)} #Shorts`;
+    shortsDescription = pkg.shorts_description?.trim()
+      ? pkg.shorts_description.trim()
+      : pkg.instagram_caption.includes('#Shorts')
+        ? pkg.instagram_caption
+        : `${pkg.instagram_caption}\n\n#Shorts`;
     shortsTagsText = pkg.youtube_tags.join(', ');
     igCaption = pkg.instagram_caption;
     ttCaption = pkg.tiktok_caption;
@@ -1509,19 +1518,138 @@
       role: `${i18n.t.studio.montageCustomRole} ${montageSegments.length + 1}`,
       note: `${formatDuration(clipStart)} - ${formatDuration(clipEnd)}`,
     };
-    montageSegments = mutateMontageSegments(montageSegments, { type: 'add', segment: nextSeg });
-    if (!selectedMontageId) selectedMontageId = 'montage-custom';
+    const nextSegs = mutateMontageSegments(montageSegments, { type: 'add', segment: nextSeg });
+    montageSegments = nextSegs;
+    if (!selectedMontageId || !montagePlans.some((p) => p.id === selectedMontageId)) {
+      const res = createManualMontagePlan(
+        montagePlans,
+        `${i18n.t.studio.montageNewPlanPrefix} ${montagePlans.length + 1}`,
+        nextSegs,
+        montageTransition,
+      );
+      montagePlans = res.plans;
+      selectedMontageId = res.created.id;
+    } else {
+      montagePlans = syncMontagePlanSegments(
+        montagePlans,
+        selectedMontageId,
+        nextSegs,
+        montageTransition,
+      );
+    }
   }
 
   function moveMontageSegment(index: number, delta: number) {
-    montageSegments = mutateMontageSegments(
+    const nextSegs = mutateMontageSegments(
       montageSegments,
       delta < 0 ? { type: 'moveUp', index } : { type: 'moveDown', index },
+    );
+    montageSegments = nextSegs;
+    montagePlans = syncMontagePlanSegments(
+      montagePlans,
+      selectedMontageId,
+      nextSegs,
+      montageTransition,
     );
   }
 
   function removeMontageSegment(index: number) {
-    montageSegments = mutateMontageSegments(montageSegments, { type: 'remove', index });
+    const nextSegs = mutateMontageSegments(montageSegments, { type: 'remove', index });
+    montageSegments = nextSegs;
+    montagePlans = syncMontagePlanSegments(
+      montagePlans,
+      selectedMontageId,
+      nextSegs,
+      montageTransition,
+    );
+  }
+
+  function updateMontageSegment(index: number, patch: Partial<MontageSegment>) {
+    const nextSegs = mutateMontageSegments(montageSegments, { type: 'update', index, patch });
+    montageSegments = nextSegs;
+    montagePlans = syncMontagePlanSegments(
+      montagePlans,
+      selectedMontageId,
+      nextSegs,
+      montageTransition,
+    );
+  }
+
+  function handleMontageTransitionChange(nextTransition: 'cut' | 'crossfade') {
+    montageTransition = nextTransition;
+    montagePlans = syncMontagePlanSegments(
+      montagePlans,
+      selectedMontageId,
+      montageSegments,
+      nextTransition,
+    );
+  }
+
+  function createManualMontage() {
+    const initialSegs: MontageSegment[] =
+      clipEnd > clipStart + 0.5
+        ? [
+            {
+              start_sec: Math.round(clipStart * 10) / 10,
+              end_sec: Math.round(clipEnd * 10) / 10,
+              role: `${i18n.t.studio.montageCustomRole} 1`,
+              note: `${formatDuration(clipStart)} - ${formatDuration(clipEnd)}`,
+            },
+          ]
+        : [];
+    const label = `${i18n.t.studio.montageNewPlanPrefix} ${montagePlans.length + 1}`;
+    const res = createManualMontagePlan(montagePlans, label, initialSegs, montageTransition);
+    montagePlans = res.plans;
+    selectMontagePlan(res.created);
+    toast = {
+      kind: 'ok',
+      text: `${i18n.t.studio.montageNewPlanCreatedMsg} ${res.created.label}`,
+    };
+  }
+
+  function updateMontagePlan(
+    id: string,
+    patch: { label?: string; reason?: string; transition?: 'cut' | 'crossfade' },
+  ) {
+    montagePlans = updateMontagePlanMeta(montagePlans, id, patch);
+  }
+
+  function createManualClipFromRange() {
+    if (!project) return;
+    const maxDur = project.probe?.duration_sec ?? Math.max(30, clipEnd);
+    const defaultLabel = `${i18n.t.studio.manualClipDefaultPrefix} ${project.recommended_clips.length + 1}`;
+    const res = createManualClipPreset(
+      project.recommended_clips,
+      clipStart,
+      clipEnd,
+      maxDur,
+      defaultLabel,
+    );
+    if (!res.created) return;
+    project = { ...project, recommended_clips: res.clips };
+    void selectPreset(res.created, false);
+    toast = { kind: 'ok', text: `${i18n.t.studio.manualClipCreatedMsg} ${res.created.label}` };
+  }
+
+  function updateRecommendedClip(
+    id: string,
+    patch: {
+      label?: string;
+      start_sec?: number;
+      end_sec?: number;
+      hook_banner_text?: string | null;
+      reason?: string;
+    },
+  ) {
+    if (!project) return;
+    const maxDur = project.probe?.duration_sec ?? Math.max(30, patch.end_sec ?? clipEnd);
+    const res = updateClipPreset(project.recommended_clips, id, patch, maxDur);
+    if (!res.updated) return;
+    project = { ...project, recommended_clips: res.clips };
+    if (selectedPresetId === id) {
+      void selectPreset(res.updated, false);
+    }
+    toast = { kind: 'ok', text: i18n.t.studio.clipUpdatedMsg };
   }
 
   async function previewMontagePlayback() {
@@ -1905,7 +2033,11 @@
   }
 
   async function runWhisperTranscribe() {
-    const src = project?.master_video_path ?? project?.share_video_path;
+    if (!project) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoProject };
+      return;
+    }
+    const src = project.master_video_path ?? project.share_video_path;
     if (!src) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
       return;
@@ -1914,30 +2046,46 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetProjectId = project.id;
     busyAction = 'whisper';
     busyMessage = i18n.t.studio.busyWhisper;
     toast = null;
     try {
-      const srtPath = `${project?.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
+      const srtPath = `${project.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
       const tr = await api.transcribeVideoDetailed(src, srtPath);
+      if (!studioMounted || project?.id !== targetProjectId) return;
       wordTimestamps = tr.words;
       if (seo) {
         seo = { ...seo, srt_subtitles: tr.srt };
       }
-      if (project && narrationSource !== 'script_file') {
-        project = { ...project, narration_text: srtToPlainText(tr.srt) };
+      let latestProj = project;
+      if (narrationSource !== 'script_file') {
+        latestProj = { ...latestProj, narration_text: srtToPlainText(tr.srt) };
+        project = latestProj;
         narrationSource = 'whisper_audio';
       }
       ytSrtPath = srtPath;
       let extraChapNote = '';
-      if (project && project.chapters.length <= 1) {
+      if (latestProj.chapters.length <= 1) {
         try {
-          const updated = await detectAndApplyChapters(project, tr.srt, false);
+          const updated = await detectAndApplyChapters(latestProj, tr.srt, false);
+          if (!studioMounted || project?.id !== targetProjectId) return;
+          latestProj = updated;
           if (updated.chapters.length >= 2) {
             extraChapNote = ` · ${updated.chapters.length} ${i18n.t.studio.chaptersWord}`;
           }
         } catch {
           // Chapter auto-detect is non-fatal after Whisper completes
+        }
+      }
+      if (!aiEnhanced) {
+        try {
+          const refreshedSeo = await api.generateSeo(latestProj);
+          if (!studioMounted || project?.id !== targetProjectId) return;
+          refreshedSeo.srt_subtitles = tr.srt;
+          applySeo(refreshedSeo);
+        } catch {
+          // Non-fatal fallback if offline SEO refresh fails
         }
       }
       const wordNote = tr.words.length > 0 ? ` · ${tr.words.length} word-timestamps` : '';
@@ -1946,7 +2094,9 @@
         text: `${i18n.t.studio.whisperSuccess}${wordNote}${extraChapNote} (${srtPath})`,
       };
     } catch (err) {
-      toast = { kind: 'err', text: String(err), showAiLink: true };
+      if (studioMounted && project?.id === targetProjectId) {
+        toast = { kind: 'err', text: String(err), showAiLink: true };
+      }
     } finally {
       busyAction = null;
       busyMessage = null;
@@ -2086,6 +2236,7 @@
       return;
     }
 
+    const targetProjectId = project.id;
     busyAction = 'ai';
     toast = null;
     try {
@@ -2097,6 +2248,7 @@
         busyMessage = i18n.t.studio.busyAutoWhisper;
         const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
         const tr = await api.transcribeVideoDetailed(src, srtPath);
+        if (!studioMounted || project?.id !== targetProjectId) return;
         wordTimestamps = tr.words;
         ytSrtPath = srtPath;
         currentSeo = { ...currentSeo, srt_subtitles: tr.srt };
@@ -2108,6 +2260,7 @@
 
       busyMessage = i18n.t.studio.busyAi;
       const enhanced = await api.enhanceSeoAi(currentProject, currentSeo);
+      if (!studioMounted || project?.id !== targetProjectId) return;
       if (enhanced.chapters && enhanced.chapters.length >= 2) {
         project = { ...currentProject, chapters: enhanced.chapters };
       }
@@ -2115,7 +2268,9 @@
       aiEnhanced = true;
       toast = { kind: 'ok', text: i18n.t.studio.aiSuccess };
     } catch (err) {
-      toast = { kind: 'err', text: String(err), showAiLink: true };
+      if (studioMounted && project?.id === targetProjectId) {
+        toast = { kind: 'err', text: String(err), showAiLink: true };
+      }
     } finally {
       busyAction = null;
       busyMessage = null;
@@ -3091,12 +3246,16 @@
               {renderedClips}
               {publishMediaOverrides}
               onRunAiAutoClip={runAiAutoClip}
+              onCreateManualClip={createManualClipFromRange}
+              onUpdatePreset={updateRecommendedClip}
               onDeletePreset={deleteRecommendedClip}
               onClearPresets={clearAllRecommendedClips}
               onRenderAllRecommended={renderAllRecommendedClips}
               onSelectPreset={selectPreset}
               onRenderPreset={renderSpecificPreset}
               onRunAiMontages={runAiHighlightMontages}
+              onCreateManualMontage={createManualMontage}
+              onUpdateMontagePlan={updateMontagePlan}
               onDeleteMontagePlan={deleteMontagePlan}
               onClearMontages={clearAllMontagePlans}
               onAddCurrentRangeToMontage={addCurrentRangeToMontage}
@@ -3106,7 +3265,9 @@
                 videoPreviewRef?.playSegment(startSec, endSec);
               }}
               onMoveMontageSegment={moveMontageSegment}
+              onUpdateMontageSegment={updateMontageSegment}
               onRemoveMontageSegment={removeMontageSegment}
+              onMontageTransitionChange={handleMontageTransitionChange}
               onPreviewMontagePlayback={previewMontagePlayback}
               onRenderHighlightMontage={renderHighlightMontage}
               onOpenRenderedFolder={openRenderedFolder}

@@ -123,9 +123,23 @@ export function mutateMontageSegments(
     }
     case 'update': {
       if (action.index < 0 || action.index >= segments.length) return segments;
-      return segments.map((seg, idx) =>
-        idx === action.index ? { ...seg, ...action.patch } : seg,
-      );
+      return segments.map((seg, idx) => {
+        if (idx !== action.index) return seg;
+        const merged = { ...seg, ...action.patch };
+        if (
+          !Number.isFinite(merged.start_sec) ||
+          !Number.isFinite(merged.end_sec) ||
+          merged.start_sec < 0 ||
+          merged.end_sec <= merged.start_sec + 0.5
+        ) {
+          return seg;
+        }
+        return {
+          ...merged,
+          start_sec: roundTenth(merged.start_sec),
+          end_sec: roundTenth(merged.end_sec),
+        };
+      });
     }
     case 'replace':
       return action.segments.map((s) => ({ ...s }));
@@ -420,4 +434,146 @@ export function removeMontagePlan(
       ? (nextPlans[Math.min(idx, nextPlans.length - 1)] ?? null)
       : (nextPlans.find((p) => p.id === selectedMontageId) ?? null);
   return { plans: nextPlans, removed, nextSelected };
+}
+
+export function createManualClipPreset(
+  existing: ClipPreset[],
+  startSec: number,
+  endSec: number,
+  maxDurationSec: number,
+  defaultLabel: string,
+): { clips: ClipPreset[]; created: ClipPreset | null } {
+  const range = clampClipRange(startSec, endSec, maxDurationSec);
+  if (range.endSec <= range.startSec + 0.5) {
+    return { clips: existing, created: null };
+  }
+  const usedIds = new Set(existing.map((c) => c.id));
+  const nextNum = existing.length + 1;
+  const id = makeUniqueId(`custom-clip-${nextNum}`, usedIds, 'custom-clip');
+  const created: ClipPreset = {
+    id,
+    label: defaultLabel.trim() || `Custom Clip ${nextNum}`,
+    start_sec: range.startSec,
+    end_sec: range.endSec,
+    crop_mode: 'pad_blur',
+    crop_x_offset: 0,
+    burn_subtitles: true,
+    target_lufs: -14,
+    reason: 'Manual user clip',
+    auto_track_face: false,
+    karaoke_subtitles: true,
+    subtitle_style: 'cobalt',
+  };
+  return {
+    clips: [...existing, created],
+    created,
+  };
+}
+
+export function updateClipPreset(
+  clips: ClipPreset[],
+  id: string,
+  patch: {
+    label?: string;
+    start_sec?: number;
+    end_sec?: number;
+    hook_banner_text?: string | null;
+    reason?: string;
+  },
+  maxDurationSec: number,
+): { clips: ClipPreset[]; updated: ClipPreset | null } {
+  let updated: ClipPreset | null = null;
+  const nextClips = clips.map((clip) => {
+    if (clip.id !== id) return clip;
+    const clamped = clampClipRange(
+      patch.start_sec ?? clip.start_sec,
+      patch.end_sec ?? clip.end_sec,
+      maxDurationSec,
+    );
+    updated = {
+      ...clip,
+      label: patch.label !== undefined ? patch.label.trim() || clip.label : clip.label,
+      start_sec: clamped.startSec,
+      end_sec: clamped.endSec,
+      reason: patch.reason !== undefined ? patch.reason.trim() : clip.reason,
+      hook_banner_text:
+        patch.hook_banner_text !== undefined
+          ? patch.hook_banner_text?.trim() || null
+          : clip.hook_banner_text,
+    };
+    return updated;
+  });
+  return { clips: nextClips, updated };
+}
+
+export function createManualMontagePlan(
+  existing: MontagePlan[],
+  label: string,
+  initialSegments: MontageSegment[],
+  transition: 'cut' | 'crossfade',
+): { plans: MontagePlan[]; created: MontagePlan } {
+  const usedIds = new Set(existing.map((p) => p.id));
+  const nextNum = existing.length + 1;
+  const id = makeUniqueId(`montage-custom-${nextNum}`, usedIds, 'montage-custom');
+  const cleanSegs = initialSegments
+    .filter(
+      (s) =>
+        Number.isFinite(s.start_sec) &&
+        Number.isFinite(s.end_sec) &&
+        s.start_sec >= 0 &&
+        s.end_sec > s.start_sec + 0.5,
+    )
+    .map((s) => ({
+      ...s,
+      start_sec: roundTenth(s.start_sec),
+      end_sec: roundTenth(s.end_sec),
+    }));
+  const created: MontagePlan = {
+    id,
+    label: label.trim() || `Custom Montage ${nextNum}`,
+    reason: 'Manual montage plan',
+    score: null,
+    transition,
+    segments: cleanSegs,
+  };
+  return {
+    plans: [...existing, created],
+    created,
+  };
+}
+
+export function updateMontagePlanMeta(
+  plans: MontagePlan[],
+  id: string,
+  patch: { label?: string; reason?: string; transition?: 'cut' | 'crossfade' },
+): MontagePlan[] {
+  return plans.map((plan) => {
+    if (plan.id !== id) return plan;
+    return {
+      ...plan,
+      label: patch.label !== undefined ? patch.label.trim() || plan.label : plan.label,
+      reason: patch.reason !== undefined ? patch.reason.trim() : plan.reason,
+      transition: patch.transition ?? plan.transition,
+    };
+  });
+}
+
+export function syncMontagePlanSegments(
+  plans: MontagePlan[],
+  activePlanId: string | null,
+  segments: MontageSegment[],
+  transition: 'cut' | 'crossfade',
+): MontagePlan[] {
+  if (!activePlanId) return plans;
+  let changed = false;
+  const next = plans.map((plan) => {
+    if (plan.id !== activePlanId) return plan;
+    changed = true;
+    return {
+      ...plan,
+      transition,
+      segments: segments.map((s) => ({ ...s })),
+    };
+  });
+  return changed ? next : plans;
 }

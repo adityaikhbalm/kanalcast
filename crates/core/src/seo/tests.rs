@@ -1,4 +1,7 @@
-    use super::ai_analysis::{clips_overlap_heavily, resolve_content_is_english, sanitize_chapters};
+    use super::ai_analysis::{
+        build_seo_enhance_prompt, clips_overlap_heavily, resolve_content_is_english,
+        sanitize_chapters,
+    };
     use super::montage::{
         montage_plan_overlaps_excluded, resolve_llm_montages_json, segment_overlaps_excluded_range,
     };
@@ -648,4 +651,98 @@ Ini jawabannya.
             ],
         }];
         assert!(!montage_plan_overlaps_excluded(&plan, &distinct));
+    }
+
+    #[test]
+    fn offline_seo_derives_title_and_tags_from_transcript_instead_of_generic_filename() {
+        let proj = ProjectImport {
+            id: "test-offline-seo".into(),
+            name: "VID_20260412_final_v2".into(),
+            root_dir: ".".into(),
+            master_video_path: None,
+            share_video_path: None,
+            narration_text: "Halo semuanya. Minum kopi tepat setelah bangun tidur bikin kafein kalah saing. Adenosin pada otak baru siap menerima kafein 90 menit kemudian."
+                .into(),
+            chapters: vec![],
+            recommended_clips: vec![],
+            probe: None,
+            created_at: Utc::now(),
+        };
+        let cfg = crate::config::AppConfig::default();
+        let pkg = generate_seo_package(&proj, &cfg);
+        let lower_title = pkg.primary_title.to_ascii_lowercase();
+        assert!(!lower_title.contains("vid_20260412"));
+        assert!(!lower_title.contains("pembahasan lengkap"));
+        assert!(!lower_title.contains("bedah tuntas"));
+        assert!(
+            lower_title.contains("kafein") || lower_title.contains("kopi"),
+            "expected transcript-derived title, got: {}",
+            pkg.primary_title
+        );
+        assert!(!pkg.youtube_tags.iter().any(|t| t.contains("efek vid") || t.contains("fakta vid")));
+        assert!(pkg.youtube_tags.iter().any(|t| t == "kafein" || t == "kopi"));
+
+        let en_cfg = crate::config::AppConfig {
+            default_language: "en".into(),
+            ui_language: "en".into(),
+            ..Default::default()
+        };
+        let en_pkg = generate_seo_package(&proj, &en_cfg);
+        assert!(!en_pkg.threads_post.contains("Pernah mengalami"));
+    }
+
+    #[test]
+    fn title_linter_penalizes_ai_slop_templates() {
+        let slop = score_title("Bedah Tuntas Cara Kerja Mesin Jet dari Awal sampai Akhir");
+        let crisp = score_title("Kenapa Mesin Jet Bisa Mendorong Pesawat 900 Km/Jam?");
+        assert!(slop.score < crisp.score);
+        assert!(!slop.warnings.is_empty());
+    }
+
+    #[test]
+    fn seo_llm_prompt_prioritizes_transcript_and_includes_anti_slop_rules() {
+        let mut srt = String::new();
+        for i in 0..8usize {
+            let s = i * 8;
+            srt.push_str(&format!(
+                "{}\n{} --> {}\nMenjelaskan cara turbin kompresor mesin jet bekerja pada menit {i}.\n\n",
+                i + 1,
+                format_srt_time(s as f64),
+                format_srt_time((s + 7) as f64),
+            ));
+        }
+        let proj = ProjectImport {
+            id: "test-prompt".into(),
+            name: "screen_recording_01_fix".into(),
+            root_dir: ".".into(),
+            master_video_path: None,
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters: vec![],
+            recommended_clips: vec![],
+            probe: Some(crate::models::VideoProbe {
+                path: "x.mp4".into(),
+                width: 1920,
+                height: 1080,
+                duration_sec: 70.0,
+                fps: 30.0,
+                video_codec: "h264".into(),
+                audio_codec: Some("aac".into()),
+                size_bytes: 1000,
+                bitrate_kbps: 2000,
+            }),
+            created_at: Utc::now(),
+        };
+        let cfg = crate::config::AppConfig::default();
+        let mut base = generate_seo_package(&proj, &cfg);
+        base.srt_subtitles = srt;
+
+        let (prompt, _, can_refine_chaps) = build_seo_enhance_prompt(&proj, &base, &cfg);
+        assert!(can_refine_chaps);
+        assert!(prompt.contains("PRIMARY SOURCE OF TRUTH"));
+        assert!(prompt.contains("LOW PRIORITY reference only"));
+        assert!(prompt.contains("STRICT ANTI-SLOP"));
+        assert!(prompt.contains("shorts_title"));
+        assert!(prompt.contains("shorts_description"));
+        assert!(prompt.contains("turbin kompresor"));
     }
