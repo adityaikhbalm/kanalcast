@@ -1,4 +1,4 @@
-use super::studio::{scan_project_audio_envelope, scan_project_audio_peaks};
+use super::studio::scan_project_audio_envelope;
 use crate::security::{map_err, validate_allowed_extension, validate_local_ipc_path};
 use kanalcast_core::config::{AppConfig, SecretStore};
 use kanalcast_core::media::MediaEngine;
@@ -7,7 +7,7 @@ use kanalcast_core::models::{
     TitleScore, TranscriptResult, WordTimestamp,
 };
 use kanalcast_core::seo::{
-    detect_ai_highlight_montages_detailed, detect_ai_viral_clips_with_peaks,
+    detect_ai_highlight_montages_detailed, detect_ai_viral_clips_detailed,
     detect_chapters_from_srt, enhance_seo_with_llm, fetch_available_models, generate_seo_package,
     resolve_openai_models_url, score_title, test_llm_connection, transcribe_video_to_srt,
 };
@@ -195,19 +195,56 @@ pub fn lint_title_cmd(title: String) -> TitleScore {
     score_title(&title)
 }
 
+async fn load_words_for_project_srt(
+    project: &ProjectImport,
+    srt_path: Option<&str>,
+) -> Option<Vec<WordTimestamp>> {
+    let fallback_srt = format!(
+        "{}/kanalcast_exports/subtitles_whisper.srt",
+        if project.root_dir.trim().is_empty() {
+            "."
+        } else {
+            project.root_dir.trim()
+        }
+    );
+    let candidate_srt = srt_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(fallback_srt));
+
+    if validate_local_ipc_path(&candidate_srt, "subtitle", true).is_ok() && candidate_srt.is_file()
+    {
+        tokio::task::spawn_blocking(move || load_words_sidecar(&candidate_srt))
+            .await
+            .unwrap_or(None)
+    } else {
+        None
+    }
+}
+
 #[tauri::command]
 pub async fn detect_ai_viral_clips_cmd(
     project: ProjectImport,
     srt_content: String,
+    srt_path: Option<String>,
 ) -> Result<Vec<ClipPreset>, String> {
     let cfg = tokio::task::spawn_blocking(AppConfig::load)
         .await
         .map_err(map_err)?
         .map_err(map_err)?;
-    let peaks = scan_project_audio_peaks(&project, &cfg).await;
-    detect_ai_viral_clips_with_peaks(&project, &srt_content, &peaks, &cfg)
-        .await
-        .map_err(map_err)
+    let words = load_words_for_project_srt(&project, srt_path.as_deref()).await;
+    let (peaks, silences) = scan_project_audio_envelope(&project, &cfg).await;
+    detect_ai_viral_clips_detailed(
+        &project,
+        &srt_content,
+        words.as_deref(),
+        &peaks,
+        &silences,
+        &cfg,
+    )
+    .await
+    .map_err(map_err)
 }
 
 #[tauri::command]
@@ -220,34 +257,7 @@ pub async fn detect_ai_montages_cmd(
         .await
         .map_err(map_err)?
         .map_err(map_err)?;
-
-    let fallback_srt = format!(
-        "{}/kanalcast_exports/subtitles_whisper.srt",
-        if project.root_dir.trim().is_empty() {
-            "."
-        } else {
-            project.root_dir.trim()
-        }
-    );
-    let candidate_srt = srt_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(fallback_srt));
-
-    let words: Option<Vec<WordTimestamp>> =
-        if validate_local_ipc_path(&candidate_srt, "subtitle", true).is_ok()
-            && candidate_srt.is_file()
-        {
-            let sp = candidate_srt;
-            tokio::task::spawn_blocking(move || load_words_sidecar(&sp))
-                .await
-                .unwrap_or(None)
-        } else {
-            None
-        };
-
+    let words = load_words_for_project_srt(&project, srt_path.as_deref()).await;
     let (peaks, silences) = scan_project_audio_envelope(&project, &cfg).await;
     detect_ai_highlight_montages_detailed(
         &project,

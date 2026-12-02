@@ -1,8 +1,7 @@
 use super::filters::{build_full_filter_graph_with_montage, tail_lines};
 use super::{new_command, reject_unsafe_media_path, validate_local_asset_path, MediaEngine, TempFileGuard};
 use crate::captions::{
-    build_clip_ass, build_clip_ass_for_segments, montage_output_layout, shift_srt_for_segments,
-    shift_srt_with_remapper, AssRenderOptions, TimeRemapper,
+    build_clip_ass, build_clip_ass_for_segments, montage_output_layout, AssRenderOptions, TimeRemapper,
 };
 use crate::error::{KanalCastError, Result};
 use crate::http::kanalcast_temp_dir;
@@ -13,6 +12,7 @@ use crate::whisper::load_words_sidecar;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 impl MediaEngine {
@@ -34,14 +34,6 @@ impl MediaEngine {
         )
     }
 
-    /// Full studio 1080x1920 9:16 vertical clip renderer supporting:
-    /// - 5 layouts (`Crop` / Auto-Track, `PadBlur`, `PadSolid`, `SplitTopFace`, `SplitTopScreen`)
-    /// - Jump-Cut Silence Removal (`silencedetect` + synchronized subtitle/tracker remapping)
-    /// - Word-level karaoke `.ASS` captions, 3s Hook Title Banner, and Closing Outro CTA
-    /// - Studio Voice Cleanup (`highpass` + `afftdn` + `acompressor`) & BGM Auto-Ducking (`sidechaincompress`)
-    /// - Safe-zone PNG Watermark & Thin Top Retention Progress Bar
-    /// - 30/60fps & Hardware GPU encoding (`NVENC`/`QSV`/`AMF`) with automatic `libx264` fallback
-    /// - Real-time FFmpeg `-progress pipe:1` streaming callbacks
     pub fn render_vertical_clip_with_progress<F>(
         &self,
         input_path: &Path,
@@ -49,6 +41,32 @@ impl MediaEngine {
         preset: &ClipPreset,
         subtitle_srt_path: Option<&Path>,
         explicit_words: Option<&[WordTimestamp]>,
+        on_progress: F,
+    ) -> Result<ClipResult>
+    where
+        F: FnMut(RenderProgressEvent),
+    {
+        self.render_vertical_clip_with_cancel(
+            input_path,
+            output_path,
+            preset,
+            subtitle_srt_path,
+            explicit_words,
+            None,
+            on_progress,
+        )
+    }
+
+    /// Full studio 1080x1920 9:16 vertical clip renderer supporting optional cancellation via `AtomicBool`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_vertical_clip_with_cancel<F>(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        preset: &ClipPreset,
+        subtitle_srt_path: Option<&Path>,
+        explicit_words: Option<&[WordTimestamp]>,
+        cancel_flag: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> Result<ClipResult>
     where
@@ -76,6 +94,14 @@ impl MediaEngine {
             ));
         }
         let has_source_audio = probe.audio_codec.is_some();
+        let (clip_start, clip_end) = if probe.duration_sec > 0.5 {
+            let max_d = probe.duration_sec;
+            let cs = preset.start_sec.clamp(0.0, (max_d - 0.1).max(0.0));
+            let ce = preset.end_sec.clamp((cs + 0.1).min(max_d), max_d);
+            (cs, ce)
+        } else {
+            (preset.start_sec, preset.end_sec)
+        };
 
         // Validate optional external overlay / BGM paths strictly before building FFmpeg arguments.
         let bgm_path_opt: Option<PathBuf> = preset
@@ -125,7 +151,7 @@ impl MediaEngine {
             let (_, tot) = montage_output_layout(&montage_pairs, montage_fade_sec);
             tot
         } else {
-            preset.end_sec - preset.start_sec
+            (clip_end - clip_start).max(0.1)
         };
 
         on_progress(RenderProgressEvent {
@@ -153,8 +179,8 @@ impl MediaEngine {
             });
             if let Ok((segs, removed)) = self.detect_speech_segments(
                 input_path,
-                preset.start_sec,
-                preset.end_sec,
+                clip_start,
+                clip_end,
                 preset.silence_threshold_db,
                 preset.silence_min_sec,
             ) {
@@ -207,7 +233,7 @@ impl MediaEngine {
             .as_deref()
             .map(|s| !s.trim().is_empty())
             .unwrap_or(false);
-        let want_ass = (preset.burn_subtitles && raw_srt_opt.is_some() && preset.karaoke_subtitles)
+        let want_ass = (preset.burn_subtitles && raw_srt_opt.is_some())
             || has_hook
             || has_outro;
 
@@ -236,8 +262,8 @@ impl MediaEngine {
                 build_clip_ass(
                     raw_srt_opt.as_deref(),
                     effective_words,
-                    preset.start_sec,
-                    preset.end_sec,
+                    clip_start,
+                    clip_end,
                     remapper_opt.as_ref(),
                     &ass_opts,
                 )
@@ -248,26 +274,6 @@ impl MediaEngine {
             karaoke_burned = preset.burn_subtitles && raw_srt_opt.is_some() && preset.karaoke_subtitles;
             word_level_synced = used_words;
             Some((tmp, true))
-        } else if let Some(ref raw_srt) = raw_srt_opt {
-            let shifted = if is_montage {
-                shift_srt_for_segments(raw_srt, &montage_pairs, montage_fade_sec)
-            } else {
-                shift_srt_with_remapper(
-                    raw_srt,
-                    preset.start_sec,
-                    preset.end_sec,
-                    remapper_opt.as_ref(),
-                )
-            };
-            let final_srt = if shifted.trim().is_empty() {
-                raw_srt.clone()
-            } else {
-                shifted
-            };
-            let tmp = kanalcast_temp_dir().join(format!("kanalcast_sub_{}.srt", Uuid::new_v4()));
-            std::fs::write(&tmp, final_srt)?;
-            _srt_guard = Some(TempFileGuard(tmp.clone()));
-            Some((tmp, false))
         } else {
             None
         };
@@ -322,7 +328,7 @@ impl MediaEngine {
                     stage: "face_track".into(),
                 });
                 let (layout, _) = montage_output_layout(&montage_pairs, montage_fade_sec);
-                let mut combined_kfs = Vec::new();
+                let mut combined_kfs: Vec<FaceTrackKeyframe> = Vec::new();
                 for (seg_idx, &(s, e)) in montage_pairs.iter().enumerate() {
                     if let Ok(res) = analyze_subject_trajectory_with_options(
                         &self.ffmpeg_bin,
@@ -332,10 +338,23 @@ impl MediaEngine {
                         &track_opts,
                     ) {
                         let base_t = layout[seg_idx].0;
+                        let seg_visible_end = if seg_idx + 1 < montage_pairs.len() {
+                            layout[seg_idx + 1].0 - 0.01
+                        } else {
+                            effective_duration
+                        };
                         for (kf_idx, mut kf) in res.keyframes.into_iter().enumerate() {
                             kf.time_sec += base_t;
+                            if kf.time_sec > seg_visible_end {
+                                continue;
+                            }
                             if seg_idx > 0 && kf_idx == 0 {
                                 kf.scene_cut = true;
+                            }
+                            if let Some(last) = combined_kfs.last() {
+                                if kf.time_sec <= last.time_sec {
+                                    kf.time_sec = last.time_sec + 0.01;
+                                }
                             }
                             combined_kfs.push(kf);
                         }
@@ -358,8 +377,8 @@ impl MediaEngine {
                 match analyze_subject_trajectory_with_options(
                     &self.ffmpeg_bin,
                     input_path,
-                    preset.start_sec,
-                    preset.end_sec,
+                    clip_start,
+                    clip_end,
                     &track_opts,
                 ) {
                     Ok(res) if !res.keyframes.is_empty() => {
@@ -418,7 +437,7 @@ impl MediaEngine {
                 .map(|&(s, e)| (s, (e - s).max(0.1)))
                 .collect()
         } else {
-            vec![(preset.start_sec, raw_duration)]
+            vec![(clip_start, raw_duration)]
         };
         let chosen_encoder = self.resolve_encoder_choice(&preset.hw_encoder);
 
@@ -436,11 +455,15 @@ impl MediaEngine {
             target_fps,
             &chosen_encoder,
             &clip_label,
+            cancel_flag,
             &mut on_progress,
         );
 
         if let Err(err) = render_res {
-            if chosen_encoder != "libx264" {
+            let cancelled = cancel_flag
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false);
+            if !cancelled && chosen_encoder != "libx264" {
                 actual_encoder = "libx264".to_string();
                 self.execute_ffmpeg_render(
                     input_path,
@@ -454,6 +477,7 @@ impl MediaEngine {
                     target_fps,
                     "libx264",
                     &clip_label,
+                    cancel_flag,
                     &mut on_progress,
                 )?;
             } else {
@@ -536,11 +560,15 @@ impl MediaEngine {
         target_fps: u32,
         encoder: &str,
         clip_label: &str,
+        cancel_flag: Option<&AtomicBool>,
         on_progress: &mut F,
     ) -> Result<()>
     where
         F: FnMut(RenderProgressEvent),
     {
+        if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(KanalCastError::Validation("Render cancelled by user.".into()));
+        }
         let mut cmd = new_command(&self.ffmpeg_bin);
         cmd.args(["-y", "-nostats", "-progress", "pipe:1"]);
         for &(start_sec, raw_dur) in video_segments {
@@ -654,9 +682,14 @@ impl MediaEngine {
 
         let mut last_pct: u8 = 12;
         let mut cur_speed = String::new();
+        let mut cancelled_during_run = false;
         if let Some(stdout) = child.stdout.take() {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(std::result::Result::ok) {
+                if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                    cancelled_during_run = true;
+                    break;
+                }
                 let trimmed = line.trim();
                 if let Some(val) = trimmed.strip_prefix("speed=") {
                     cur_speed = val.trim().to_string();
@@ -681,12 +714,24 @@ impl MediaEngine {
             }
         }
 
+        if cancelled_during_run
+            || cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stderr_handle.join();
+            let _ = std::fs::remove_file(output_path);
+            return Err(KanalCastError::Validation("Render cancelled by user.".into()));
+        }
+
         let status = child.wait().map_err(|e| {
+            let _ = std::fs::remove_file(output_path);
             KanalCastError::Media(format!("Failed waiting for FFmpeg clip render: {e}"))
         })?;
         let stderr = stderr_handle.join().unwrap_or_default();
 
         if !status.success() {
+            let _ = std::fs::remove_file(output_path);
             return Err(KanalCastError::Media(format!(
                 "FFmpeg clip render ({encoder}) failed:\n{}",
                 tail_lines(&stderr, 20)

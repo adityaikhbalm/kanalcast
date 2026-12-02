@@ -1,3 +1,4 @@
+    use super::ai_analysis::{resolve_content_is_english, sanitize_chapters};
     use super::montage::resolve_llm_montages_json;
     use super::packaging::format_srt_time;
     use super::*;
@@ -333,4 +334,83 @@ Ini jawabannya.
         assert!(resolved[0].segments[0].end_sec >= 4.2);
         assert!(resolved[0].segments[1].start_sec <= 5.0);
         assert!(resolved[0].segments[1].end_sec >= 8.5);
+    }
+
+    #[test]
+    fn content_language_prefers_default_language_over_ui() {
+        let mut cfg = crate::config::AppConfig {
+            default_language: "id".into(),
+            ui_language: "en".into(),
+            ..Default::default()
+        };
+        assert!(!resolve_content_is_english(&cfg));
+
+        cfg.default_language = "en".into();
+        cfg.ui_language = "id".into();
+        assert!(resolve_content_is_english(&cfg));
+
+        cfg.default_language = "auto".into();
+        assert!(!resolve_content_is_english(&cfg));
+        cfg.ui_language = "en".into();
+        assert!(resolve_content_is_english(&cfg));
+    }
+
+    #[test]
+    fn sanitize_chapters_prepends_intro_when_first_chapter_is_late_and_caps_end() {
+        let items = vec![
+            serde_json::json!({ "start_sec": 45.0, "title": "Masalah Utama" }),
+            serde_json::json!({ "start_sec": 95.0, "title": "Studi Kasus" }),
+            serde_json::json!({ "start_sec": 145.0, "title": "Penutup Singkat" }),
+        ];
+        let chaps = sanitize_chapters(&items, 150.0);
+        assert_eq!(chaps[0].start_sec, 0.0);
+        assert_eq!(chaps[0].title, "Intro");
+        assert_eq!(chaps[1].start_sec, 45.0);
+        assert_eq!(chaps[1].title, "Masalah Utama");
+        assert!(chaps.last().unwrap().end_sec <= 150.0);
+    }
+
+    #[tokio::test]
+    async fn offline_viral_clipper_prefers_loudest_audio_peaks() {
+        let proj = ProjectImport {
+            id: "test-peaks".into(),
+            name: "Tes Peaks".into(),
+            root_dir: ".".into(),
+            master_video_path: None,
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters: vec![],
+            recommended_clips: vec![],
+            probe: Some(crate::models::VideoProbe {
+                path: "x.mp4".into(),
+                width: 1920,
+                height: 1080,
+                duration_sec: 300.0,
+                fps: 30.0,
+                video_codec: "h264".into(),
+                audio_codec: Some("aac".into()),
+                size_bytes: 1000,
+                bitrate_kbps: 2000,
+            }),
+            created_at: Utc::now(),
+        };
+        let peaks = vec![
+            AudioPeak { time_sec: 15.0, rms_db: -25.0 },
+            AudioPeak { time_sec: 45.0, rms_db: -24.0 },
+            AudioPeak { time_sec: 75.0, rms_db: -23.0 },
+            AudioPeak { time_sec: 110.0, rms_db: -22.0 },
+            AudioPeak { time_sec: 220.0, rms_db: -4.5 },
+        ];
+        let cfg = crate::config::AppConfig {
+            llm_provider: "none".into(),
+            ..Default::default()
+        };
+        let clips = detect_ai_viral_clips_with_peaks(&proj, "", &peaks, &cfg)
+            .await
+            .unwrap();
+        assert!(
+            clips.iter().any(|c| c.start_sec <= 220.0 && c.end_sec >= 220.0),
+            "expected loudest -4.5 dB peak at 220s to be selected, got {:?}",
+            clips
+        );
     }

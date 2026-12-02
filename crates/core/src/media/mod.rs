@@ -239,8 +239,22 @@ impl MediaEngine {
             .iter()
             .find(|s| s["codec_type"].as_str() == Some("audio"));
 
-        let width = vstream["width"].as_u64().unwrap_or(0) as u32;
-        let height = vstream["height"].as_u64().unwrap_or(0) as u32;
+        let raw_width = vstream["width"].as_u64().unwrap_or(0) as u32;
+        let raw_height = vstream["height"].as_u64().unwrap_or(0) as u32;
+        let rotation = vstream["tags"]["rotate"]
+            .as_str()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .or_else(|| {
+                vstream["side_data_list"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find_map(|item| item["rotation"].as_i64()))
+            })
+            .unwrap_or(0);
+        let (width, height) = if rotation.abs() % 180 == 90 {
+            (raw_height, raw_width)
+        } else {
+            (raw_width, raw_height)
+        };
         let video_codec = vstream["codec_name"]
             .as_str()
             .unwrap_or("unknown")

@@ -1614,7 +1614,7 @@
       }
 
       busyMessage = i18n.t.studio.busyAiClips;
-      const clips = await api.detectAiViralClips(currentProject, currentSrt);
+      const clips = await api.detectAiViralClips(currentProject, currentSrt, ytSrtPath || null);
       project = { ...currentProject, recommended_clips: clips };
       if (clips.length > 0) {
         selectPreset(clips[0], false);

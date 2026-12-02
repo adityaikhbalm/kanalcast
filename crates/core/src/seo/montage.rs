@@ -411,7 +411,7 @@ pub fn sanitize_montage_segments(
 
 /// Adjusts an utterance range `[start_idx..=end_idx]` using adjacent acoustic silence spans
 /// and breath padding (`~100ms` lead-in, `~150ms` decay), strictly avoiding neighboring speech.
-fn refine_segment_with_pauses(
+pub(super) fn refine_segment_with_pauses(
     utterances: &[TranscriptUtterance],
     start_idx: usize,
     end_idx: usize,
@@ -458,7 +458,7 @@ fn refine_segment_with_pauses(
     }
 }
 
-fn parse_utterance_id_val(val: &serde_json::Value) -> Option<usize> {
+pub(super) fn parse_utterance_id_val(val: &serde_json::Value) -> Option<usize> {
     if let Some(n) = val.as_u64() {
         return usize::try_from(n).ok().filter(|&x| x >= 1);
     }
@@ -471,7 +471,7 @@ fn parse_utterance_id_val(val: &serde_json::Value) -> Option<usize> {
     stripped.parse::<usize>().ok().filter(|&x| x >= 1)
 }
 
-fn snap_sec_range_to_utterances(
+pub(super) fn snap_sec_range_to_utterances(
     utterances: &[TranscriptUtterance],
     s: f64,
     e: f64,
@@ -501,7 +501,7 @@ fn snap_sec_range_to_utterances(
     Some((nearest, nearest))
 }
 
-fn complete_utterance_boundaries(
+pub(super) fn complete_utterance_boundaries(
     utterances: &[TranscriptUtterance],
     mut start_idx: usize,
     mut end_idx: usize,

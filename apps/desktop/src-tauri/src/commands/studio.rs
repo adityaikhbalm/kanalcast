@@ -340,13 +340,6 @@ pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>
     .map_err(map_err)?
 }
 
-pub(crate) async fn scan_project_audio_peaks(
-    project: &ProjectImport,
-    cfg: &AppConfig,
-) -> Vec<AudioPeak> {
-    scan_project_audio_envelope(project, cfg).await.0
-}
-
 pub(crate) async fn scan_project_audio_envelope(
     project: &ProjectImport,
     cfg: &AppConfig,

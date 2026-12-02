@@ -1,4 +1,8 @@
 use super::llm::{call_configured_llm, extract_json_object};
+use super::montage::{
+    build_utterances_from_transcript, complete_utterance_boundaries, parse_utterance_id_val,
+    refine_segment_with_pauses, snap_sec_range_to_utterances, TranscriptUtterance,
+};
 use super::packaging::{
     build_chapters_block, format_youtube_timestamp, score_title, suggest_clips,
     trim_youtube_tags, truncate_on_word_boundary, youtube_tags_char_count,
@@ -6,13 +10,23 @@ use super::packaging::{
 use crate::config::AppConfig;
 use crate::error::Result;
 use crate::models::{
-    AudioPeak, ChapterMarker, ClipPreset, ProjectImport, SeoPackage,
+    AudioPeak, ChapterMarker, ClipPreset, ProjectImport, SeoPackage, WordTimestamp,
 };
 
+pub(super) fn resolve_content_is_english(cfg: &AppConfig) -> bool {
+    let dl = cfg.default_language.trim();
+    if dl.eq_ignore_ascii_case("en") {
+        true
+    } else if dl.eq_ignore_ascii_case("id") {
+        false
+    } else {
+        cfg.ui_language.eq_ignore_ascii_case("en")
+    }
+}
+
 /// AI Viral Auto-Clipper: inspects timestamped `.SRT` transcript cues (or chapter excerpts)
-/// across the ENTIRE video using multi-chunk scanning (covering 60+ minute videos/podcasts)
-/// plus optional audio vocal-energy peaks, selecting 3-6 standalone high-retention moments (18s-65s).
-/// Falls back to a transcript hook-density + audio-energy heuristic when no LLM API key is configured.
+/// across the ENTIRE video using overlapping utterance windows plus audio energy peaks & silences,
+/// selecting 3-6 standalone high-retention moments (18s-65s) locked to complete sentences.
 pub async fn detect_ai_viral_clips(
     project: &ProjectImport,
     srt_content: &str,
@@ -21,26 +35,51 @@ pub async fn detect_ai_viral_clips(
     detect_ai_viral_clips_with_peaks(project, srt_content, &[], cfg).await
 }
 
-fn split_transcript_chunks(lines: &[String], max_chars: usize, max_chunks: usize) -> Vec<String> {
-    if lines.is_empty() {
+fn build_overlapping_utterance_chunks(
+    utterances: &[TranscriptUtterance],
+    max_chars: usize,
+    max_chunks: usize,
+    overlap: usize,
+) -> Vec<(f64, f64, String)> {
+    if utterances.is_empty() || max_chars == 0 || max_chunks == 0 {
         return Vec::new();
     }
     let mut chunks = Vec::new();
-    let mut cur = String::new();
-    for line in lines {
-        if !cur.is_empty() && cur.len() + line.len() + 1 > max_chars {
-            chunks.push(std::mem::take(&mut cur));
-            if chunks.len() >= max_chunks {
+    let mut start = 0usize;
+    let n = utterances.len();
+    while start < n && chunks.len() < max_chunks {
+        let mut cur = String::new();
+        let mut end = start;
+        while end < n {
+            let line = format!(
+                "u{} [{:.1}-{:.1}s] {}",
+                utterances[end].id,
+                utterances[end].start_sec,
+                utterances[end].end_sec,
+                utterances[end].text
+            );
+            if !cur.is_empty() && cur.len() + line.len() + 1 > max_chars {
                 break;
             }
+            if !cur.is_empty() {
+                cur.push('\n');
+            }
+            cur.push_str(&line);
+            end += 1;
         }
-        if !cur.is_empty() {
-            cur.push('\n');
+        if end == start {
+            end += 1;
         }
-        cur.push_str(line);
-    }
-    if !cur.is_empty() && chunks.len() < max_chunks {
-        chunks.push(cur);
+        chunks.push((
+            utterances[start].start_sec,
+            utterances[end - 1].end_sec,
+            cur,
+        ));
+        if end >= n {
+            break;
+        }
+        let step = (end - start).saturating_sub(overlap).max(1);
+        start += step;
     }
     chunks
 }
@@ -62,6 +101,18 @@ pub async fn detect_ai_viral_clips_with_peaks(
     audio_peaks: &[AudioPeak],
     cfg: &AppConfig,
 ) -> Result<Vec<ClipPreset>> {
+    detect_ai_viral_clips_detailed(project, srt_content, None, audio_peaks, &[], cfg).await
+}
+
+/// Detailed AI Viral Auto-Clipper with Whisper word timestamps + acoustic pause snapping.
+pub async fn detect_ai_viral_clips_detailed(
+    project: &ProjectImport,
+    srt_content: &str,
+    words: Option<&[WordTimestamp]>,
+    audio_peaks: &[AudioPeak],
+    silence_spans: &[(f64, f64)],
+    cfg: &AppConfig,
+) -> Result<Vec<ClipPreset>> {
     let total_dur = project
         .probe
         .as_ref()
@@ -70,77 +121,98 @@ pub async fn detect_ai_viral_clips_with_peaks(
         .unwrap_or(60.0)
         .max(5.0);
 
-    let cues = crate::captions::parse_srt(srt_content);
+    let utterances = build_utterances_from_transcript(srt_content, words, total_dur);
 
-    let mut transcript_lines = Vec::new();
-    if !cues.is_empty() {
-        for cue in &cues {
-            transcript_lines.push(format!(
-                "[{:.1}s-{:.1}s] {}",
-                cue.start_sec, cue.end_sec, cue.text
-            ));
-        }
+    let chunks: Vec<(f64, f64, String)> = if !utterances.is_empty() {
+        build_overlapping_utterance_chunks(&utterances, 9_500, 10, 2)
     } else {
+        let mut chap_lines = Vec::new();
         for ch in &project.chapters {
             let excerpt = ch.narration_excerpt.as_deref().unwrap_or("");
             if !excerpt.trim().is_empty() || project.chapters.len() > 1 {
-                transcript_lines.push(format!(
+                chap_lines.push(format!(
                     "[{:.1}s-{:.1}s] {}: {}",
                     ch.start_sec, ch.end_sec, ch.title, excerpt
                 ));
             }
         }
-    }
+        if chap_lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![(0.0, total_dur, chap_lines.join("\n"))]
+        }
+    };
 
-    if transcript_lines.is_empty() && audio_peaks.is_empty() {
+    if chunks.is_empty() && audio_peaks.is_empty() {
         return Ok(suggest_clips(&project.chapters, total_dur));
     }
 
-    // Cover up to 6 chunks (~57,000 chars -> 60+ minutes of dialogue) instead of stopping at 11k.
-    let chunks = split_transcript_chunks(&transcript_lines, 9_500, 6);
-    let lang_hint = if cfg.ui_language.eq_ignore_ascii_case("en") {
+    let is_en = resolve_content_is_english(cfg);
+    let lang_hint = if is_en {
         "Write clip labels and reasons in concise English."
     } else {
         "Tulis label klip dan alasan dalam Bahasa Indonesia singkat tanpa em dash."
     };
 
-    let peaks_hint = if audio_peaks.is_empty() {
-        String::new()
-    } else {
-        let stamps: Vec<String> = audio_peaks
-            .iter()
-            .take(12)
-            .map(|p| format!("{:.1}s ({:.1} dB)", p.time_sec, p.rms_db))
-            .collect();
-        format!(
-            "\nHigh-energy audio moments (laughter, vocal emphasis, climax peaks): {}\n",
-            stamps.join(", ")
-        )
-    };
-
     let per_chunk_target = if chunks.len() > 1 { "2 to 3" } else { "3 to 5" };
+    let use_utterance_ids = !utterances.is_empty();
     let mut llm_candidates: Vec<ClipPreset> = Vec::new();
 
-    for (chunk_idx, chunk_text) in chunks.iter().enumerate() {
-        let prompt = format!(
-            "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
-             Video title: {}\n\
-             Total video duration: {:.1} seconds. (Transcript segment {}/{})\n\
-             {lang_hint}{peaks_hint}\n\
-             Timestamped transcript:\n{chunk_text}\n\n\
-             Select {per_chunk_target} standalone high-retention moments (each 18 to 65 seconds long, never exceeding {:.1}s) \
-             that open with a strong curiosity hook or dramatic claim and end on a complete thought.\n\
-             Return STRICT JSON ONLY with this exact schema:\n\
-             {{\"clips\": [{{\"label\": \"Short hook title\", \"start_sec\": 12.5, \"end_sec\": 48.0, \"score\": 91, \"reason\": \"Why viewers stay until the end\"}}]}}",
-            project.name,
-            total_dur,
-            chunk_idx + 1,
-            chunks.len(),
-            total_dur
-        );
+    for (chunk_idx, &(chunk_start, chunk_end, ref chunk_text)) in chunks.iter().enumerate() {
+        let chunk_peaks: Vec<String> = audio_peaks
+            .iter()
+            .filter(|p| p.time_sec >= chunk_start - 2.0 && p.time_sec <= chunk_end + 2.0)
+            .take(8)
+            .map(|p| format!("{:.1}s ({:.1} dB)", p.time_sec, p.rms_db))
+            .collect();
+        let peaks_hint = if chunk_peaks.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nHigh-energy audio moments in this segment: {}\n",
+                chunk_peaks.join(", ")
+            )
+        };
+
+        let prompt = if use_utterance_ids {
+            format!(
+                "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
+                 Video title: {}\n\
+                 Total video duration: {:.1} seconds. (Segment {}/{}: {:.1}s-{:.1}s)\n\
+                 {lang_hint}{peaks_hint}\n\
+                 Indexed spoken utterances (each `uN` is a complete spoken clause/sentence):\n{chunk_text}\n\n\
+                 Select {per_chunk_target} standalone high-retention moments (each ~18 to 65 seconds total).\n\
+                 CRITICAL RULES:\n\
+                 - NEVER invent raw timestamps. Select ONLY exact utterance IDs (`start_id`, `end_id` from the list above).\n\
+                 - Each clip must open with a strong curiosity hook and end cleanly on a complete thought.\n\
+                 Return STRICT JSON ONLY:\n\
+                 {{\"clips\": [{{\"label\": \"Short hook title\", \"start_id\": \"u1\", \"end_id\": \"u6\", \"score\": 91, \"reason\": \"Why viewers stay until the end\"}}]}}",
+                project.name,
+                total_dur,
+                chunk_idx + 1,
+                chunks.len(),
+                chunk_start,
+                chunk_end
+            )
+        } else {
+            format!(
+                "You are an expert short-form viral video editor (YouTube Shorts, TikTok, Instagram Reels).\n\
+                 Video title: {}\n\
+                 Total video duration: {:.1} seconds. (Transcript segment {}/{})\n\
+                 {lang_hint}{peaks_hint}\n\
+                 Timestamped chapters:\n{chunk_text}\n\n\
+                 Select {per_chunk_target} standalone high-retention moments (each 18 to 65 seconds long, never exceeding {:.1}s).\n\
+                 Return STRICT JSON ONLY:\n\
+                 {{\"clips\": [{{\"label\": \"Short hook title\", \"start_sec\": 12.5, \"end_sec\": 48.0, \"score\": 91, \"reason\": \"Why viewers stay until the end\"}}]}}",
+                project.name,
+                total_dur,
+                chunk_idx + 1,
+                chunks.len(),
+                total_dur
+            )
+        };
 
         let Ok(raw) = call_configured_llm(cfg, &prompt, true).await else {
-            // If LLM is unconfigured or fails on the first chunk, break straight to offline heuristic.
             if chunk_idx == 0 {
                 break;
             }
@@ -151,13 +223,57 @@ pub async fn detect_ai_viral_clips_with_peaks(
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
             if let Some(arr) = val["clips"].as_array() {
                 for (idx, item) in arr.iter().enumerate().take(6) {
-                    let s = item["start_sec"].as_f64().unwrap_or(-1.0);
-                    let e = item["end_sec"].as_f64().unwrap_or(-1.0);
-                    if !s.is_finite() || !e.is_finite() || s < 0.0 || e <= s + 5.0 {
+                    let resolved = if use_utterance_ids {
+                        let by_id = parse_utterance_id_val(&item["start_id"]).map(|sid| {
+                            let eid = parse_utterance_id_val(&item["end_id"]).unwrap_or(sid);
+                            (sid.saturating_sub(1), eid.saturating_sub(1))
+                        });
+                        let by_span = by_id.or_else(|| {
+                            let s = item["start_sec"].as_f64()?;
+                            let e = item["end_sec"].as_f64()?;
+                            if !s.is_finite() || !e.is_finite() || e <= s {
+                                return None;
+                            }
+                            snap_sec_range_to_utterances(&utterances, s, e)
+                        });
+                        by_span.and_then(|(si, ei)| {
+                            let (csi, mut cei) = complete_utterance_boundaries(&utterances, si, ei);
+                            while cei + 1 < utterances.len()
+                                && (utterances[cei].end_sec - utterances[csi].start_sec) < 12.0
+                                && (utterances[cei + 1].end_sec - utterances[csi].start_sec) <= 68.0
+                            {
+                                cei += 1;
+                            }
+                            let (csi, cei) = complete_utterance_boundaries(&utterances, csi, cei);
+                            let (rs, re) = refine_segment_with_pauses(
+                                &utterances,
+                                csi,
+                                cei,
+                                silence_spans,
+                                total_dur,
+                            );
+                            let dur = re - rs;
+                            if (10.0..=75.0).contains(&dur) {
+                                Some((rs, re))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        let s = item["start_sec"].as_f64().unwrap_or(-1.0);
+                        let e = item["end_sec"].as_f64().unwrap_or(-1.0);
+                        if s.is_finite() && e.is_finite() && s >= 0.0 && e > s + 8.0 {
+                            let start_c = s.clamp(0.0, (total_dur - 8.0).max(0.0));
+                            let end_c = e.clamp(start_c + 8.0, (start_c + 75.0).min(total_dur));
+                            Some((start_c, end_c))
+                        } else {
+                            None
+                        }
+                    };
+
+                    let Some((start_clamped, end_clamped)) = resolved else {
                         continue;
-                    }
-                    let start_clamped = s.clamp(0.0, (total_dur - 5.0).max(0.0));
-                    let end_clamped = e.clamp(start_clamped + 5.0, total_dur);
+                    };
                     let label = item["label"]
                         .as_str()
                         .map(str::trim)
@@ -182,8 +298,8 @@ pub async fn detect_ai_viral_clips_with_peaks(
                     llm_candidates.push(ClipPreset {
                         id: format!("ai-clip-{}-{}", chunk_idx + 1, idx + 1),
                         label: label.clone(),
-                        start_sec: (start_clamped * 10.0).round() / 10.0,
-                        end_sec: (end_clamped * 10.0).round() / 10.0,
+                        start_sec: (start_clamped * 100.0).round() / 100.0,
+                        end_sec: (end_clamped * 100.0).round() / 100.0,
                         reason,
                         score: Some(boosted_score),
                         hook_banner_text: Some(label),
@@ -212,30 +328,36 @@ pub async fn detect_ai_viral_clips_with_peaks(
         }
     }
 
-    // Smart offline fallback when no LLM API key is configured: score 25-45s cue windows by
-    // hook density + speech cadence + vocal energy peaks across the full video.
-    if !cues.is_empty() {
+    // Smart offline fallback using sentence-aligned utterance windows + pause snapping.
+    if !utterances.is_empty() {
         let mut windows: Vec<(f64, f64, u8, String, bool)> = Vec::new();
         let hook_terms = [
             "?", "ternyata", "rahasia", "kenapa", "mengapa", "bahaya", "fakta", "jangan",
             "kesalahan", "caranya", "tips", "penting", "why", "secret", "mistake", "never",
             "actually", "truth", "how to",
         ];
-        for i in 0..cues.len() {
-            let start = cues[i].start_sec;
-            let mut end = cues[i].end_sec;
-            let mut combined = cues[i].text.clone();
-            let mut j = i + 1;
-            while j < cues.len() && (cues[j].end_sec - start) <= 44.0 {
-                end = cues[j].end_sec;
-                combined.push(' ');
-                combined.push_str(&cues[j].text);
-                j += 1;
+        for i in 0..utterances.len() {
+            let mut end_idx = i;
+            while end_idx + 1 < utterances.len()
+                && ((utterances[end_idx].end_sec - utterances[i].start_sec) < 22.0
+                    || !utterances[end_idx].ends_sentence)
+                && (utterances[end_idx + 1].end_sec - utterances[i].start_sec) <= 50.0
+            {
+                end_idx += 1;
             }
+            let (csi, cei) = complete_utterance_boundaries(&utterances, i, end_idx);
+            let (start, end) =
+                refine_segment_with_pauses(&utterances, csi, cei, silence_spans, total_dur);
             let span = end - start;
-            if span < 15.0 {
+            let min_span = if total_dur < 20.0 { 6.0 } else { 14.0 };
+            if span < min_span {
                 continue;
             }
+            let combined = utterances[csi..=cei]
+                .iter()
+                .map(|u| u.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             let lower = combined.to_ascii_lowercase();
             let hits = hook_terms.iter().filter(|t| lower.contains(**t)).count();
             let word_rate = combined.split_whitespace().count() as f64 / span.max(1.0);
@@ -246,7 +368,7 @@ pub async fn detect_ai_viral_clips_with_peaks(
             let score = (66.0 + (hits as f64 * 6.0) + (word_rate * 4.0).min(12.0) + peak_bonus)
                 .round()
                 .clamp(65.0, 96.0) as u8;
-            let preview: String = cues[i].text.chars().take(46).collect();
+            let preview = truncate_on_word_boundary(&utterances[csi].text, 46);
             windows.push((start, end.min(total_dur), score, preview, peak_hit));
         }
         windows.sort_by_key(|a| std::cmp::Reverse(a.2));
@@ -255,10 +377,10 @@ pub async fn detect_ai_viral_clips_with_peaks(
             let cand = ClipPreset {
                 id: format!("transcript-clip-{}", picked.len() + 1),
                 label: format!("Clip {}: {preview}", picked.len() + 1),
-                start_sec: (start * 10.0).round() / 10.0,
-                end_sec: (end * 10.0).round() / 10.0,
+                start_sec: (start * 100.0).round() / 100.0,
+                end_sec: (end * 100.0).round() / 100.0,
                 reason: if peak_hit {
-                    "Selected from high-energy vocal peak + transcript hook density.".into()
+                    "Selected from high-energy vocal peak + complete sentence boundaries.".into()
                 } else {
                     "Selected from transcript hook density & complete sentence boundaries.".into()
                 },
@@ -278,10 +400,16 @@ pub async fn detect_ai_viral_clips_with_peaks(
         }
     }
 
-    // Pure audio-peak fallback when video has no transcript yet (e.g. gaming/reaction highlights).
+    // Pure audio-peak fallback sorted descending by energy (loudest peaks first).
     if !audio_peaks.is_empty() {
+        let mut peaks_by_energy = audio_peaks.to_vec();
+        peaks_by_energy.sort_by(|a, b| {
+            b.rms_db
+                .partial_cmp(&a.rms_db)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         let mut picked = Vec::new();
-        for (idx, peak) in audio_peaks.iter().take(4).enumerate() {
+        for (idx, peak) in peaks_by_energy.iter().take(4).enumerate() {
             let s = (peak.time_sec - 8.0).max(0.0);
             let e = (s + 35.0).min(total_dur);
             if e - s < 8.0 {
@@ -525,7 +653,7 @@ pub fn detect_chapters_from_srt_offline(
     chapters
 }
 
-fn sanitize_chapters(raw_items: &[serde_json::Value], total_dur: f64) -> Vec<ChapterMarker> {
+pub(super) fn sanitize_chapters(raw_items: &[serde_json::Value], total_dur: f64) -> Vec<ChapterMarker> {
     let mut pairs: Vec<(f64, String)> = Vec::new();
     for item in raw_items {
         let Some(start) = item["start_sec"].as_f64() else {
@@ -564,14 +692,18 @@ fn sanitize_chapters(raw_items: &[serde_json::Value], total_dur: f64) -> Vec<Cha
     }
 
     pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pairs[0].0 = 0.0;
+    if pairs[0].0 > 15.0 {
+        pairs.insert(0, (0.0, "Intro".to_string()));
+    } else {
+        pairs[0].0 = 0.0;
+    }
 
     let mut filtered: Vec<(f64, String)> = Vec::new();
     for (idx, (start, title)) in pairs.into_iter().enumerate() {
         if idx == 0 {
             filtered.push((0.0, title));
         } else if let Some(prev) = filtered.last() {
-            if start - prev.0 >= 10.0 {
+            if start - prev.0 >= 10.5 && (total_dur - start >= 10.0 || filtered.len() < 3) {
                 filtered.push((start, title));
             }
         }
@@ -580,11 +712,8 @@ fn sanitize_chapters(raw_items: &[serde_json::Value], total_dur: f64) -> Vec<Cha
     let len = filtered.len();
     let mut out = Vec::with_capacity(len);
     for (i, (start, title)) in filtered.iter().enumerate() {
-        let end = filtered
-            .get(i + 1)
-            .map(|(s, _)| *s)
-            .unwrap_or(total_dur)
-            .max(*start + 1.0);
+        let raw_end = filtered.get(i + 1).map(|(s, _)| *s).unwrap_or(total_dur);
+        let end = raw_end.min(total_dur).max(*start + 1.0);
         out.push(ChapterMarker {
             index: i + 1,
             start_sec: *start,
@@ -630,8 +759,7 @@ pub async fn detect_chapters_from_srt(
         .or_else(|| cues.last().map(|c| c.end_sec))
         .or_else(|| project.chapters.last().map(|c| c.end_sec))
         .unwrap_or(60.0);
-    let is_en = cfg.default_language.eq_ignore_ascii_case("en")
-        || cfg.ui_language.eq_ignore_ascii_case("en");
+    let is_en = resolve_content_is_english(cfg);
     let sampled = build_sampled_srt_for_llm(srt_content, 12_000);
     if sampled.is_empty() || total_dur < 35.0 {
         return Ok(project.chapters.clone());
@@ -655,12 +783,13 @@ pub async fn detect_chapters_from_srt(
         project.name, total_dur
     );
 
+    let min_chaps = if total_dur >= 45.0 { 3 } else { 2 };
     if let Ok(raw) = call_configured_llm(cfg, &prompt, true).await {
         let cleaned = extract_json_object(&raw);
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) {
             if let Some(arr) = val["chapters"].as_array() {
                 let mut chapters = sanitize_chapters(arr, total_dur);
-                if chapters.len() >= 2 {
+                if chapters.len() >= min_chaps {
                     populate_chapter_excerpts(&mut chapters, srt_content);
                     return Ok(chapters);
                 }
@@ -669,7 +798,7 @@ pub async fn detect_chapters_from_srt(
     }
 
     let offline = detect_chapters_from_srt_offline(srt_content, total_dur, is_en);
-    if offline.len() >= 2 {
+    if offline.len() >= min_chaps {
         Ok(offline)
     } else {
         Ok(project.chapters.clone())
@@ -699,8 +828,7 @@ pub async fn enhance_seo_with_llm(
         .or_else(|| cues.last().map(|c| c.end_sec))
         .or_else(|| project.chapters.last().map(|c| c.end_sec))
         .unwrap_or(60.0);
-    let is_en = cfg.default_language.eq_ignore_ascii_case("en")
-        || cfg.ui_language.eq_ignore_ascii_case("en");
+    let is_en = resolve_content_is_english(cfg);
     let sampled_srt = build_sampled_srt_for_llm(&base.srt_subtitles, 12_000);
     let transcript_block = if !sampled_srt.is_empty() {
         format!("Timestamped transcript:\n{sampled_srt}")
@@ -780,7 +908,10 @@ pub async fn enhance_seo_with_llm(
     };
 
     if let Some(t) = parsed["primary_title"].as_str() {
-        out.primary_title = sanitize(t);
+        let clean_t = sanitize(t);
+        if !clean_t.is_empty() {
+            out.primary_title = clean_t;
+        }
     }
     let mut titles = vec![out.primary_title.clone()];
     if let Some(arr) = parsed["alt_titles"].as_array() {
@@ -798,7 +929,7 @@ pub async fn enhance_seo_with_llm(
 
     if let Some(d) = parsed["youtube_description"].as_str() {
         let mut desc = sanitize(d);
-        if final_chapters.len() >= 2 && !desc.contains("00:00") {
+        if final_chapters.len() >= 2 && !desc.contains("00:00") && !desc.contains("0:00") {
             let header = if is_en { "Chapters:" } else { "Daftar Bab:" };
             desc.push_str(&format!("\n\n{header}\n{}", build_chapters_block(&final_chapters)));
         }
@@ -812,12 +943,14 @@ pub async fn enhance_seo_with_llm(
     if let Some(arr) = parsed["youtube_tags"].as_array() {
         let mut tags: Vec<String> = arr
             .iter()
-            .filter_map(|v| v.as_str().map(String::from))
+            .filter_map(|v| v.as_str())
+            .map(|s| sanitize(s).trim_start_matches('#').trim().to_string())
+            .filter(|s| !s.is_empty())
             .collect();
         for raw_tag in cfg.brand_default_tags.split(',') {
-            let tag = raw_tag.trim();
+            let tag = sanitize(raw_tag).trim_start_matches('#').trim().to_string();
             if !tag.is_empty() {
-                tags.push(tag.to_string());
+                tags.push(tag);
             }
         }
         if !tags.is_empty() {
@@ -835,7 +968,12 @@ pub async fn enhance_seo_with_llm(
         out.facebook_caption = sanitize(c);
     }
     if let Some(c) = parsed["threads_post"].as_str() {
-        out.threads_post = sanitize(c).chars().take(500).collect();
+        let clean = sanitize(c);
+        out.threads_post = if clean.chars().count() > 495 {
+            truncate_on_word_boundary(&clean, 495)
+        } else {
+            clean
+        };
     }
 
     Ok(out)

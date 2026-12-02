@@ -5,8 +5,9 @@ mod montage;
 mod packaging;
 
 pub use ai_analysis::{
-    build_sampled_srt_for_llm, detect_ai_viral_clips, detect_ai_viral_clips_with_peaks,
-    detect_chapters_from_srt, detect_chapters_from_srt_offline, enhance_seo_with_llm,
+    build_sampled_srt_for_llm, detect_ai_viral_clips, detect_ai_viral_clips_detailed,
+    detect_ai_viral_clips_with_peaks, detect_chapters_from_srt, detect_chapters_from_srt_offline,
+    enhance_seo_with_llm,
 };
 pub use montage::{
     build_utterances_from_transcript, detect_ai_highlight_montages,

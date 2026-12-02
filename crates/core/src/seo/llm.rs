@@ -354,7 +354,7 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
                 .header("anthropic-version", "2023-06-01")
                 .json(&serde_json::json!({
                     "model": cfg.llm_model,
-                    "max_tokens": if expect_json { 1800 } else { 1024 },
+                    "max_tokens": if expect_json { 3000 } else { 1024 },
                     "messages": [{ "role": "user", "content": prompt }]
                 }))
                 .send()

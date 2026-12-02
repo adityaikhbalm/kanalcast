@@ -250,8 +250,12 @@ export const api = {
   generateSeo: (project: ProjectImport) => invoke<SeoPackage>('generate_seo_cmd', { project }),
   enhanceSeoAi: (project: ProjectImport, base: SeoPackage) =>
     invoke<SeoPackage>('enhance_seo_ai_cmd', { project, base }),
-  detectAiViralClips: (project: ProjectImport, srtContent: string) =>
-    invoke<ClipPreset[]>('detect_ai_viral_clips_cmd', { project, srtContent }),
+  detectAiViralClips: (project: ProjectImport, srtContent: string, srtPath?: string | null) =>
+    invoke<ClipPreset[]>('detect_ai_viral_clips_cmd', {
+      project,
+      srtContent,
+      srtPath: srtPath ?? null,
+    }),
   detectAiMontages: (project: ProjectImport, srtContent: string, srtPath?: string | null) =>
     invoke<MontagePlan[]>('detect_ai_montages_cmd', {
       project,
