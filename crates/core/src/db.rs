@@ -80,6 +80,7 @@ impl Database {
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 root_dir TEXT NOT NULL,
+                source_key TEXT,
                 data_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -129,15 +130,70 @@ impl Database {
                 state_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE INDEX IF NOT EXISTS idx_workspaces_updated
+                ON studio_workspaces (updated_at DESC);
             "#,
         )?;
-        Self::deduplicate_projects_internal(&conn)?;
+        Self::ensure_projects_source_key(&conn)?;
+        Ok(())
+    }
+
+    fn ensure_projects_source_key(conn: &Connection) -> Result<()> {
+        let mut has_source_key = false;
+        {
+            let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in rows {
+                if col? == "source_key" {
+                    has_source_key = true;
+                    break;
+                }
+            }
+        }
+        if !has_source_key {
+            conn.execute("ALTER TABLE projects ADD COLUMN source_key TEXT", [])?;
+        }
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_projects_source_key ON projects (source_key)",
+            [],
+        )?;
+
+        // Backfill source_key only for rows missing it, then deduplicate via source_key.
+        let needs_backfill: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE source_key IS NULL OR source_key = '')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        if needs_backfill {
+            let mut stmt = conn.prepare(
+                "SELECT id, data_json FROM projects WHERE source_key IS NULL OR source_key = '' ORDER BY created_at DESC",
+            )?;
+            let missing: Vec<(String, String)> = stmt
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            drop(stmt);
+
+            let tx = conn.unchecked_transaction()?;
+            {
+                let mut upd = tx.prepare("UPDATE projects SET source_key = ?1 WHERE id = ?2")?;
+                for (id, json) in missing {
+                    if let Ok(proj) = serde_json::from_str::<ProjectImport>(&json) {
+                        let key = canonical_project_key(&proj);
+                        upd.execute(params![key, id])?;
+                    }
+                }
+            }
+            tx.commit()?;
+            Self::deduplicate_projects_internal(conn)?;
+        }
         Ok(())
     }
 
     fn deduplicate_projects_internal(conn: &Connection) -> Result<()> {
-        let mut stmt =
-            conn.prepare("SELECT id, data_json FROM projects ORDER BY created_at DESC")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_key FROM projects WHERE source_key IS NOT NULL AND source_key != '' ORDER BY created_at DESC",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
@@ -145,21 +201,22 @@ impl Database {
         let mut seen: HashSet<String> = HashSet::new();
         let mut duplicates: Vec<String> = Vec::new();
         for row in rows {
-            let (id, json) = row?;
-            if let Ok(proj) = serde_json::from_str::<ProjectImport>(&json) {
-                let key = canonical_project_key(&proj);
-                if !seen.insert(key) {
-                    duplicates.push(id);
-                }
+            let (id, key) = row?;
+            if !seen.insert(key) {
+                duplicates.push(id);
             }
         }
         drop(stmt);
-        for dup_id in duplicates {
-            conn.execute("DELETE FROM projects WHERE id = ?1", params![dup_id])?;
-            conn.execute(
-                "DELETE FROM studio_workspaces WHERE project_id = ?1",
-                params![dup_id],
-            )?;
+        if !duplicates.is_empty() {
+            let tx = conn.unchecked_transaction()?;
+            for dup_id in duplicates {
+                tx.execute("DELETE FROM projects WHERE id = ?1", params![dup_id])?;
+                tx.execute(
+                    "DELETE FROM studio_workspaces WHERE project_id = ?1",
+                    params![dup_id],
+                )?;
+            }
+            tx.commit()?;
         }
         Ok(())
     }
@@ -167,56 +224,46 @@ impl Database {
     pub fn find_project_by_source(&self, probe: &ProjectImport) -> Result<Option<ProjectImport>> {
         let target_key = canonical_project_key(probe);
         let conn = self.lock_conn()?;
-        let mut stmt =
-            conn.prepare("SELECT data_json FROM projects ORDER BY created_at DESC")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let json = row?;
-            if let Ok(proj) = serde_json::from_str::<ProjectImport>(&json) {
-                if canonical_project_key(&proj) == target_key {
-                    return Ok(Some(proj));
-                }
-            }
+        let mut stmt = conn.prepare(
+            "SELECT data_json FROM projects WHERE source_key = ?1 ORDER BY created_at DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![target_key])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            Ok(Some(serde_json::from_str(&json)?))
+        } else {
+            Ok(None)
         }
-        Ok(None)
     }
 
     pub fn upsert_project(&self, project: &ProjectImport) -> Result<()> {
         let json = serde_json::to_string(project)?;
         let target_key = canonical_project_key(project);
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("SELECT id, data_json FROM projects")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut stale_ids = Vec::new();
-        for row in rows {
-            let (id, existing_json) = row?;
-            if id != project.id {
-                if let Ok(existing) = serde_json::from_str::<ProjectImport>(&existing_json) {
-                    if canonical_project_key(&existing) == target_key {
-                        stale_ids.push(id);
-                    }
-                }
-            }
-        }
-        drop(stmt);
-        for stale in stale_ids {
-            conn.execute("DELETE FROM projects WHERE id = ?1", params![stale])?;
-        }
-
-        conn.execute(
-            "INSERT INTO projects (id, name, root_dir, data_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, root_dir = excluded.root_dir, data_json = excluded.data_json, created_at = excluded.created_at",
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM projects WHERE source_key = ?1 AND id != ?2",
+            params![target_key, project.id],
+        )?;
+        tx.execute(
+            "INSERT INTO projects (id, name, root_dir, source_key, data_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               root_dir = excluded.root_dir,
+               source_key = excluded.source_key,
+               data_json = excluded.data_json,
+               created_at = excluded.created_at",
             params![
                 project.id,
                 project.name,
                 project.root_dir,
+                target_key,
                 json,
                 project.created_at.to_rfc3339()
             ],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -231,11 +278,16 @@ impl Database {
         Ok(out)
     }
 
-    pub fn delete_project(&self, id: &str) -> Result<()> {
+    pub fn delete_project(&self, id: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
-        conn.execute("DELETE FROM studio_workspaces WHERE project_id = ?1", params![id])?;
-        Ok(())
+        let tx = conn.unchecked_transaction()?;
+        let deleted = tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM studio_workspaces WHERE project_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
+        Ok(deleted > 0)
     }
 
     pub fn upsert_studio_workspace(&self, project_id: &str, state_json: &str) -> Result<()> {
@@ -301,6 +353,43 @@ impl Database {
         Ok(())
     }
 
+    pub fn upsert_jobs_batch(&self, jobs: &[ScheduledJob]) -> Result<usize> {
+        if jobs.is_empty() {
+            return Ok(0);
+        }
+        let serialized: Vec<(&ScheduledJob, String)> = jobs
+            .iter()
+            .map(|j| Ok((j, serde_json::to_string(j)?)))
+            .collect::<Result<_>>()?;
+        let conn = self.lock_conn()?;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO scheduled_jobs (id, project_id, platform, status, scheduled_for, data_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   status = excluded.status,
+                   scheduled_for = excluded.scheduled_for,
+                   data_json = excluded.data_json,
+                   updated_at = excluded.updated_at",
+            )?;
+            for (job, json) in &serialized {
+                stmt.execute(params![
+                    job.id,
+                    job.project_id,
+                    job.platform.as_str(),
+                    job.status.as_str(),
+                    job.scheduled_for.to_rfc3339(),
+                    json,
+                    job.created_at.to_rfc3339(),
+                    job.updated_at.to_rfc3339()
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(serialized.len())
+    }
+
     pub fn get_job(&self, id: &str) -> Result<Option<ScheduledJob>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT data_json FROM scheduled_jobs WHERE id = ?1")?;
@@ -313,10 +402,10 @@ impl Database {
         }
     }
 
-    pub fn delete_job(&self, id: &str) -> Result<()> {
+    pub fn delete_job(&self, id: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM scheduled_jobs WHERE id = ?1", params![id])?;
-        Ok(())
+        let deleted = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?1", params![id])?;
+        Ok(deleted > 0)
     }
 
     pub fn list_jobs(&self, status: Option<JobStatus>) -> Result<Vec<ScheduledJob>> {
@@ -357,21 +446,37 @@ impl Database {
     }
 
     pub fn upsert_metric(&self, snap: &VideoMetricSnapshot) -> Result<()> {
-        let json = serde_json::to_string(snap)?;
+        self.upsert_metrics_batch(std::slice::from_ref(snap))
+    }
+
+    pub fn upsert_metrics_batch(&self, snaps: &[VideoMetricSnapshot]) -> Result<()> {
+        if snaps.is_empty() {
+            return Ok(());
+        }
+        let serialized: Vec<(&VideoMetricSnapshot, String)> = snaps
+            .iter()
+            .map(|s| Ok((s, serde_json::to_string(s)?)))
+            .collect::<Result<_>>()?;
         let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO video_metrics (id, platform, remote_post_id, published_at, captured_at, data_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET captured_at = excluded.captured_at, data_json = excluded.data_json",
-            params![
-                snap.id,
-                snap.platform.as_str(),
-                snap.remote_post_id,
-                snap.published_at.to_rfc3339(),
-                snap.captured_at.to_rfc3339(),
-                json
-            ],
-        )?;
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO video_metrics (id, platform, remote_post_id, published_at, captured_at, data_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(id) DO UPDATE SET captured_at = excluded.captured_at, data_json = excluded.data_json",
+            )?;
+            for (snap, json) in &serialized {
+                stmt.execute(params![
+                    snap.id,
+                    snap.platform.as_str(),
+                    snap.remote_post_id,
+                    snap.published_at.to_rfc3339(),
+                    snap.captured_at.to_rfc3339(),
+                    json
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -587,7 +692,8 @@ mod tests {
         let latest = db.get_latest_studio_workspace().unwrap().unwrap();
         assert_eq!(latest.0, "proj-1");
 
-        db.delete_project("proj-1").unwrap();
+        assert!(db.delete_project("proj-1").unwrap());
+        assert!(!db.delete_project("proj-1").unwrap());
         assert!(db.get_studio_workspace("proj-1").unwrap().is_none());
         assert!(db.get_latest_studio_workspace().unwrap().is_none());
     }
@@ -607,13 +713,15 @@ mod tests {
             probe: None,
             created_at: Utc::now(),
         };
-        db.upsert_project(&make("id-1", "D:\\Videos\\Ep1.mp4", "Ep 1 Draft"))
-            .unwrap();
-        db.upsert_project(&make("id-2", "D:/Videos/Ep1.mp4", "Ep 1 Final"))
-            .unwrap();
+        let p1 = make("id-1", "D:\\Videos\\Ep1.mp4", "Ep 1 Draft");
+        let p2 = make("id-2", "D:/Videos/Ep1.mp4", "Ep 1 Final");
+        db.upsert_project(&p1).unwrap();
+        db.upsert_project(&p2).unwrap();
         let all = db.list_projects().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].id, "id-2");
         assert_eq!(all[0].name, "Ep 1 Final");
+        let found = db.find_project_by_source(&p1).unwrap().unwrap();
+        assert_eq!(found.id, "id-2");
     }
 }

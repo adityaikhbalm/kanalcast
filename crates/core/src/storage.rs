@@ -189,7 +189,9 @@ impl R2Client {
     }
 
     pub async fn upload_media_file(&self, local_path: &Path, key: &str) -> Result<()> {
-        let bytes = tokio::fs::read(local_path).await?;
+        let meta = tokio::fs::metadata(local_path).await?;
+        let file_size = meta.len();
+        let file = tokio::fs::File::open(local_path).await?;
         let content_type = match local_path
             .extension()
             .and_then(|e| e.to_str())
@@ -203,7 +205,25 @@ impl R2Client {
             "png" => "image/png",
             _ => "application/octet-stream",
         };
-        self.put_bytes(key, bytes, content_type).await
+        let headers = self.sign_headers("PUT", key, "UNSIGNED-PAYLOAD", Some(content_type))?;
+        let resp = self
+            .http
+            .put(self.object_url(key))
+            .headers(headers)
+            .header(reqwest::header::CONTENT_LENGTH, file_size)
+            .body(reqwest::Body::from(file))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(KanalCastError::Storage(format!(
+                "R2 PUT '{key}' failed ({status}): {}",
+                error_snippet(&body, 300)
+            )));
+        }
+        Ok(())
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {

@@ -357,7 +357,7 @@ export interface StudioWorkspaceSnapshot {
   selected_preset_id: string | null;
   publish_media_overrides: Partial<Record<StudioTarget, string>>;
   active_target: StudioTarget;
-  preview_stage_mode: 'source' | 'clip';
+  preview_stage_mode: 'split' | 'source' | 'clip';
   left_tool_tab: StudioLeftToolTab;
   schedule_local: string;
   clip_builder_mode?: ClipBuilderMode;

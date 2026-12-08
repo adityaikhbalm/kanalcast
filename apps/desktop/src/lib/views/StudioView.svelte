@@ -128,11 +128,11 @@
   }
 
   let projectPathInput = $state('');
-  let project = $state<ProjectImport | null>(null);
+  let project = $state.raw<ProjectImport | null>(null);
   let recentProjects = $state.raw<ProjectImport[]>([]);
-  let seo = $state<SeoPackage | null>(null);
+  let seo = $state.raw<SeoPackage | null>(null);
   let activeTarget = $state<StudioTarget>('youtube');
-  let previewStageMode = $state<'source' | 'clip'>('source');
+  let previewStageMode = $state<'split' | 'source' | 'clip'>('split');
   let leftToolTab = $state<StudioLeftToolTab>('clips');
   let selectedPresetId = $state<string | null>(null);
   let publishMediaOverrides = $state<Partial<Record<StudioTarget, string>>>({});
@@ -140,6 +140,7 @@
   let verticalPreviewRef: VerticalFeedPreview | null = $state(null);
   let scheduleLocal = $state('');
   let appliedSlotNotice = $state<string | null>(null);
+  let pendingSlotForHydration = $state(false);
   let lastAppliedSeq = $state(0);
   let lastAppliedTrendSeq = $state(0);
   let manualFocusCount = $state(0);
@@ -170,6 +171,8 @@
       scheduleLocal = suggestedScheduleLocal;
       lastAppliedSeq = suggestedScheduleSeq;
       appliedSlotNotice = suggestedScheduleLocal.replace('T', ' ');
+      pendingSlotForHydration = true;
+      activeSchedPreset = null;
     }
   });
 
@@ -258,7 +261,7 @@
   let outputFps = $state(30);
   let hwEncoder = $state('auto');
   let renderedClip = $state<ClipResult | null>(null);
-  let renderedClips = $state<ClipResult[]>([]);
+  let renderedClips = $state.raw<ClipResult[]>([]);
 
   // Composer editable fields
   let ytTitle = $state('');
@@ -289,6 +292,8 @@
     try {
       await api.saveConfig({ ...config, youtube_audit_locked_private: false });
       await onJobCreated();
+      appliedSlotNotice = null;
+      pendingSlotForHydration = false;
       toast = { kind: 'ok', text: i18n.t.studio.ytPrivacyLockDisabledMsg };
     } catch (e) {
       toast = { kind: 'err', text: String(e) };
@@ -311,7 +316,7 @@
 
   // Reusable Hook / Template library
   let templatesOpen = $state(false);
-  let templates = $state<ContentTemplate[]>([]);
+  let templates = $state.raw<ContentTemplate[]>([]);
   let savingTemplate = $state(false);
 
   // Batch dispatch & UX state
@@ -324,7 +329,7 @@
     facebook: false,
     threads: true,
   });
-  let batchStaggerHours = $state(2);
+  let batchStaggerSeconds = $state(7200);
   let copiedActive = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
   let aiEnhanced = $state(false);
@@ -414,14 +419,19 @@
     }
   });
 
-  function buildWorkspacePayload(): Omit<StudioWorkspaceSnapshot, 'saved_at'> | null {
+  function buildWorkspacePayload(
+    includeWordTimestamps = false,
+  ): Omit<StudioWorkspaceSnapshot, 'saved_at'> | null {
     if (!project) return null;
     return {
       schema_version: 1,
       project_path_input: projectPathInput,
       project,
       seo,
-      word_timestamps: wordTimestamps,
+      // Omit multi-MB word_timestamps from hot autosaves; .words.json lives on disk
+      // and is lazily rehydrated when opening a workspace. Include them only on explicit
+      // .kanalcast project file export.
+      word_timestamps: includeWordTimestamps ? wordTimestamps : [],
       audio_peaks: audioPeaks,
       narration_source: narrationSource,
       script_file_name: scriptFileName,
@@ -501,12 +511,13 @@
   }
 
   $effect(() => {
-    const payload = buildWorkspacePayload();
+    const payload = buildWorkspacePayload(false);
     if (!payload || hydratingWorkspace || !isTauriRuntime()) return;
 
     const projectId = payload.project.id;
     autoSaveTimer = setTimeout(() => {
       autoSaveTimer = null;
+      if (project?.id !== projectId) return;
       const fp = buildStudioDirtyFingerprint(payload);
       if (fp === lastSavedFingerprint) return;
       saveIndicator = 'saving';
@@ -514,6 +525,7 @@
       void api
         .saveStudioWorkspace(projectId, fullJson)
         .then(() => {
+          if (project?.id !== projectId) return;
           lastSavedFingerprint = fp;
           saveIndicator = 'saved';
           recentProjects = [
@@ -522,9 +534,11 @@
           ];
         })
         .catch(() => {
-          saveIndicator = 'idle';
+          if (project?.id === projectId) {
+            saveIndicator = 'idle';
+          }
         });
-    }, 900);
+    }, 1800);
 
     return () => {
       if (autoSaveTimer) {
@@ -656,7 +670,9 @@
   let activeSampleSubtitleLine = $derived.by(() => {
     const raw = seo?.srt_subtitles ?? '';
     if (!raw.trim()) return '';
-    for (const block of raw.replace(/\r\n/g, '\n').split(/\n{2,}/)) {
+    // Scan only the first 2 KB of the SRT rather than splitting a multi-hour transcript.
+    const sample = raw.length > 2048 ? raw.slice(0, 2048) : raw;
+    for (const block of sample.replace(/\r\n/g, '\n').split(/\n{2,}/)) {
       const lines = block
         .split('\n')
         .map((l) => l.trim())
@@ -679,7 +695,10 @@
     }
   }
 
-  async function applyWorkspaceSnapshot(snap: StudioWorkspaceSnapshot) {
+  async function applyWorkspaceSnapshot(
+    snap: StudioWorkspaceSnapshot,
+    preservePendingSlot = false,
+  ) {
     hydratingWorkspace = true;
     try {
       await Promise.all([
@@ -709,9 +728,19 @@
       publishMediaOverrides = snap.publish_media_overrides ?? {};
       activeTarget = snap.active_target ?? 'youtube';
       previewStageMode =
-        snap.preview_stage_mode === 'clip' && renderedClip ? 'clip' : 'source';
+        snap.preview_stage_mode === 'clip' && renderedClip
+          ? 'clip'
+          : snap.preview_stage_mode === 'source'
+            ? 'source'
+            : 'split';
       leftToolTab = snap.left_tool_tab ?? 'clips';
-      scheduleLocal = snap.schedule_local ?? '';
+      if (preservePendingSlot && pendingSlotForHydration) {
+        pendingSlotForHydration = false;
+      } else {
+        scheduleLocal = snap.schedule_local ?? '';
+        appliedSlotNotice = null;
+        pendingSlotForHydration = false;
+      }
 
       clipStart = snap.clip_start ?? 0;
       clipEnd = snap.clip_end ?? Math.min(45, snap.project.probe?.duration_sec ?? 45);
@@ -788,13 +817,25 @@
       specsCheckedClean = false;
       dismissedWhisperPrompt = narrationSource !== 'none';
 
-      const freshPayload = buildWorkspacePayload();
-      lastSavedFingerprint = freshPayload ? JSON.stringify(freshPayload) : '';
+      const freshPayload = buildWorkspacePayload(false);
+      lastSavedFingerprint = freshPayload ? buildStudioDirtyFingerprint(freshPayload) : '';
       saveIndicator = 'saved';
     } finally {
       hydratingWorkspace = false;
     }
     void runTitleLint();
+    const snapMediaSrc = snap.project.master_video_path ?? snap.project.share_video_path;
+    if (wordTimestamps.length === 0 && snapMediaSrc && isTauriRuntime()) {
+      const snapProjectId = snap.project.id;
+      void api
+        .readLocalSrtIfExists(snap.project.root_dir, snapMediaSrc)
+        .then((localSrt) => {
+          if (localSrt && localSrt.words.length > 0 && project?.id === snapProjectId) {
+            wordTimestamps = localSrt.words;
+          }
+        })
+        .catch(() => {});
+    }
   }
 
   onMount(async () => {
@@ -844,7 +885,7 @@
         if (studioMounted && savedRaw && !project) {
           const snap = parseWorkspaceSnapshot(savedRaw);
           if (snap) {
-            await applyWorkspaceSnapshot(snap);
+            await applyWorkspaceSnapshot(snap, true);
           }
         }
       } catch {
@@ -1041,6 +1082,8 @@
     }
     scheduleLocal = formatLocalDatetimeInput(target);
     activeSchedPreset = kind;
+    appliedSlotNotice = null;
+    pendingSlotForHydration = false;
   }
 
   async function importFromPath(path: string) {
@@ -1134,8 +1177,9 @@
   }
 
   async function saveProjectFile() {
-    const payload = buildWorkspacePayload();
-    if (!payload) {
+    const exportPayload = buildWorkspacePayload(true);
+    const slimPayload = buildWorkspacePayload(false);
+    if (!exportPayload || !slimPayload) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
       return;
     }
@@ -1144,13 +1188,14 @@
       return;
     }
     try {
-      const outPath = await saveProjectFileDialog(payload.project.name);
+      const outPath = await saveProjectFileDialog(exportPayload.project.name);
       if (!outPath) return;
-      const fp = buildStudioDirtyFingerprint(payload);
-      const fullJson = appendSavedAtToJson(fp);
-      const savedPath = await api.saveProjectFile(outPath, fullJson);
-      await api.saveStudioWorkspace(payload.project.id, fullJson);
-      lastSavedFingerprint = fp;
+      const exportFp = buildStudioDirtyFingerprint(exportPayload);
+      const exportJson = appendSavedAtToJson(exportFp);
+      const savedPath = await api.saveProjectFile(outPath, exportJson);
+      const slimFp = buildStudioDirtyFingerprint(slimPayload);
+      await api.saveStudioWorkspace(slimPayload.project.id, appendSavedAtToJson(slimFp));
+      lastSavedFingerprint = slimFp;
       saveIndicator = 'saved';
       toast = { kind: 'ok', text: `${i18n.t.studio.projectFileSavedMsg} ${savedPath}` };
     } catch (err) {
@@ -1470,6 +1515,8 @@
     try {
       visionStatus = await api.downloadVisionPack(visionSubjectMode, visionModelTier);
       await onJobCreated();
+      appliedSlotNotice = null;
+      pendingSlotForHydration = false;
       toast = { kind: 'ok', text: i18n.t.studio.visionDownloadDoneMsg };
       if (autoTrackFace) {
         void runFaceTrackPreview();
@@ -2662,7 +2709,7 @@
       facebook: false,
       threads: true,
     };
-    batchStaggerHours = 2;
+    batchStaggerSeconds = 7200;
     if (!scheduleLocal.trim()) {
       applyQuickSchedule('tomorrow19');
     }
@@ -2814,9 +2861,17 @@
       return;
     }
 
-    const scheduledIso = immediate
-      ? new Date().toISOString()
-      : new Date(scheduleLocal).toISOString();
+    let scheduledIso: string;
+    if (immediate) {
+      scheduledIso = new Date().toISOString();
+    } else {
+      const parsedMs = new Date(scheduleLocal).getTime();
+      if (!Number.isFinite(parsedMs)) {
+        toast = { kind: 'err', text: i18n.t.studio.errNoScheduleTime };
+        return;
+      }
+      scheduledIso = new Date(parsedMs).toISOString();
+    }
 
     busyAction = 'publish';
     busyMessage = `${immediate ? i18n.t.studio.busyPublish : i18n.t.studio.busySchedule} ${i18n.platformName(activeTarget)}...`;
@@ -2837,6 +2892,8 @@
         lastPublishedShortId = job.remote_post_id;
       }
       await onJobCreated();
+      appliedSlotNotice = null;
+      pendingSlotForHydration = false;
       toast = {
         kind: 'ok',
         text: `${i18n.platformName(activeTarget)}: ${job.status}${job.release_url ? ` (${job.release_url})` : ''}`,
@@ -2883,8 +2940,16 @@
           notes.push(`${i18n.t.platformShort[t]}: ${built.error}`);
           continue;
         }
-        const targetIso = new Date(safeBaseMs + idx * batchStaggerHours * 3600_000).toISOString();
         try {
+          const safeStaggerSec = Number.isFinite(batchStaggerSeconds)
+            ? Math.max(0, Math.min(36_000_000, Math.floor(batchStaggerSeconds)))
+            : 0;
+          const targetMs = safeBaseMs + idx * safeStaggerSec * 1000;
+          const targetDate = new Date(targetMs);
+          if (!Number.isFinite(targetMs) || Number.isNaN(targetDate.getTime())) {
+            throw new Error(i18n.t.studio.errNoScheduleTime);
+          }
+          const targetIso = targetDate.toISOString();
           const job = await api.scheduleJob({
             project_id: project?.id ?? null,
             local_video_path: built.localVideoPath,
@@ -2905,6 +2970,8 @@
         }
       }
       await onJobCreated();
+      appliedSlotNotice = null;
+      pendingSlotForHydration = false;
       toast = {
         kind: failedCount === selected.length ? 'err' : 'ok',
         text: `${i18n.t.studio.batchDonePrefix} ${notes.join(' | ')}`,
@@ -2974,6 +3041,8 @@
         }
       }
       await onJobCreated();
+      appliedSlotNotice = null;
+      pendingSlotForHydration = false;
       toast = {
         kind: scheduledOk > 0 ? 'ok' : 'err',
         text: `${i18n.t.studio.dripDonePrefix} ${scheduledOk} job${failedCount > 0 ? ` (${failedCount} gagal)` : ''}.`,
@@ -3045,6 +3114,17 @@
               <button
                 type="button"
                 role="tab"
+                aria-selected={previewStageMode === 'split'}
+                class="stage-mode-btn {previewStageMode === 'split' ? 'active' : ''}"
+                onclick={() => {
+                  previewStageMode = 'split';
+                }}
+              >
+                {i18n.t.studio.previewTabSplit}
+              </button>
+              <button
+                type="button"
+                role="tab"
                 aria-selected={previewStageMode === 'source'}
                 class="stage-mode-btn {previewStageMode === 'source' ? 'active' : ''}"
                 onclick={() => {
@@ -3102,65 +3182,70 @@
           </div>
         </div>
 
-        <div class="stage-pane" hidden={previewStageMode !== 'source'}>
-          <VideoClipPreview
-            bind:this={videoPreviewRef}
-            isActive={isActive && previewStageMode === 'source'}
-            showFramingControls={false}
-            videoPath={project?.master_video_path ?? project?.share_video_path ?? null}
-            durationSec={project?.probe?.duration_sec ?? 60}
-            startSec={clipStart}
-            endSec={clipEnd}
-            cropMode={clipCropMode}
-            cropXOffset={clipPanX}
-            {autoTrackFace}
-            {trackKeyframes}
-            trackEngineLabel={trackEngineUsed}
-            montageSegments={clipBuilderMode === 'montage' ? montageSegments : []}
-            {audioPeaks}
-            {trackingBusy}
-            {manualFocusCount}
-            onRangeChange={(s, e) => {
-              clipStart = s;
-              clipEnd = e;
-              trackKeyframes = [];
-              manualFocusCount = 0;
-              if (autoTrackFace && isTauriRuntime()) {
-                scheduleRetrackPreview();
-              }
-            }}
-            onCropChange={handleCropChange}
-            onToggleAutoTrack={handleToggleAutoTrack}
-            onAnalyzeTrack={runFaceTrackPreview}
-            onManualFocusClick={handleManualFocusClick}
-            onResetManualFocus={handleResetManualFocus}
-            onCaptureFrame={captureFrameAsThumbnail}
-            onPickVideo={browseVideo}
-            onPickFolder={browseFolder}
-          />
-        </div>
-        <div class="stage-pane" hidden={previewStageMode !== 'clip'}>
-          <VerticalFeedPreview
-            bind:this={verticalPreviewRef}
-            embedded={true}
-            isActive={isActive && previewStageMode === 'clip'}
-            platformLabel={activeTarget === 'youtube'
-              ? i18n.t.platformShort.youtube_shorts
-              : i18n.platformName(activeTarget)}
-            caption={activeVerticalCaption}
-            {renderedClip}
-            thumbPath={renderedClip?.thumbnail_path ?? (ytThumbPath.trim() || null)}
-            durationSec={renderedClip?.duration_sec ?? Math.max(1, clipEnd - clipStart)}
-            karaokeEnabled={burnSubtitles && karaokeSubtitles}
-            {subtitleStyle}
-            autoTrackEnabled={autoTrackFace}
-            sampleSubtitleLine={activeSampleSubtitleLine}
-            {hookBannerText}
-            onOpenFolder={(p) => void openRenderedFolder(p)}
-            onUseForPublish={renderedClip
-              ? () => renderedClip && useClipForShortPlatforms(renderedClip)
-              : undefined}
-          />
+        <div class="stage-monitors {previewStageMode === 'split' ? 'is-split' : ''}">
+          <div class="stage-pane stage-pane-source" hidden={previewStageMode === 'clip'}>
+            <VideoClipPreview
+              bind:this={videoPreviewRef}
+              isActive={isActive && previewStageMode !== 'clip'}
+              showFramingControls={false}
+              videoPath={project?.master_video_path ?? project?.share_video_path ?? null}
+              durationSec={project?.probe?.duration_sec ?? 60}
+              startSec={clipStart}
+              endSec={clipEnd}
+              cropMode={clipCropMode}
+              cropXOffset={clipPanX}
+              {autoTrackFace}
+              {trackKeyframes}
+              trackEngineLabel={trackEngineUsed}
+              montageSegments={clipBuilderMode === 'montage' ? montageSegments : []}
+              {audioPeaks}
+              {trackingBusy}
+              {manualFocusCount}
+              onRangeChange={(s, e) => {
+                clipStart = s;
+                clipEnd = e;
+                trackKeyframes = [];
+                manualFocusCount = 0;
+                if (autoTrackFace && isTauriRuntime()) {
+                  scheduleRetrackPreview();
+                }
+              }}
+              onCropChange={handleCropChange}
+              onToggleAutoTrack={handleToggleAutoTrack}
+              onAnalyzeTrack={runFaceTrackPreview}
+              onManualFocusClick={handleManualFocusClick}
+              onResetManualFocus={handleResetManualFocus}
+              onCaptureFrame={captureFrameAsThumbnail}
+              onPlay={() => verticalPreviewRef?.pause()}
+              onPickVideo={browseVideo}
+              onPickFolder={browseFolder}
+            />
+          </div>
+          <div class="stage-pane stage-pane-clip" hidden={previewStageMode === 'source'}>
+            <VerticalFeedPreview
+              bind:this={verticalPreviewRef}
+              embedded={true}
+              isActive={isActive && previewStageMode !== 'source'}
+              lazyPreload={previewStageMode === 'split'}
+              onPlay={() => videoPreviewRef?.pause()}
+              platformLabel={activeTarget === 'youtube'
+                ? i18n.t.platformShort.youtube_shorts
+                : i18n.platformName(activeTarget)}
+              caption={activeVerticalCaption}
+              {renderedClip}
+              thumbPath={renderedClip?.thumbnail_path ?? (ytThumbPath.trim() || null)}
+              durationSec={renderedClip?.duration_sec ?? Math.max(1, clipEnd - clipStart)}
+              karaokeEnabled={burnSubtitles && karaokeSubtitles}
+              {subtitleStyle}
+              autoTrackEnabled={autoTrackFace}
+              sampleSubtitleLine={activeSampleSubtitleLine}
+              {hookBannerText}
+              onOpenFolder={(p) => void openRenderedFolder(p)}
+              onUseForPublish={renderedClip
+                ? () => renderedClip && useClipForShortPlatforms(renderedClip)
+                : undefined}
+            />
+          </div>
         </div>
       </section>
 
@@ -3261,6 +3346,7 @@
               onAddCurrentRangeToMontage={addCurrentRangeToMontage}
               onSelectMontagePlan={selectMontagePlan}
               onPreviewMontageSegment={(startSec, endSec) => {
+                verticalPreviewRef?.pause();
                 previewStageMode = 'source';
                 videoPreviewRef?.playSegment(startSec, endSec);
               }}
@@ -3467,10 +3553,11 @@
       bind:renderedClip
       bind:publishMediaOverrides
       bind:scheduleLocal
+      bind:appliedSlotNotice
       bind:activeSchedPreset
       bind:batchOpen
       bind:batchTargets
-      bind:batchStaggerHours
+      bind:batchStaggerSeconds
       {canPublish}
       onCopyActive={copyActivePlatformCopy}
       onCheckCompliance={checkCompliance}
@@ -3524,15 +3611,34 @@
 
   .studio-grid {
     display: grid;
-    grid-template-columns: minmax(0, 1.06fr) minmax(0, 1fr);
-    gap: 16px;
+    grid-template-columns: minmax(0, 1.55fr) minmax(360px, 0.95fr);
+    gap: 18px;
     align-items: start;
   }
 
   .col {
     display: flex;
     flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+  }
+
+  .stage-monitors {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 14px;
+    align-items: start;
+  }
+
+  .stage-monitors.is-split {
+    grid-template-columns: minmax(0, 1.55fr) minmax(220px, 0.85fr);
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+  }
+
+  .stage-pane {
     min-width: 0;
   }
 
@@ -3598,33 +3704,36 @@
   }
 
   .tools-deck-panel {
-    padding: 0;
-    overflow: hidden;
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
 
   .tool-tabs {
-    display: flex;
+    display: inline-flex;
     flex-wrap: wrap;
+    align-self: flex-start;
     gap: 4px;
-    padding: 10px 12px 0;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-surface);
+    padding: 4px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
   }
 
   .tool-tab {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-height: 36px;
-    padding: 6px 11px;
+    min-height: 34px;
+    padding: 5px 11px;
     border: 1px solid transparent;
-    border-bottom: none;
-    border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+    border-radius: var(--radius-sm);
     background: transparent;
     color: var(--text-muted);
     font-size: 12px;
     font-weight: 600;
-    transition: color 140ms ease, background-color 140ms ease;
+    transition: color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
   }
 
   .tool-tab:hover {
@@ -3632,10 +3741,11 @@
   }
 
   .tool-tab.active {
-    background: var(--bg-elevated);
+    background: var(--bg-surface);
     border-color: var(--border);
-    color: var(--accent);
+    color: var(--text);
     font-weight: 700;
+    box-shadow: var(--shadow-card);
   }
 
   .tool-count {
@@ -3647,11 +3757,11 @@
     width: 6px;
     height: 6px;
     border-radius: 50%;
-    background: var(--accent);
+    background: var(--emerald);
   }
 
   .tool-body {
-    padding: 14px;
+    padding: 0;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -3661,8 +3771,14 @@
     margin-top: 10px;
   }
 
-  @media (max-width: 1080px) {
+  @media (max-width: 1240px) {
     .studio-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @media (max-width: 1120px) {
+    .stage-monitors.is-split {
       grid-template-columns: minmax(0, 1fr);
     }
   }

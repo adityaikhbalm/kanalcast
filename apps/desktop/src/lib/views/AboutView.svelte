@@ -436,6 +436,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
     padding: 20px;
+    box-shadow: var(--shadow-card);
     display: flex;
     flex-direction: column;
     gap: 14px;
@@ -506,9 +507,9 @@
   }
 
   .tag-ok {
-    background: var(--accent-soft);
-    color: var(--accent);
-    border: 1px solid var(--accent-border);
+    background: var(--emerald-soft);
+    color: var(--emerald-text);
+    border: 1px solid var(--emerald-border);
   }
 
   .toggle-card {
@@ -716,11 +717,12 @@
   }
 
   .sec-icon {
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--emerald-soft);
+    color: var(--emerald-text);
+    border: 1px solid var(--emerald-border);
     display: grid;
     place-items: center;
     flex-shrink: 0;
@@ -791,8 +793,9 @@
   }
 
   .status-badge.ok {
-    background: var(--accent-soft);
-    color: var(--accent);
+    background: var(--emerald-soft);
+    color: var(--emerald-text);
+    border: 1px solid var(--emerald-border);
   }
 
   .status-badge.muted {

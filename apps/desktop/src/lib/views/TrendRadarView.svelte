@@ -531,7 +531,7 @@
   }
 
   .kpi-val.accent {
-    color: var(--accent);
+    color: var(--accent-text);
   }
 
   .kpi-unit {
@@ -586,9 +586,14 @@
   }
 
   .kw-chip.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .kw-chip.active .kw-cnt {
+    color: var(--accent-ink);
+    opacity: 0.85;
   }
 
   .kw-cnt {

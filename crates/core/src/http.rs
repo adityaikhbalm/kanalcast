@@ -475,7 +475,7 @@ fn secret_query_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier|key|code)=[^&\s"'<>]+"#,
+            r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier|key|code)=[^&\s"'<>,]+"#,
         )
         .unwrap()
     })
@@ -485,7 +485,7 @@ fn auth_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(Bearer|OAuth|x-api-key|x-goog-api-key|AWS4-HMAC-SHA256)(?:\s+|[:=]\s*)[A-Za-z0-9._\-~+/=,*]{8,}"#,
+            r#"(?i)\b(Bearer|OAuth|x-api-key|x-goog-api-key)(?:\s+|[:=]\s*)[A-Za-z0-9._\-~+/=,*]{8,}|\b(AWS4-HMAC-SHA256)\s+[^\r\n"']+"#,
         )
         .unwrap()
     })
@@ -504,7 +504,7 @@ fn json_secret_field_re() -> &'static Regex {
 fn provider_key_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|EAA[A-Za-z0-9]{16,}|ya29\.[A-Za-z0-9._\-]{12,}|1//0[A-Za-z0-9._\-]{12,}|act\.[A-Za-z0-9._\-]{12,}|rft\.[A-Za-z0-9._\-]{12,})"#)
+        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|EAA[A-Za-z0-9]{16,}|(?:TH|IG)[A-Za-z0-9_\-]{16,}|ya29\.[A-Za-z0-9._\-]{12,}|1//0[A-Za-z0-9._\-]{12,}|act\.[A-Za-z0-9._\-]{12,}|rft\.[A-Za-z0-9._\-]{12,})"#)
             .unwrap()
     })
 }
@@ -513,7 +513,7 @@ fn provider_key_prefix_re() -> &'static Regex {
 /// and echoed provider key prefixes before storing in SQLite, showing in UI toasts, or printing to CI logs.
 pub fn sanitize_error_text(body: &str, max_chars: usize) -> String {
     let step1 = secret_query_re().replace_all(body.trim(), "$1=[redacted]");
-    let step2 = auth_header_re().replace_all(&step1, "$1 [redacted]");
+    let step2 = auth_header_re().replace_all(&step1, "$1$2 [redacted]");
     let step3 = json_secret_field_re().replace_all(&step2, "${1}[redacted]${2}");
     let step4 = provider_key_prefix_re().replace_all(&step3, "[redacted-key]");
     step4.chars().take(max_chars).collect()
@@ -725,5 +725,20 @@ mod tests {
         assert!(!clean.contains("exampleRefresh987654"));
         assert!(!clean.contains("exampleTiktokAccess12345"));
         assert!(!clean.contains("exampleTiktokRefresh1234"));
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_threads_ig_tokens_and_sigv4_headers() {
+        let fake_th = format!("{}{}", "TH", "AAQ1234567890abcdefXYZ");
+        let fake_ig = format!("{}{}", "IG", "AAW9876543210fedcbaQRS");
+        let sig_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let raw = format!(
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA12345678/20261208/auto/s3/aws4_request, SignedHeaders=host, Signature={sig_hex}\n{fake_th} {fake_ig}"
+        );
+        let clean = sanitize_error_text(&raw, 400);
+        assert!(!clean.contains(sig_hex));
+        assert!(!clean.contains("AKIA12345678"));
+        assert!(!clean.contains("AAQ1234567890abcdefXYZ"));
+        assert!(!clean.contains("AAW9876543210fedcbaQRS"));
     }
 }

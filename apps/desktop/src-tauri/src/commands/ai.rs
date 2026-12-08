@@ -30,71 +30,70 @@ pub async fn fetch_llm_models_cmd(
     base_url: Option<String>,
     use_whisper_key: Option<bool>,
 ) -> Result<Vec<String>, String> {
-    let cfg = tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .map_err(map_err)?
-        .map_err(map_err)?;
     let use_whisper = use_whisper_key.unwrap_or(false);
     let prov = provider.trim().to_ascii_lowercase();
-    let req_base = base_url
+    let req_base_owned = base_url
         .as_deref()
         .unwrap_or("")
         .trim()
-        .trim_end_matches('/');
+        .trim_end_matches('/')
+        .to_string();
 
-    // Prevent cross-provider/arbitrary-host key exfiltration: only attach stored cloud keys
-    // when targeting an official provider endpoint or the exact already-saved custom base URL.
-    let api_key = if use_whisper {
-        if prov != "openai" && prov != "openai_compatible" {
-            return Err(
-                "Whisper model discovery only supports OpenAI or OpenAI-compatible endpoints."
-                    .into(),
-            );
-        }
-        let saved_w = cfg.whisper_base_url.trim().trim_end_matches('/');
-        let req_is_openai_default =
-            req_base.is_empty() || req_base.eq_ignore_ascii_case("https://api.openai.com/v1");
-        if kanalcast_core::seo::is_localhost_url(req_base) {
-            None
-        } else if (!saved_w.is_empty() && req_base.eq_ignore_ascii_case(saved_w))
-            || (saved_w.is_empty() && req_is_openai_default)
-        {
-            let target_url = resolve_openai_models_url(req_base).map_err(map_err)?;
-            SecretStore::whisper_api_key_for_endpoint(&cfg, &target_url)
-        } else if saved_w.is_empty()
-            && cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
-            && !cfg.llm_base_url.trim().is_empty()
-            && req_base.eq_ignore_ascii_case(cfg.llm_base_url.trim().trim_end_matches('/'))
-        {
-            // Only fall back to the active LLM key (never a dedicated WHISPER_API_KEY) when sharing LLM host.
-            SecretStore::llm_api_key_for_provider(&cfg, &cfg.llm_provider)
+    // Prevent cross-provider/arbitrary-host key exfiltration and keep SecretStore reads off async workers.
+    let api_key = tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let req_base = req_base_owned.as_str();
+        if use_whisper {
+            if prov != "openai" && prov != "openai_compatible" {
+                return Err(
+                    "Whisper model discovery only supports OpenAI or OpenAI-compatible endpoints."
+                        .into(),
+                );
+            }
+            let saved_w = cfg.whisper_base_url.trim().trim_end_matches('/');
+            let req_is_openai_default =
+                req_base.is_empty() || req_base.eq_ignore_ascii_case("https://api.openai.com/v1");
+            if kanalcast_core::seo::is_localhost_url(req_base) {
+                Ok(None)
+            } else if (!saved_w.is_empty() && req_base.eq_ignore_ascii_case(saved_w))
+                || (saved_w.is_empty() && req_is_openai_default)
+            {
+                let target_url = resolve_openai_models_url(req_base).map_err(map_err)?;
+                Ok(SecretStore::whisper_api_key_for_endpoint(&cfg, &target_url))
+            } else if saved_w.is_empty()
+                && cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
+                && !cfg.llm_base_url.trim().is_empty()
+                && req_base.eq_ignore_ascii_case(cfg.llm_base_url.trim().trim_end_matches('/'))
+            {
+                Ok(SecretStore::llm_api_key_for_provider(&cfg, &cfg.llm_provider))
+            } else {
+                Err("Save your Whisper Base URL and API key first before fetching models.".into())
+            }
+        } else if prov == "openai_compatible" {
+            let saved_l = cfg.llm_base_url.trim().trim_end_matches('/');
+            if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
+                && !saved_l.is_empty()
+                && req_base.eq_ignore_ascii_case(saved_l)
+            {
+                Ok(SecretStore::llm_api_key_for_provider(&cfg, "openai_compatible"))
+            } else if kanalcast_core::seo::is_localhost_url(req_base) {
+                Ok(None)
+            } else {
+                Err(
+                    "Save your OpenAI-Compatible provider and Base URL in Settings first before fetching models with your stored API key."
+                        .into(),
+                )
+            }
+        } else if cfg.llm_provider.eq_ignore_ascii_case(&prov) {
+            Ok(SecretStore::llm_api_key_for_provider(&cfg, &prov))
         } else {
-            return Err(
-                "Save your Whisper Base URL and API key first before fetching models.".into(),
-            );
+            Err(format!(
+                "Save provider '{prov}' and its API key in Settings first before fetching its model list."
+            ))
         }
-    } else if prov == "openai_compatible" {
-        let saved_l = cfg.llm_base_url.trim().trim_end_matches('/');
-        if cfg.llm_provider.eq_ignore_ascii_case("openai_compatible")
-            && !saved_l.is_empty()
-            && req_base.eq_ignore_ascii_case(saved_l)
-        {
-            SecretStore::llm_api_key_for_provider(&cfg, "openai_compatible")
-        } else if kanalcast_core::seo::is_localhost_url(req_base) {
-            None
-        } else {
-            return Err(
-                "Save your OpenAI-Compatible provider and Base URL in Settings first before fetching models with your stored API key."
-                    .into(),
-            );
-        }
-    } else if cfg.llm_provider.eq_ignore_ascii_case(&prov) {
-        SecretStore::llm_api_key_for_provider(&cfg, &prov)
-    } else {
-        return Err(format!(
-            "Save provider '{prov}' and its API key in Settings first before fetching its model list."
-        ));
-    };
+    })
+    .await
+    .map_err(map_err)??;
 
     fetch_available_models(&provider, base_url.as_deref(), api_key.as_deref())
         .await
@@ -104,11 +103,13 @@ pub async fn fetch_llm_models_cmd(
 #[tauri::command]
 pub async fn transcribe_video_srt_cmd(video_path: String) -> Result<String, String> {
     let vp = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&vp, "video", true)?;
-    let cfg = tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .map_err(map_err)?
-        .map_err(map_err)?;
+    let vp_check = vp.clone();
+    let cfg = tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&vp_check, "video", true)?;
+        AppConfig::load().map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
     transcribe_video_to_srt(&vp, &cfg).await.map_err(map_err)
 }
 
@@ -118,20 +119,19 @@ pub async fn transcribe_video_detailed_cmd(
     save_srt_path: Option<String>,
 ) -> Result<TranscriptResult, String> {
     let vp = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&vp, "video", true)?;
-    let save_p = if let Some(ref raw) = save_srt_path {
-        let p = PathBuf::from(raw.trim());
-        validate_local_ipc_path(&p, "subtitle output", true)?;
-        validate_allowed_extension(&p, &["srt", "vtt"], "subtitle")?;
-        Some(p)
-    } else {
-        None
-    };
-
-    let cfg = tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .map_err(map_err)?
-        .map_err(map_err)?;
+    let vp_check = vp.clone();
+    let save_p_raw = save_srt_path.map(|s| PathBuf::from(s.trim()));
+    let (cfg, save_p) = tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&vp_check, "video", true)?;
+        if let Some(ref p) = save_p_raw {
+            validate_local_ipc_path(p, "subtitle output", true)?;
+            validate_allowed_extension(p, &["srt", "vtt"], "subtitle")?;
+        }
+        let cfg = AppConfig::load().map_err(map_err)?;
+        Ok::<(AppConfig, Option<PathBuf>), String>((cfg, save_p_raw))
+    })
+    .await
+    .map_err(map_err)??;
     let result = transcribe_video_detailed(&vp, &cfg).await.map_err(map_err)?;
 
     if let Some(sp) = save_p {
@@ -213,14 +213,17 @@ async fn load_words_for_project_srt(
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(fallback_srt));
 
-    if validate_local_ipc_path(&candidate_srt, "subtitle", true).is_ok() && candidate_srt.is_file()
-    {
-        tokio::task::spawn_blocking(move || load_words_sidecar(&candidate_srt))
-            .await
-            .unwrap_or(None)
-    } else {
-        None
-    }
+    tokio::task::spawn_blocking(move || {
+        if validate_local_ipc_path(&candidate_srt, "subtitle", true).is_ok()
+            && candidate_srt.is_file()
+        {
+            load_words_sidecar(&candidate_srt)
+        } else {
+            None
+        }
+    })
+    .await
+    .unwrap_or(None)
 }
 
 #[tauri::command]
@@ -284,8 +287,8 @@ pub async fn analyze_face_track_cmd(
     model_tier: Option<String>,
 ) -> Result<FaceTrackResult, String> {
     let vp = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&vp, "video", true)?;
     tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&vp, "video", true)?;
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
         let opts = TrackOptions {

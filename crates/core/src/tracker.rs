@@ -2,10 +2,12 @@ use crate::captions::TimeRemapper;
 use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
 use crate::models::{FaceTrackKeyframe, FaceTrackResult};
-use crate::vision::{self, DetectionKind, VisionDetection};
-use std::io::{BufReader, ErrorKind, Read};
+use crate::vision::{self, DetectionKind, VisionDetection, VisionSession};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, ErrorKind, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -79,6 +81,23 @@ pub fn analyze_subject_trajectory_with_options(
     end_sec: f64,
     opts: &TrackOptions,
 ) -> Result<FaceTrackResult> {
+    analyze_subject_trajectory_with_cancel(ffmpeg_bin, video_path, start_sec, end_sec, opts, None)
+}
+
+/// Analyzes `[start_sec, end_sec]` using installed ONNX detectors when available (`640x360 @ 4 fps`)
+/// or falls back cleanly to pure-Rust multi-cue saliency (`240x135 @ 4 fps`).
+/// Streams RGB24 frames incrementally from FFmpeg and honors cooperative cancellation via `AtomicBool`.
+pub fn analyze_subject_trajectory_with_cancel(
+    ffmpeg_bin: &str,
+    video_path: &Path,
+    start_sec: f64,
+    end_sec: f64,
+    opts: &TrackOptions,
+    cancel_flag: Option<&AtomicBool>,
+) -> Result<FaceTrackResult> {
+    if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        return Err(KanalCastError::Validation("Render cancelled by user.".into()));
+    }
     crate::media::validate_local_video_path(video_path)?;
     let cfg_probe = AppConfig {
         vision_subject_mode: opts.subject_mode.clone(),
@@ -86,7 +105,14 @@ pub fn analyze_subject_trajectory_with_options(
         ..AppConfig::default()
     };
     let status = vision::inspect_vision_status(&cfg_probe);
-    let use_ai = status.ready_for_active;
+    let vision_session = if status.ready_for_active {
+        VisionSession::load(&status.subject_mode, &status.model_tier)
+            .ok()
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let use_ai = vision_session.is_some();
     let (sample_w, sample_h) = if use_ai {
         (SAMPLE_AI_W, SAMPLE_AI_H)
     } else {
@@ -121,11 +147,16 @@ pub fn analyze_subject_trajectory_with_options(
         .spawn()
         .map_err(|e| KanalCastError::Media(format!("FFmpeg face-track sampling failed: {e}")))?;
 
-    let stderr_handle = child.stderr.take().map(|mut err| {
+    let stderr_handle = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
-            let mut s = String::new();
-            let _ = err.read_to_string(&mut s);
-            s
+            let mut ring: VecDeque<String> = VecDeque::with_capacity(32);
+            for line in BufReader::new(err).lines().map_while(std::result::Result::ok) {
+                if ring.len() >= 32 {
+                    ring.pop_front();
+                }
+                ring.push_back(line);
+            }
+            ring.into_iter().collect::<Vec<_>>().join("\n")
         })
     });
     let stdout = child.stdout.take().ok_or_else(|| {
@@ -156,21 +187,29 @@ pub fn analyze_subject_trajectory_with_options(
     };
 
     loop {
+        if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            drop(reader);
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = stderr_handle {
+                let _ = h.join();
+            }
+            return Err(KanalCastError::Validation("Render cancelled by user.".into()));
+        }
         match reader.read_exact(&mut curr_buf) {
             Ok(()) => {
                 let idx = frames_analyzed;
                 let time_sec = (idx as f64) / SAMPLE_FPS.max(0.5);
                 let prev_slice = if has_prev { Some(prev_buf.as_slice()) } else { None };
-                let (kf, has_face, is_cut) = if use_ai {
+                let (kf, has_face, is_cut) = if let Some(ref session) = vision_session {
                     analyze_ai_frame(
+                        session,
                         &curr_buf,
                         prev_slice,
                         sample_w,
                         sample_h,
                         time_sec,
                         idx,
-                        &status.subject_mode,
-                        &status.model_tier,
                         win_w,
                         half_win,
                         &mut prev_center,
@@ -372,14 +411,13 @@ pub fn select_primary_detection_center(
 
 #[allow(clippy::too_many_arguments)]
 fn analyze_ai_frame(
+    session: &VisionSession,
     frame: &[u8],
     prev: Option<&[u8]>,
     w: usize,
     h: usize,
     time_sec: f64,
     idx: usize,
-    subject_mode: &str,
-    model_tier: &str,
     win_w: usize,
     half_win: usize,
     prev_center: &mut f32,
@@ -394,8 +432,7 @@ fn analyze_ai_frame(
         *hold_frames = 0;
     }
 
-    let (dets, active_ids) =
-        vision::infer_on_rgb_frame(frame, w, h, subject_mode, model_tier).unwrap_or_default();
+    let (dets, active_ids) = session.infer_on_rgb_frame(frame, w, h);
     if active_ids.is_empty() && idx == 0 {
         *active_engine = "heuristic_fallback".into();
     }
@@ -440,6 +477,7 @@ fn analyze_rgb_frames_with_ai(
     subject_mode: &str,
     model_tier: &str,
 ) -> FaceTrackResult {
+    let session = VisionSession::load(subject_mode, model_tier).ok();
     let mut raw_points: Vec<FaceTrackKeyframe> = Vec::with_capacity(frames.len());
     let mut face_frames = 0usize;
     let mut scene_cuts = 0usize;
@@ -452,21 +490,24 @@ fn analyze_rgb_frames_with_ai(
     for (idx, frame) in frames.iter().enumerate() {
         let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
         let time_sec = (idx as f64) / fps.max(0.5);
-        let (kf, has_face, is_cut) = analyze_ai_frame(
-            frame,
-            prev,
-            w,
-            h,
-            time_sec,
-            idx,
-            subject_mode,
-            model_tier,
-            win_w,
-            half_win,
-            &mut prev_center,
-            &mut hold_frames,
-            &mut active_engine,
-        );
+        let (kf, has_face, is_cut) = if let Some(ref s) = session {
+            analyze_ai_frame(
+                s,
+                frame,
+                prev,
+                w,
+                h,
+                time_sec,
+                idx,
+                win_w,
+                half_win,
+                &mut prev_center,
+                &mut hold_frames,
+                &mut active_engine,
+            )
+        } else {
+            analyze_heuristic_frame(frame, prev, w, h, time_sec, win_w, half_win)
+        };
         if has_face {
             face_frames += 1;
         }

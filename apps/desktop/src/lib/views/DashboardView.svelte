@@ -330,7 +330,7 @@
                   <div class="quick-step-head">
                     <span class="quick-step-num mono">1</span>
                     <strong class="quick-step-title">{i18n.t.dashboard.stepStudioTitle}</strong>
-                    <span class="tag {ffmpegReady ? 'tag-accent' : 'tag-amber'}">
+                    <span class="tag {ffmpegReady ? 'tag-emerald' : 'tag-amber'}">
                       {ffmpegReady ? i18n.t.dashboard.stepReadyTag : i18n.t.chrome.ffmpegCheck}
                     </span>
                   </div>
@@ -345,7 +345,7 @@
                   <div class="quick-step-head">
                     <span class="quick-step-num mono">2</span>
                     <strong class="quick-step-title">{i18n.t.dashboard.stepAccountsTitle}</strong>
-                    <span class="tag {connectedCount > 0 ? 'tag-accent' : 'tag-neutral'} mono">
+                    <span class="tag {connectedCount > 0 ? 'tag-emerald' : 'tag-neutral'} mono">
                       {connectedCount}/{totalPlatforms}
                     </span>
                   </div>
@@ -360,7 +360,7 @@
                   <div class="quick-step-head">
                     <span class="quick-step-num mono">3</span>
                     <strong class="quick-step-title">{i18n.t.dashboard.stepAiTitle}</strong>
-                    <span class="tag {aiOrWhisperReady ? 'tag-accent' : 'tag-neutral'}">
+                    <span class="tag {aiOrWhisperReady ? 'tag-emerald' : 'tag-neutral'}">
                       {aiOrWhisperReady
                         ? i18n.t.dashboard.stepReadyTag
                         : i18n.t.dashboard.stepOptionalTag}
@@ -439,130 +439,132 @@
       {/if}
     </section>
 
-    <!-- Primary Analytics Visuals -->
-    <section class="charts-grid">
-      <div class="panel">
-        <RetentionChart points={featuredRetention} />
-      </div>
-      <div class="panel">
-        <HeatmapGrid
-          heatmap={report.heatmap_wib}
-          platformHeatmaps={report.platform_heatmaps}
-          platformSources={report.platform_heatmap_sources}
-          industryHeatmaps={report.industry_heatmaps}
-          industrySources={report.industry_heatmap_sources}
-          mode={activeTimingMode}
-          onChangeMode={setTimingMode}
-          audienceTimezone={effectiveAudienceTz}
-          onChangeAudienceTimezone={handleAudienceTimezoneChange}
-          igRealtimeUpdatedAt={report.instagram_online_updated_at}
-          timezone={report.timezone}
-          {savingTimezone}
-          {onChangeTimezone}
-          onSelectSlot={onPickBestSlot}
-        />
-      </div>
-    </section>
-
-    <!-- Actionable Decisions: Diagnostics + Best Slots -->
-    <section class="decisions-grid">
-      <div class="panel">
-        <div class="block-head">
-          <h2 class="section-title">{i18n.t.dashboard.diagnosticsTitle}</h2>
-          <span class="mono count-chip">{report.diagnostics.length}</span>
+    <!-- Asymmetric 2-Column Analytics Workspace (5/12 Left + 7/12 Right) -->
+    <section class="analytics-bento">
+      <div class="bento-col-left">
+        <div class="panel">
+          <RetentionChart points={featuredRetention} />
         </div>
 
-        <div class="diag-list">
-          {#each report.diagnostics as rawDiag}
-            {@const diag = i18n.localizeDiagnostic(rawDiag)}
-            {@const sev = severityMeta(rawDiag.severity)}
-            <article class="diag-item">
-              <div class="diag-top">
-                <span class="tag {sev.cls}">{sev.label}</span>
-                <strong class="diag-metric">{diag.metric}</strong>
-                {#if rawDiag.platform}
-                  <span class="tag tag-neutral">{i18n.platformName(rawDiag.platform)}</span>
-                {/if}
-              </div>
-              <p class="diag-summary">{diag.summary}</p>
-              <p class="diag-action">
-                <span class="action-prefix">{i18n.t.dashboard.actionPrefix}</span>
-                {diag.action}
-              </p>
-            </article>
-          {/each}
-        </div>
-      </div>
+        <div class="panel">
+          <div class="block-head">
+            <h2 class="section-title">{i18n.t.dashboard.diagnosticsTitle}</h2>
+            <span class="mono count-chip">{report.diagnostics.length}</span>
+          </div>
 
-      <div class="panel">
-        <div class="block-head">
-          <h2 class="section-title">{i18n.t.dashboard.bestSlotsTitle}</h2>
-          <div class="slot-head-chips">
-            {#if hasIndustryHeatmap}
-              <span class="tag {activeTimingMode === 'industry' ? 'tag-amber' : 'tag-accent'}">
-                {activeTimingMode === 'industry'
-                  ? i18n.t.heatmap.modeIndustryBtn
-                  : i18n.t.heatmap.modeAccountBtn}
-              </span>
-            {/if}
-            <span class="mono count-chip">{formatTimezoneCompact(report.timezone)}</span>
+          <div class="diag-list">
+            {#each report.diagnostics as rawDiag}
+              {@const diag = i18n.localizeDiagnostic(rawDiag)}
+              {@const sev = severityMeta(rawDiag.severity)}
+              <article class="diag-item">
+                <div class="diag-top">
+                  <span class="tag {sev.cls}">{sev.label}</span>
+                  <strong class="diag-metric">{diag.metric}</strong>
+                  {#if rawDiag.platform}
+                    <span class="tag tag-neutral">{i18n.platformName(rawDiag.platform)}</span>
+                  {/if}
+                </div>
+                <p class="diag-summary">{diag.summary}</p>
+                <p class="diag-action">
+                  <span class="action-prefix">{i18n.t.dashboard.actionPrefix}</span>
+                  {diag.action}
+                </p>
+              </article>
+            {/each}
           </div>
         </div>
+      </div>
 
-        {#if displayedBestSlots.length > 0}
-          <div class="slot-list">
-            {#each displayedBestSlots as s}
-              <div class="slot-row">
-                <div class="slot-main">
-                  <div class="slot-top">
-                    <span class="tag tag-neutral">{i18n.platformName(s.platform)}</span>
-                    <strong class="slot-time">
-                      {i18n.weekdayLabel(s.weekday)}, {String(s.hour_local).padStart(2, '0')}:00
-                    </strong>
-                    {#if s.audienceWeekday !== null && s.audienceHour !== null}
-                      <span class="slot-aud-equiv mono">
-                        (= {i18n.weekdayLabel(s.audienceWeekday, true)} {String(s.audienceHour).padStart(2, '0')}:00 {formatTimezoneShort(effectiveAudienceTz)})
-                      </span>
-                    {/if}
+      <div class="bento-col-right">
+        <div class="panel">
+          <HeatmapGrid
+            heatmap={report.heatmap_wib}
+            platformHeatmaps={report.platform_heatmaps}
+            platformSources={report.platform_heatmap_sources}
+            industryHeatmaps={report.industry_heatmaps}
+            industrySources={report.industry_heatmap_sources}
+            mode={activeTimingMode}
+            onChangeMode={setTimingMode}
+            audienceTimezone={effectiveAudienceTz}
+            onChangeAudienceTimezone={handleAudienceTimezoneChange}
+            igRealtimeUpdatedAt={report.instagram_online_updated_at}
+            timezone={report.timezone}
+            {savingTimezone}
+            {onChangeTimezone}
+            onSelectSlot={onPickBestSlot}
+          />
+        </div>
+
+        <div class="panel">
+          <div class="block-head">
+            <h2 class="section-title">{i18n.t.dashboard.bestSlotsTitle}</h2>
+            <div class="slot-head-chips">
+              {#if hasIndustryHeatmap}
+                <span class="tag {activeTimingMode === 'industry' ? 'tag-amber' : 'tag-emerald'}">
+                  {activeTimingMode === 'industry'
+                    ? i18n.t.heatmap.modeIndustryBtn
+                    : i18n.t.heatmap.modeAccountBtn}
+                </span>
+              {/if}
+              <span class="mono count-chip">{formatTimezoneCompact(report.timezone)}</span>
+            </div>
+          </div>
+
+          {#if displayedBestSlots.length > 0}
+            <div class="slot-list">
+              {#each displayedBestSlots as s}
+                <div class="slot-row">
+                  <div class="slot-main">
+                    <div class="slot-top">
+                      <span class="tag tag-accent">{i18n.platformName(s.platform)}</span>
+                      <strong class="slot-time">
+                        {i18n.weekdayLabel(s.weekday)}, {String(s.hour_local).padStart(2, '0')}:00
+                      </strong>
+                      {#if s.audienceWeekday !== null && s.audienceHour !== null}
+                        <span class="slot-aud-equiv mono">
+                          (= {i18n.weekdayLabel(s.audienceWeekday, true)} {String(s.audienceHour).padStart(2, '0')}:00 {formatTimezoneShort(effectiveAudienceTz)})
+                        </span>
+                      {/if}
+                    </div>
+                    <div class="slot-src">{i18n.slotSourceLabel(s.source)}</div>
                   </div>
-                  <div class="slot-src">{i18n.slotSourceLabel(s.source)}</div>
+
+                  <div class="slot-right">
+                    <div class="slot-score mono" title={i18n.t.dashboard.slotScoreLabel}>
+                      {Math.round(s.score)}
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      onclick={() => onPickBestSlot(s.weekday, s.hour_local)}
+                    >
+                      {i18n.t.dashboard.useSlotBtn}
+                    </button>
+                  </div>
                 </div>
-
-                <div class="slot-right">
-                  <div class="slot-score mono" title={i18n.t.dashboard.slotScoreLabel}>
-                    {Math.round(s.score)}
-                  </div>
+              {/each}
+            </div>
+          {:else}
+            <div class="slot-empty" role="status">
+              <div class="slot-empty-head">
+                <Icon name="clock" size={16} />
+                <strong>{i18n.t.dashboard.bestSlotsEmptyTitle}</strong>
+              </div>
+              <p class="slot-empty-body">{i18n.t.dashboard.bestSlotsEmptyBody}</p>
+              {#if hasIndustryHeatmap && activeTimingMode === 'account'}
+                <div class="slot-empty-actions">
                   <button
                     type="button"
                     class="btn btn-sm"
-                    onclick={() => onPickBestSlot(s.weekday, s.hour_local)}
+                    onclick={() => setTimingMode('industry')}
                   >
-                    {i18n.t.dashboard.useSlotBtn}
+                    {i18n.t.heatmap.switchToIndustryBtn}
                   </button>
                 </div>
-              </div>
-            {/each}
-          </div>
-        {:else}
-          <div class="slot-empty" role="status">
-            <div class="slot-empty-head">
-              <Icon name="clock" size={16} />
-              <strong>{i18n.t.dashboard.bestSlotsEmptyTitle}</strong>
+              {/if}
             </div>
-            <p class="slot-empty-body">{i18n.t.dashboard.bestSlotsEmptyBody}</p>
-            {#if hasIndustryHeatmap && activeTimingMode === 'account'}
-              <div class="slot-empty-actions">
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onclick={() => setTimingMode('industry')}
-                >
-                  {i18n.t.heatmap.switchToIndustryBtn}
-                </button>
-              </div>
-            {/if}
-          </div>
-        {/if}
+          {/if}
+        </div>
       </div>
     </section>
 
@@ -846,7 +848,7 @@
   }
 
   .plat-dot.live {
-    background: var(--accent);
+    background: var(--emerald);
   }
 
   .plat-dot.warn {
@@ -926,9 +928,9 @@
   }
 
   .strip-chip.is-connected {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--text);
+    border-color: var(--emerald-border);
+    background: var(--emerald-soft);
+    color: var(--emerald-text);
   }
 
   .strip-chip.is-warn {
@@ -943,7 +945,7 @@
   }
 
   .strip-chip-sub.connected-text {
-    color: var(--accent);
+    color: var(--emerald-text);
     font-weight: 700;
   }
 
@@ -958,18 +960,19 @@
     margin-top: 4px;
   }
 
-  .charts-grid {
+  .analytics-bento {
     display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-    gap: 14px;
-    align-items: stretch;
+    grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+    gap: 16px;
+    align-items: start;
   }
 
-  .decisions-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
-    gap: 14px;
-    align-items: start;
+  .bento-col-left,
+  .bento-col-right {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
   }
 
   .block-head {
@@ -1082,10 +1085,10 @@
   }
 
   .slot-score {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
-    color: var(--amber);
-    min-width: 26px;
+    color: var(--emerald-text);
+    min-width: 28px;
     text-align: right;
   }
 
@@ -1176,8 +1179,7 @@
     .platform-grid {
       grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
     }
-    .charts-grid,
-    .decisions-grid {
+    .analytics-bento {
       grid-template-columns: minmax(0, 1fr);
     }
   }

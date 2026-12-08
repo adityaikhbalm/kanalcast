@@ -9,15 +9,24 @@
     jobs: ScheduledJob[];
     onRefresh: () => Promise<void>;
     onOpenStudio: () => void;
+    onScheduleDate?: (dateKey: string) => void;
   }
 
-  let { jobs, onRefresh, onOpenStudio }: Props = $props();
+  let { jobs, onRefresh, onOpenStudio, onScheduleDate }: Props = $props();
 
-  let viewMode = $state<'list' | 'calendar'>('list');
+  let viewMode = $state<'list' | 'week' | 'calendar'>('list');
   let filterPlatform = $state<string>('all');
   let filterStatus = $state<'all' | 'scheduled' | 'published' | 'failed'>('all');
   let selectedDateKey = $state<string | null>(null);
-  let currentMonthDate = $state(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+  let currentMonthDate = $state.raw(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
+  let currentWeekStart = $state.raw(startOfIsoWeek(new Date()));
+
+  function startOfIsoWeek(base: Date): Date {
+    const d = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+    const offset = (d.getDay() + 6) % 7; // Monday = 0
+    d.setDate(d.getDate() - offset);
+    return d;
+  }
 
   let running = $state(false);
   let retryingId = $state<string | null>(null);
@@ -41,7 +50,9 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  let filteredJobs = $derived.by(() => {
+  let todayKey = $derived(localDateKey(new Date()));
+
+  let baseFilteredJobs = $derived.by(() => {
     return jobs.filter((j) => {
       if (filterPlatform !== 'all') {
         if (filterPlatform === 'youtube_shorts') {
@@ -63,25 +74,37 @@
       } else if (filterStatus === 'failed' && j.status !== 'failed') {
         return false;
       }
-      if (selectedDateKey && localDateKey(j.scheduled_for) !== selectedDateKey) {
-        return false;
-      }
       return true;
     });
   });
 
-  function countForFilter(key: string): number {
-    if (key === 'all') return jobs.length;
-    if (key === 'youtube_shorts') {
-      return jobs.filter((j) => j.payload.kind === 'youtube' && j.payload.is_short).length;
+  let jobsByDay = $derived.by(() => {
+    const map: Record<string, ScheduledJob[]> = {};
+    for (const j of baseFilteredJobs) {
+      const k = localDateKey(j.scheduled_for);
+      (map[k] ??= []).push(j);
     }
-    return jobs.filter((j) => j.platform === key).length;
-  }
+    return map;
+  });
 
-  let stats = $derived.by(() => {
+  let filteredJobs = $derived.by(() => {
+    if (!selectedDateKey) return baseFilteredJobs;
+    return jobsByDay[selectedDateKey] ?? [];
+  });
+
+  let statsAndCounts = $derived.by(() => {
     let scheduled = 0;
     let published = 0;
     let failed = 0;
+    const byPlatform: Record<string, number> = {
+      all: jobs.length,
+      youtube: 0,
+      youtube_shorts: 0,
+      instagram: 0,
+      tiktok: 0,
+      facebook: 0,
+      threads: 0,
+    };
     for (const j of jobs) {
       if (
         j.status === 'scheduled_native' ||
@@ -94,18 +117,24 @@
       } else if (j.status === 'failed') {
         failed++;
       }
+      if (j.payload.kind === 'youtube' && j.payload.is_short) {
+        byPlatform.youtube_shorts = (byPlatform.youtube_shorts ?? 0) + 1;
+      }
+      byPlatform[j.platform] = (byPlatform[j.platform] ?? 0) + 1;
     }
-    return { total: jobs.length, scheduled, published, failed };
+    return {
+      stats: { total: jobs.length, scheduled, published, failed },
+      byPlatform,
+    };
   });
 
-  let jobsByDay = $derived.by(() => {
-    const map: Record<string, ScheduledJob[]> = {};
-    for (const j of jobs) {
-      const k = localDateKey(j.scheduled_for);
-      (map[k] ??= []).push(j);
-    }
-    return map;
-  });
+  let stats = $derived(statsAndCounts.stats);
+
+  function countForFilter(key: string): number {
+    return statsAndCounts.byPlatform[key] ?? 0;
+  }
+
+  let selectedDateIsPast = $derived(selectedDateKey !== null && selectedDateKey < todayKey);
 
   let monthTitle = $derived(
     currentMonthDate.toLocaleDateString(i18n.bcp47, { month: 'long', year: 'numeric' }),
@@ -140,7 +169,54 @@
       currentMonthDate.getMonth() + delta,
       1,
     );
+    selectedDateKey = null;
   }
+
+  function jumpToTodayMonth() {
+    const now = new Date();
+    currentMonthDate = new Date(now.getFullYear(), now.getMonth(), 1);
+    selectedDateKey = localDateKey(now);
+  }
+
+  function shiftWeek(deltaWeeks: number) {
+    const d = new Date(currentWeekStart);
+    d.setDate(d.getDate() + deltaWeeks * 7);
+    currentWeekStart = d;
+    selectedDateKey = null;
+  }
+
+  function jumpToTodayWeek() {
+    const now = new Date();
+    currentWeekStart = startOfIsoWeek(now);
+    selectedDateKey = localDateKey(now);
+  }
+
+  let weekDays = $derived.by(() => {
+    const todayKey = localDateKey(new Date());
+    return Array.from({ length: 7 }, (_, idx) => {
+      const d = new Date(currentWeekStart);
+      d.setDate(currentWeekStart.getDate() + idx);
+      const key = localDateKey(d);
+      const label = d.toLocaleDateString(i18n.bcp47, {
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+      });
+      return {
+        key,
+        label,
+        isToday: key === todayKey,
+        jobs: jobsByDay[key] ?? [],
+      };
+    });
+  });
+
+  let weekRangeTitle = $derived.by(() => {
+    const start = weekDays[0];
+    const end = weekDays[6];
+    if (!start || !end) return '';
+    return `${start.label} - ${end.label}`;
+  });
 
   async function runNow() {
     if (!isTauriRuntime()) {
@@ -251,7 +327,8 @@
   }
 
   function statusClass(st: JobStatus): string {
-    if (st === 'published' || st === 'scheduled_native') return 'tag-accent';
+    if (st === 'published') return 'tag-emerald';
+    if (st === 'scheduled_native') return 'tag-accent';
     if (st === 'scheduled_queue' || st === 'publishing') return 'tag-amber';
     if (st === 'failed') return 'tag-danger';
     return 'tag-neutral';
@@ -323,6 +400,15 @@
         </button>
         <button
           type="button"
+          class="view-opt {viewMode === 'week' ? 'active' : ''}"
+          aria-pressed={viewMode === 'week'}
+          onclick={() => (viewMode = 'week')}
+        >
+          <Icon name="calendar" size={14} />
+          <span>{i18n.t.calendar.viewWeekBtn}</span>
+        </button>
+        <button
+          type="button"
           class="view-opt {viewMode === 'calendar' ? 'active' : ''}"
           aria-pressed={viewMode === 'calendar'}
           onclick={() => (viewMode = 'calendar')}
@@ -350,7 +436,7 @@
     </div>
     <div class="panel summary-item">
       <span class="sum-label">{i18n.t.calendar.summaryPublished}</span>
-      <strong class="sum-val num accent">{stats.published}</strong>
+      <strong class="sum-val num emerald">{stats.published}</strong>
     </div>
     <div class="panel summary-item">
       <span class="sum-label">{i18n.t.calendar.summaryFailed}</span>
@@ -375,27 +461,106 @@
     </div>
   {/if}
 
+  <!-- Visual Weekly Calendar Strip -->
+  {#if viewMode === 'week'}
+    <section class="panel cal-grid-panel">
+      <div class="month-head">
+        <div class="month-nav-group">
+          <button
+            type="button"
+            class="btn btn-sm"
+            aria-label={i18n.t.calendar.prevWeekAria}
+            onclick={() => shiftWeek(-1)}
+          >
+            &lt;
+          </button>
+          <button type="button" class="btn btn-sm" onclick={jumpToTodayWeek}>
+            {i18n.t.calendar.todayBtn}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            aria-label={i18n.t.calendar.nextWeekAria}
+            onclick={() => shiftWeek(1)}
+          >
+            &gt;
+          </button>
+        </div>
+        <h2 class="section-title month-title">{weekRangeTitle}</h2>
+      </div>
+
+      <div class="week-grid">
+        {#each weekDays as day (day.key)}
+          <div
+            class="week-col {day.isToday ? 'today' : ''} {selectedDateKey === day.key ? 'selected' : ''}"
+          >
+            <button
+              type="button"
+              class="week-col-head"
+              aria-pressed={selectedDateKey === day.key}
+              onclick={() => (selectedDateKey = selectedDateKey === day.key ? null : day.key)}
+            >
+              <span class="week-day-label">{day.label}</span>
+              {#if day.jobs.length > 0}
+                <span class="day-count mono">{day.jobs.length}</span>
+              {/if}
+            </button>
+
+            <div class="week-col-body">
+              {#each day.jobs as wj (wj.id)}
+                <button
+                  type="button"
+                  class="week-job-chip {statusClass(wj.status)}"
+                  onclick={() => (selectedDateKey = day.key)}
+                  title={jobTitle(wj)}
+                >
+                  <span class="week-job-plat">{jobShortPlatform(wj)}</span>
+                  <span class="week-job-title">{jobTitle(wj)}</span>
+                </button>
+              {/each}
+            </div>
+
+            {#if onScheduleDate && day.key >= todayKey}
+              <button
+                type="button"
+                class="week-add-btn"
+                onclick={() => onScheduleDate?.(day.key)}
+              >
+                {i18n.t.calendar.scheduleShortBtn}
+              </button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    </section>
+  {/if}
+
   <!-- Visual Monthly Calendar Grid -->
   {#if viewMode === 'calendar'}
     <section class="panel cal-grid-panel">
       <div class="month-head">
-        <button
-          type="button"
-          class="btn btn-sm"
-          aria-label={i18n.t.calendar.prevMonthAria}
-          onclick={() => shiftMonth(-1)}
-        >
-          &lt;
-        </button>
+        <div class="month-nav-group">
+          <button
+            type="button"
+            class="btn btn-sm"
+            aria-label={i18n.t.calendar.prevMonthAria}
+            onclick={() => shiftMonth(-1)}
+          >
+            &lt;
+          </button>
+          <button type="button" class="btn btn-sm" onclick={jumpToTodayMonth}>
+            {i18n.t.calendar.todayBtn}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            aria-label={i18n.t.calendar.nextMonthAria}
+            onclick={() => shiftMonth(1)}
+          >
+            &gt;
+          </button>
+        </div>
         <h2 class="section-title month-title">{monthTitle}</h2>
-        <button
-          type="button"
-          class="btn btn-sm"
-          aria-label={i18n.t.calendar.nextMonthAria}
-          onclick={() => shiftMonth(1)}
-        >
-          &gt;
-        </button>
       </div>
 
       <div class="month-weekdays">
@@ -411,6 +576,7 @@
             class="day-cell {cell.inMonth ? '' : 'out-month'} {cell.isToday
               ? 'today'
               : ''} {selectedDateKey === cell.key ? 'selected' : ''}"
+            aria-pressed={selectedDateKey === cell.key}
             onclick={() => (selectedDateKey = selectedDateKey === cell.key ? null : cell.key)}
           >
             <div class="day-top">
@@ -429,21 +595,33 @@
           </button>
         {/each}
       </div>
-
-      {#if selectedDateKey}
-        <div class="day-filter-bar">
-          <span>
-            {i18n.t.calendar.selectedDayLabel}: <strong class="mono">{selectedDateKey}</strong>
-          </span>
-          <button type="button" class="btn btn-sm" onclick={() => (selectedDateKey = null)}>
-            {i18n.t.calendar.showAllDaysBtn}
-          </button>
-        </div>
-      {/if}
     </section>
   {/if}
 
   <section class="panel table-panel">
+    {#if selectedDateKey}
+      <div class="day-filter-bar">
+        <span>
+          {i18n.t.calendar.selectedDayLabel}: <strong class="mono">{selectedDateKey}</strong>
+          <span class="day-filter-count mono">({(jobsByDay[selectedDateKey] ?? []).length})</span>
+        </span>
+        <div class="day-filter-actions">
+          {#if onScheduleDate && !selectedDateIsPast}
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              onclick={() => onScheduleDate?.(selectedDateKey!)}
+            >
+              <Icon name="plus" size={13} />
+              <span>{i18n.t.calendar.scheduleOnDateBtn}</span>
+            </button>
+          {/if}
+          <button type="button" class="btn btn-sm" onclick={() => (selectedDateKey = null)}>
+            {i18n.t.calendar.showAllDaysBtn}
+          </button>
+        </div>
+      </div>
+    {/if}
     <div class="filters-bar">
       <div class="filter-row" role="group" aria-label={i18n.t.platforms.all}>
         {#each filterKeys as key}
@@ -483,10 +661,52 @@
         </div>
         <h2 class="empty-title">{i18n.t.calendar.emptyTitle}</h2>
         <p class="empty-body">{i18n.t.calendar.emptyBody}</p>
-        <button type="button" class="btn btn-primary" onclick={onOpenStudio}>
-          <Icon name="frame" size={15} />
-          <span>{i18n.t.calendar.emptyCta}</span>
-        </button>
+        <div class="empty-actions">
+          {#if selectedDateKey && onScheduleDate && !selectedDateIsPast}
+            <button
+              type="button"
+              class="btn btn-primary"
+              onclick={() => onScheduleDate?.(selectedDateKey!)}
+            >
+              <Icon name="plus" size={15} />
+              <span>{i18n.t.calendar.scheduleOnDateBtn} ({selectedDateKey})</span>
+            </button>
+          {:else}
+            <button type="button" class="btn btn-primary" onclick={onOpenStudio}>
+              <Icon name="frame" size={15} />
+              <span>{i18n.t.calendar.emptyCta}</span>
+            </button>
+          {/if}
+          {#if jobs.length > 0 && (selectedDateKey || filterPlatform !== 'all' || filterStatus !== 'all')}
+            <button
+              type="button"
+              class="btn"
+              onclick={() => {
+                selectedDateKey = null;
+                filterPlatform = 'all';
+                filterStatus = 'all';
+              }}
+            >
+              {i18n.t.calendar.showAllDaysBtn}
+            </button>
+          {/if}
+        </div>
+        <div class="delivery-cards">
+          <div class="delivery-card">
+            <span class="delivery-ico accent"><Icon name="send" size={16} /></span>
+            <div>
+              <strong class="delivery-title">{i18n.t.calendar.nativeCardTitle}</strong>
+              <p class="delivery-desc">{i18n.t.calendar.nativeCardDesc}</p>
+            </div>
+          </div>
+          <div class="delivery-card">
+            <span class="delivery-ico emerald"><Icon name="refresh" size={16} /></span>
+            <div>
+              <strong class="delivery-title">{i18n.t.calendar.cronCardTitle}</strong>
+              <p class="delivery-desc">{i18n.t.calendar.cronCardDesc}</p>
+            </div>
+          </div>
+        </div>
       </div>
     {:else}
       <div class="table-scroll">
@@ -691,15 +911,19 @@
   }
 
   .sum-val.accent {
-    color: var(--accent);
+    color: var(--accent-text);
+  }
+
+  .sum-val.emerald {
+    color: var(--emerald-text);
   }
 
   .sum-val.amber {
-    color: var(--amber);
+    color: var(--amber-text);
   }
 
   .sum-val.danger {
-    color: var(--danger);
+    color: var(--danger-text);
   }
 
   .run-notes {
@@ -718,7 +942,14 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex-wrap: wrap;
     gap: 10px;
+  }
+
+  .month-nav-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .month-title {
@@ -744,9 +975,107 @@
     gap: 6px;
   }
 
+  .week-grid {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .week-col {
+    min-height: 170px;
+    padding: 10px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-inset);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .week-col.today {
+    border-color: var(--accent);
+  }
+
+  .week-col.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent);
+  }
+
+  .week-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+  }
+
+  .week-day-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .week-col.today .week-day-label {
+    color: var(--accent-text);
+  }
+
+  .week-col-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .week-job-chip {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 5px 7px;
+    border-radius: var(--radius-sm);
+    text-align: left;
+    min-width: 0;
+  }
+
+  .week-job-plat {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+  }
+
+  .week-job-title {
+    font-size: 11px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .week-add-btn {
+    margin-top: auto;
+    padding: 5px 8px;
+    border-radius: var(--radius-sm);
+    border: 1px dashed var(--border-strong);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 600;
+    transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+  }
+
+  .week-add-btn:hover {
+    border-color: var(--accent);
+    background: var(--bg-surface);
+    color: var(--accent-text);
+  }
+
   .day-cell {
-    min-height: 76px;
-    padding: 6px 7px;
+    min-height: 78px;
+    padding: 7px 8px;
     border-radius: var(--radius-md);
     border: 1px solid var(--border);
     background: var(--bg-inset);
@@ -755,6 +1084,12 @@
     align-items: stretch;
     gap: 5px;
     text-align: left;
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .day-cell:hover {
+    border-color: var(--accent-border);
+    background: var(--bg-hover);
   }
 
   .day-cell.out-month {
@@ -784,7 +1119,7 @@
 
   .day-count {
     font-size: 10.5px;
-    color: var(--accent);
+    color: var(--accent-text);
     font-weight: 700;
   }
 
@@ -809,10 +1144,24 @@
     align-items: center;
     justify-content: space-between;
     flex-wrap: wrap;
-    gap: 8px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
     font-size: 12.5px;
+  }
+
+  .day-filter-count {
+    color: var(--text-muted);
+    margin-left: 4px;
+  }
+
+  .day-filter-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .table-panel {
@@ -875,9 +1224,15 @@
   }
 
   .filter-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+  }
+
+  .filter-btn.active .filter-count {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: transparent;
+    color: var(--accent-ink);
   }
 
   .table-scroll {
@@ -912,7 +1267,7 @@
 
   .note-txt {
     font-size: 12px;
-    color: var(--amber);
+    color: var(--amber-text);
     margin-top: 3px;
   }
 
@@ -954,7 +1309,10 @@
   }
 
   .empty-state {
-    padding: 40px 20px;
+    padding: 36px 20px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px dashed var(--border-strong);
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -962,13 +1320,74 @@
     gap: 10px;
   }
 
+  .empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 2px;
+  }
+
+  .delivery-cards {
+    margin-top: 10px;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    width: 100%;
+    max-width: 680px;
+    text-align: left;
+  }
+
+  .delivery-card {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+
+  .delivery-ico {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-sm);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .delivery-ico.accent {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+
+  .delivery-ico.emerald {
+    background: var(--emerald-soft);
+    color: var(--emerald-text);
+  }
+
+  .delivery-title {
+    display: block;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text);
+  }
+
+  .delivery-desc {
+    margin: 3px 0 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
   .empty-icon {
     width: 48px;
     height: 48px;
     border-radius: var(--radius-lg);
-    background: var(--accent-soft);
-    border: 1px solid var(--accent-border);
-    color: var(--accent);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--accent-text);
     display: grid;
     place-items: center;
   }
@@ -982,13 +1401,22 @@
   .empty-body {
     margin: 0 0 6px 0;
     color: var(--text-muted);
-    max-width: 44ch;
+    max-width: 48ch;
     font-size: 13px;
+  }
+
+  @media (max-width: 960px) {
+    .week-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
   }
 
   @media (max-width: 820px) {
     .summary-strip {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .delivery-cards {
+      grid-template-columns: minmax(0, 1fr);
     }
     .day-cell {
       min-height: 54px;

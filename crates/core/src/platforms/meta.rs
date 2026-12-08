@@ -452,11 +452,11 @@ impl MetaClient {
                 "Instagram rupload URL",
             )?
             .to_string();
-            let bytes = tokio::fs::read(path).await?;
-            let file_size = bytes.len();
+            let file_size = tokio::fs::metadata(path).await?.len();
             if file_size == 0 {
                 return Err(KanalCastError::Validation("Video file is empty.".into()));
             }
+            let file = tokio::fs::File::open(path).await?;
             let xfer = self
                 .upload_http
                 .post(&upload_uri)
@@ -464,7 +464,8 @@ impl MetaClient {
                 .header("offset", "0")
                 .header("file_size", file_size.to_string())
                 .header("Content-Type", "application/octet-stream")
-                .body(bytes)
+                .header(reqwest::header::CONTENT_LENGTH, file_size)
+                .body(reqwest::Body::from(file))
                 .send()
                 .await?;
             if !xfer.status().is_success() {
@@ -670,18 +671,19 @@ impl MetaClient {
 
             let xfer = match source {
                 MediaSource::LocalFile(path) => {
-                    let bytes = tokio::fs::read(path).await?;
-                    let file_size = bytes.len();
+                    let file_size = tokio::fs::metadata(path).await?.len();
                     if file_size == 0 {
                         return Err(KanalCastError::Validation("Video file is empty.".into()));
                     }
+                    let file = tokio::fs::File::open(path).await?;
                     self.upload_http
                         .post(&upload_url)
                         .header("Authorization", format!("OAuth {page_token}"))
                         .header("offset", "0")
                         .header("file_size", file_size.to_string())
                         .header("Content-Type", "application/octet-stream")
-                        .body(bytes)
+                        .header(reqwest::header::CONTENT_LENGTH, file_size)
+                        .body(reqwest::Body::from(file))
                         .send()
                         .await?
                 }
@@ -761,10 +763,11 @@ impl MetaClient {
         // Standard Facebook Page Video endpoint with native scheduling
         let (resp, native_scheduled): (serde_json::Value, bool) = match source {
             MediaSource::LocalFile(path) => {
-                let bytes = tokio::fs::read(path).await?;
-                if bytes.is_empty() {
+                let file_size = tokio::fs::metadata(path).await?.len();
+                if file_size == 0 {
                     return Err(KanalCastError::Validation("Video file is empty.".into()));
                 }
+                let file = tokio::fs::File::open(path).await?;
                 let filename = path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -775,10 +778,13 @@ impl MetaClient {
                     .text("description", opts.description.clone())
                     .part(
                         "source",
-                        reqwest::multipart::Part::bytes(bytes)
-                            .file_name(filename)
-                            .mime_str("video/mp4")
-                            .map_err(|e| KanalCastError::Media(e.to_string()))?,
+                        reqwest::multipart::Part::stream_with_length(
+                            reqwest::Body::from(file),
+                            file_size,
+                        )
+                        .file_name(filename)
+                        .mime_str("video/mp4")
+                        .map_err(|e| KanalCastError::Media(e.to_string()))?,
                     );
                 let native = if let Some(sched) = opts.scheduled_publish_time {
                     form = form
@@ -894,10 +900,11 @@ impl MetaClient {
 
         let mut out = Vec::new();
         for item in list["data"].as_array().cloned().unwrap_or_default() {
-            let id = item["id"].as_str().unwrap_or_default().to_string();
-            if id.is_empty() {
+            let id_raw = item["id"].as_str().unwrap_or_default();
+            let Ok(id_clean) = validate_numeric_id(id_raw, "Instagram media ID") else {
                 continue;
-            }
+            };
+            let id = id_clean.to_string();
             let caption = item["caption"].as_str().unwrap_or("Instagram Post");
             let title: String = caption.lines().next().unwrap_or("Instagram Post").chars().take(80).collect();
             let published_at = item["timestamp"]
@@ -1073,10 +1080,11 @@ impl MetaClient {
 
         let mut out = Vec::new();
         for item in list["data"].as_array().cloned().unwrap_or_default() {
-            let id = item["id"].as_str().unwrap_or_default().to_string();
-            if id.is_empty() {
+            let id_raw = item["id"].as_str().unwrap_or_default();
+            let Ok(id_clean) = validate_numeric_id(id_raw, "Facebook video ID") else {
                 continue;
-            }
+            };
+            let id = id_clean.to_string();
             let title = item["title"]
                 .as_str()
                 .or_else(|| item["description"].as_str())

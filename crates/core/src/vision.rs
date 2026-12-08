@@ -3,7 +3,8 @@ use crate::error::{KanalCastError, Result};
 use crate::http::download_client;
 use crate::models::{VisionDownloadProgress, VisionModelInfo, VisionStatus};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
@@ -355,7 +356,7 @@ pub fn delete_vision_model(model_id: &str) -> Result<bool> {
     })?;
     let dest = vision_models_dir()?.join(spec.filename);
     if let Ok(mut cache) = model_cache().lock() {
-        cache.remove(spec.id);
+        cache.retain(|(id, _)| id != spec.id);
     }
     if let Ok(mut failed) = failed_model_cache().lock() {
         failed.remove(spec.id);
@@ -369,9 +370,11 @@ pub fn delete_vision_model(model_id: &str) -> Result<bool> {
 
 pub type RunnablePlan = Arc<TypedRunnableModel>;
 
-fn model_cache() -> &'static Mutex<HashMap<String, RunnablePlan>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, RunnablePlan>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+const MAX_CACHED_VISION_MODELS: usize = 3;
+
+fn model_cache() -> &'static Mutex<VecDeque<(String, RunnablePlan)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(String, RunnablePlan)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_VISION_MODELS)))
 }
 
 fn failed_model_cache() -> &'static Mutex<HashSet<String>> {
@@ -400,27 +403,54 @@ pub fn load_onnx_plan(path: &Path, input_w: usize, input_h: usize) -> Result<Run
 }
 
 fn get_cached_plan(spec: &VisionModelSpec, path: &Path) -> Result<RunnablePlan> {
-    if let Ok(guard) = model_cache().lock() {
-        if let Some(existing) = guard.get(spec.id) {
-            return Ok(Arc::clone(existing));
+    if let Ok(mut guard) = model_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(id, _)| id == spec.id) {
+            if let Some(entry) = guard.remove(pos) {
+                let plan = Arc::clone(&entry.1);
+                guard.push_back(entry);
+                return Ok(plan);
+            }
         }
     }
     let compiled = load_onnx_plan(path, spec.input_w, spec.input_h)?;
     if let Ok(mut guard) = model_cache().lock() {
-        guard.insert(spec.id.to_string(), Arc::clone(&compiled));
+        guard.retain(|(id, _)| id != spec.id);
+        while guard.len() >= MAX_CACHED_VISION_MODELS {
+            guard.pop_front();
+        }
+        guard.push_back((spec.id.to_string(), Arc::clone(&compiled)));
     }
     Ok(compiled)
 }
 
-fn tvalue_to_vec_f32(tv: &TValue) -> Result<Vec<f32>> {
+fn tvalue_borrow_f32(tv: &TValue) -> Result<Cow<'_, [f32]>> {
     let view = tv
         .to_plain_array_view::<f32>()
         .map_err(|e| KanalCastError::Media(format!("ONNX output view err: {e}")))?;
-    if let Some(sl) = view.as_slice() {
-        Ok(sl.to_vec())
+    if let Some(sl) = view.to_slice() {
+        Ok(Cow::Borrowed(sl))
     } else {
-        Ok(view.iter().copied().collect())
+        Ok(Cow::Owned(view.iter().copied().collect()))
     }
+}
+
+fn build_yolox_grid(input_w: usize, input_h: usize) -> Vec<(f32, f32, f32)> {
+    let strides = [8usize, 16, 32];
+    let cap: usize = strides
+        .iter()
+        .map(|&st| (input_h / st) * (input_w / st))
+        .sum();
+    let mut grid = Vec::with_capacity(cap);
+    for &st in &strides {
+        let gh = input_h / st;
+        let gw = input_w / st;
+        for gy in 0..gh {
+            for gx in 0..gw {
+                grid.push((gx as f32, gy as f32, st as f32));
+            }
+        }
+    }
+    grid
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -715,7 +745,18 @@ pub fn decode_yolox_output(
     scale: f32,
     conf_thresh: f32,
 ) -> Vec<VisionDetection> {
-    let (input_w, input_h) = input_dims;
+    let grid = build_yolox_grid(input_dims.0, input_dims.1);
+    decode_yolox_output_with_grid(data, shape, &grid, src_dims, scale, conf_thresh)
+}
+
+fn decode_yolox_output_with_grid(
+    data: &[f32],
+    shape: &[usize],
+    grid_xy_stride: &[(f32, f32, f32)],
+    src_dims: (usize, usize),
+    scale: f32,
+    conf_thresh: f32,
+) -> Vec<VisionDetection> {
     let (src_w, src_h) = src_dims;
     if shape.len() < 3 || src_w == 0 || src_h == 0 || scale <= 0.0 {
         return Vec::new();
@@ -724,19 +765,6 @@ pub fn decode_yolox_output(
     let stride_cols = shape[2];
     if stride_cols < 85 || data.len() < anchors * stride_cols {
         return Vec::new();
-    }
-
-    // Build grid offsets and strides for strides [8, 16, 32].
-    let strides = [8usize, 16, 32];
-    let mut grid_xy_stride: Vec<(f32, f32, f32)> = Vec::with_capacity(anchors);
-    for &st in &strides {
-        let gh = input_h / st;
-        let gw = input_w / st;
-        for gy in 0..gh {
-            for gx in 0..gw {
-                grid_xy_stride.push((gx as f32, gy as f32, st as f32));
-            }
-        }
     }
     let has_matching_grid = grid_xy_stride.len() == anchors;
 
@@ -875,14 +903,119 @@ pub fn decode_anime_head_yolo_output(
     decode_anime_head_yolo_letterbox(data, shape, (input_w, input_h), 1.0, conf_thresh)
 }
 
-fn run_single_model_on_rgb(
-    spec: &VisionModelSpec,
-    path: &Path,
+struct ResolvedVisionModel {
+    spec: &'static VisionModelSpec,
+    plan: RunnablePlan,
+    yolox_grid: Option<Vec<(f32, f32, f32)>>,
+}
+
+/// Pre-resolved ONNX detector session constructed once per clip analysis so per-frame inference
+/// never repeats directory lookups, filesystem stats, mutex locks, or YOLOX grid allocation.
+pub struct VisionSession {
+    models: Vec<ResolvedVisionModel>,
+    is_auto_mode: bool,
+}
+
+impl VisionSession {
+    pub fn load(subject_mode: &str, model_tier: &str) -> Result<Self> {
+        let dir = vision_models_dir()?;
+        let ids = required_model_ids(subject_mode, model_tier);
+        let mut models = Vec::with_capacity(ids.len());
+
+        for id in ids {
+            let Some(spec) = find_vision_model(id) else {
+                continue;
+            };
+            if let Ok(failed) = failed_model_cache().lock() {
+                if failed.contains(spec.id) {
+                    continue;
+                }
+            }
+            let path = dir.join(spec.filename);
+            if !is_valid_onnx_file(&path) {
+                continue;
+            }
+            match get_cached_plan(spec, &path) {
+                Ok(plan) => {
+                    let yolox_grid = if spec.kind == VisionModelKind::YoloX {
+                        Some(build_yolox_grid(spec.input_w, spec.input_h))
+                    } else {
+                        None
+                    };
+                    models.push(ResolvedVisionModel {
+                        spec,
+                        plan,
+                        yolox_grid,
+                    });
+                }
+                Err(e) => {
+                    eprintln!("Vision model '{}' skipped: {e}", spec.id);
+                    if let Ok(mut failed) = failed_model_cache().lock() {
+                        failed.insert(spec.id.to_string());
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            models,
+            is_auto_mode: normalize_subject_mode(subject_mode) == "auto",
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty()
+    }
+
+    pub fn infer_on_rgb_frame(
+        &self,
+        rgb: &[u8],
+        src_w: usize,
+        src_h: usize,
+    ) -> (Vec<VisionDetection>, Vec<&'static str>) {
+        let mut all_dets = Vec::new();
+        let mut active_ids = Vec::with_capacity(self.models.len());
+
+        for model in &self.models {
+            match run_resolved_model_on_rgb(model, rgb, src_w, src_h) {
+                Ok(dets) => {
+                    active_ids.push(model.spec.id);
+                    let high_conf_human_face = self.is_auto_mode
+                        && model.spec.kind == VisionModelKind::YuNet
+                        && dets.iter().any(|d| d.score >= 0.75);
+                    all_dets.extend(dets);
+                    // In `auto` mode, YuNet runs first (~2 ms). If a clear human face is already
+                    // locked with >=0.75 confidence, skip the much heavier YOLOX/AnimeHead passes.
+                    if high_conf_human_face {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Vision model '{}' skipped: {e}", model.spec.id);
+                    if let Ok(mut failed) = failed_model_cache().lock() {
+                        failed.insert(model.spec.id.to_string());
+                    }
+                }
+            }
+        }
+
+        (all_dets, active_ids)
+    }
+}
+
+fn nchw_vec_to_tensor(data: Vec<f32>, input_h: usize, input_w: usize, label: &str) -> Result<Tensor> {
+    let arr = tract_ndarray::Array4::from_shape_vec((1, 3, input_h, input_w), data)
+        .map_err(|e| KanalCastError::Media(format!("{label} tensor err: {e}")))?;
+    Ok(Tensor::from(arr))
+}
+
+fn run_resolved_model_on_rgb(
+    model: &ResolvedVisionModel,
     rgb: &[u8],
     src_w: usize,
     src_h: usize,
 ) -> Result<Vec<VisionDetection>> {
-    let plan = get_cached_plan(spec, path)?;
+    let spec = model.spec;
     let mut dets = Vec::new();
     match spec.kind {
         VisionModelKind::YuNet => {
@@ -894,18 +1027,18 @@ fn run_single_model_on_rgb(
                 false,
                 0.0,
             );
-            let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
-                .map_err(|e| KanalCastError::Media(format!("YuNet tensor err: {e}")))?;
-            let outputs = plan
+            let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "YuNet")?;
+            let outputs = model
+                .plan
                 .run(tvec!(tensor.into()))
                 .map_err(|e| KanalCastError::Media(format!("YuNet run err: {e}")))?;
-            let mut owned_blobs: Vec<Vec<f32>> = Vec::with_capacity(outputs.len());
+            let mut borrowed_blobs: Vec<Cow<'_, [f32]>> = Vec::with_capacity(outputs.len());
             for tv in &outputs {
-                owned_blobs.push(tvalue_to_vec_f32(tv)?);
+                borrowed_blobs.push(tvalue_borrow_f32(tv)?);
             }
             let mut refs: Vec<(&[f32], &[usize])> = Vec::with_capacity(outputs.len());
             for (i, tv) in outputs.iter().enumerate() {
-                refs.push((owned_blobs[i].as_slice(), tv.shape()));
+                refs.push((borrowed_blobs[i].as_ref(), tv.shape()));
             }
             dets.extend(decode_yunet_outputs(
                 &refs,
@@ -926,21 +1059,32 @@ fn run_single_model_on_rgb(
                 false,
                 114.0,
             );
-            let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
-                .map_err(|e| KanalCastError::Media(format!("YOLOX tensor err: {e}")))?;
-            let outputs = plan
+            let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "YOLOX")?;
+            let outputs = model
+                .plan
                 .run(tvec!(tensor.into()))
                 .map_err(|e| KanalCastError::Media(format!("YOLOX run err: {e}")))?;
             if let Some(first) = outputs.first() {
-                let sl = tvalue_to_vec_f32(first)?;
-                dets.extend(decode_yolox_output(
-                    &sl,
-                    first.shape(),
-                    (spec.input_w, spec.input_h),
-                    (src_w, src_h),
-                    scale,
-                    0.34,
-                ));
+                let sl = tvalue_borrow_f32(first)?;
+                if let Some(ref grid) = model.yolox_grid {
+                    dets.extend(decode_yolox_output_with_grid(
+                        sl.as_ref(),
+                        first.shape(),
+                        grid,
+                        (src_w, src_h),
+                        scale,
+                        0.34,
+                    ));
+                } else {
+                    dets.extend(decode_yolox_output(
+                        sl.as_ref(),
+                        first.shape(),
+                        (spec.input_w, spec.input_h),
+                        (src_w, src_h),
+                        scale,
+                        0.34,
+                    ));
+                }
             }
         }
         VisionModelKind::AnimeHeadYolo => {
@@ -952,15 +1096,15 @@ fn run_single_model_on_rgb(
                 true,
                 114.0,
             );
-            let tensor = Tensor::from_shape(&[1, 3, spec.input_h, spec.input_w], &data)
-                .map_err(|e| KanalCastError::Media(format!("AnimeHead tensor err: {e}")))?;
-            let outputs = plan
+            let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "AnimeHead")?;
+            let outputs = model
+                .plan
                 .run(tvec!(tensor.into()))
                 .map_err(|e| KanalCastError::Media(format!("AnimeHead run err: {e}")))?;
             if let Some(first) = outputs.first() {
-                let sl = tvalue_to_vec_f32(first)?;
+                let sl = tvalue_borrow_f32(first)?;
                 dets.extend(decode_anime_head_yolo_letterbox(
-                    &sl,
+                    sl.as_ref(),
                     first.shape(),
                     (src_w, src_h),
                     scale,
@@ -979,39 +1123,8 @@ pub fn infer_on_rgb_frame(
     subject_mode: &str,
     model_tier: &str,
 ) -> Result<(Vec<VisionDetection>, Vec<&'static str>)> {
-    let dir = vision_models_dir()?;
-    let ids = required_model_ids(subject_mode, model_tier);
-    let mut all_dets = Vec::new();
-    let mut active_ids = Vec::new();
-
-    for id in ids {
-        let Some(spec) = find_vision_model(id) else {
-            continue;
-        };
-        if let Ok(failed) = failed_model_cache().lock() {
-            if failed.contains(spec.id) {
-                continue;
-            }
-        }
-        let path = dir.join(spec.filename);
-        if !is_valid_onnx_file(&path) {
-            continue;
-        }
-        match run_single_model_on_rgb(spec, &path, rgb, src_w, src_h) {
-            Ok(dets) => {
-                active_ids.push(spec.id);
-                all_dets.extend(dets);
-            }
-            Err(e) => {
-                eprintln!("Vision model '{}' skipped: {e}", spec.id);
-                if let Ok(mut failed) = failed_model_cache().lock() {
-                    failed.insert(spec.id.to_string());
-                }
-            }
-        }
-    }
-
-    Ok((all_dets, active_ids))
+    let session = VisionSession::load(subject_mode, model_tier)?;
+    Ok(session.infer_on_rgb_frame(rgb, src_w, src_h))
 }
 
 #[cfg(test)]

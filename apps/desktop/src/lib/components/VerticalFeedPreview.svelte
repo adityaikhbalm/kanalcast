@@ -1,4 +1,5 @@
 <script lang="ts">
+import { onDestroy } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
   import type { ClipResult } from '../types';
@@ -17,6 +18,8 @@
     hookBannerText?: string;
     embedded?: boolean;
     isActive?: boolean;
+    lazyPreload?: boolean;
+    onPlay?: () => void;
     onOpenFolder?: (path: string) => void;
     onUseForPublish?: () => void;
   }
@@ -34,27 +37,62 @@
     hookBannerText = '',
     embedded = false,
     isActive = true,
+    lazyPreload = false,
+    onPlay,
     onOpenFolder,
     onUseForPublish,
   }: Props = $props();
 
   let showOverlay = $state(true);
   let videoEl: HTMLVideoElement | null = $state(null);
+  let pendingPlay = false;
+
+  function releaseVideoDecoder() {
+    if (!videoEl) return;
+    if (!videoEl.paused) {
+      videoEl.pause();
+    }
+    videoEl.removeAttribute('src');
+    videoEl.load();
+  }
 
   $effect(() => {
     if (!isActive) {
-      pause();
+      pendingPlay = false;
+      releaseVideoDecoder();
     }
   });
 
+  onDestroy(() => {
+    pendingPlay = false;
+    releaseVideoDecoder();
+  });
+
   export function pause() {
+    pendingPlay = false;
     if (videoEl && !videoEl.paused) {
       videoEl.pause();
     }
   }
 
   export function play() {
-    if (videoEl) {
+    if (!videoEl) {
+      pendingPlay = true;
+      return;
+    }
+    if (videoEl.readyState < 1) {
+      pendingPlay = true;
+      videoEl.load();
+      return;
+    }
+    pendingPlay = false;
+    videoEl.currentTime = 0;
+    void videoEl.play().catch(() => {});
+  }
+
+  function handleLoadedMetadata() {
+    if (pendingPlay && videoEl && isActive) {
+      pendingPlay = false;
       videoEl.currentTime = 0;
       void videoEl.play().catch(() => {});
     }
@@ -75,36 +113,38 @@
 </script>
 
 <section class={embedded ? 'vprev-embedded' : 'panel vprev-panel'}>
-  <div class="vprev-head">
-    <div class="vprev-title-row">
-      <h2 class="section-title">{i18n.t.studio.verticalPreviewHeading}</h2>
-      <span class="tag {videoUrl ? 'tag-accent' : 'tag-neutral'}">
-        {videoUrl ? i18n.t.studio.previewRenderedBadge : i18n.t.studio.previewMockBadge}
-      </span>
+  {#if !embedded}
+    <div class="vprev-head">
+      <div class="vprev-title-row">
+        <h2 class="section-title">{i18n.t.studio.verticalPreviewHeading}</h2>
+        <span class="tag {videoUrl ? 'tag-accent' : 'tag-neutral'}">
+          {videoUrl ? i18n.t.studio.previewRenderedBadge : i18n.t.studio.previewMockBadge}
+        </span>
+      </div>
+      <div class="vprev-badges">
+        <label class="studio-check overlay-toggle">
+          <input type="checkbox" bind:checked={showOverlay} />
+          <span>{i18n.t.studio.safeZoneToggle}</span>
+        </label>
+        {#if renderedClip && onUseForPublish}
+          <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
+            <Icon name="send" size={13} />
+            <span>{i18n.t.studio.useClipForPublishBtn}</span>
+          </button>
+        {/if}
+        {#if renderedClip && onOpenFolder}
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick={() => onOpenFolder(renderedClip.output_path)}
+          >
+            <Icon name="folder" size={13} />
+            <span>{i18n.t.studio.openExportFolderBtn}</span>
+          </button>
+        {/if}
+      </div>
     </div>
-    <div class="vprev-badges">
-      <label class="studio-check overlay-toggle">
-        <input type="checkbox" bind:checked={showOverlay} />
-        <span>{i18n.t.studio.safeZoneToggle}</span>
-      </label>
-      {#if renderedClip && onUseForPublish}
-        <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
-          <Icon name="send" size={13} />
-          <span>{i18n.t.studio.useClipForPublishBtn}</span>
-        </button>
-      {/if}
-      {#if renderedClip && onOpenFolder}
-        <button
-          type="button"
-          class="btn btn-sm"
-          onclick={() => onOpenFolder(renderedClip.output_path)}
-        >
-          <Icon name="folder" size={13} />
-          <span>{i18n.t.studio.openExportFolderBtn}</span>
-        </button>
-      {/if}
-    </div>
-  </div>
+  {/if}
 
   {#if embedded && !videoUrl}
     <div class="clip-empty-box">
@@ -119,13 +159,15 @@
           <video
             bind:this={videoEl}
             src={isActive ? videoUrl : undefined}
-            preload="metadata"
+            preload={lazyPreload ? 'none' : 'metadata'}
             poster={thumbUrl ?? undefined}
             controls
             playsinline
             width="180"
             height="320"
             class="phone-video"
+            onloadedmetadata={handleLoadedMetadata}
+            onplay={() => onPlay?.()}
           >
             <track kind="captions" />
           </video>
@@ -220,6 +262,31 @@
       </div>
     </div>
   {/if}
+
+  {#if embedded && videoUrl}
+    <div class="vprev-foot-controls">
+      <label class="studio-check overlay-toggle">
+        <input type="checkbox" bind:checked={showOverlay} />
+        <span>{i18n.t.studio.safeZoneToggle}</span>
+      </label>
+      {#if renderedClip && onUseForPublish}
+        <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
+          <Icon name="send" size={13} />
+          <span>{i18n.t.studio.useClipForPublishBtn}</span>
+        </button>
+      {/if}
+      {#if renderedClip && onOpenFolder}
+        <button
+          type="button"
+          class="btn btn-sm"
+          onclick={() => onOpenFolder(renderedClip.output_path)}
+        >
+          <Icon name="folder" size={13} />
+          <span>{i18n.t.studio.openExportFolderBtn}</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
 </section>
 
 <style>
@@ -236,12 +303,20 @@
     align-items: center;
     justify-content: center;
     text-align: center;
-    gap: 6px;
-    padding: 36px 20px;
+    gap: 8px;
+    min-height: 224px;
+    padding: 28px 18px;
     border-radius: var(--radius-lg);
     border: 1px dashed var(--border-strong);
-    background: var(--bg-inset);
+    background: var(--bg-surface);
     color: var(--text-secondary);
+  }
+
+  .vprev-foot-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   .clip-empty-box strong {

@@ -8,11 +8,11 @@
   interface Props {
     targets: readonly StudioTarget[];
     selected: Record<StudioTarget, boolean>;
-    staggerHours: number;
+    staggerSeconds: number;
     renderedClipCount: number;
     disabled: boolean;
     onToggleTarget: (t: StudioTarget, checked: boolean) => void;
-    onStaggerChange: (hours: number) => void;
+    onStaggerChange: (seconds: number) => void;
     onApplyCampaignPreset: () => void;
     onDispatch: () => void;
     onDispatchDrip?: (intervalDays: number, hourLocal: number) => void;
@@ -21,7 +21,7 @@
   let {
     targets,
     selected,
-    staggerHours,
+    staggerSeconds,
     renderedClipCount,
     disabled,
     onToggleTarget,
@@ -31,9 +31,85 @@
     onDispatchDrip,
   }: Props = $props();
 
+  const PRESET_SECONDS = [0, 7200, 14400, 21600] as const;
+  const MAX_CUSTOM_AMOUNT = 10_000;
+
+  function decomposeSeconds(totalSec: number): { amount: number; unit: 'sec' | 'min' | 'hour' } {
+    const safe = Number.isFinite(totalSec) ? Math.max(0, Math.floor(totalSec)) : 0;
+    if (safe > 0 && safe % 3600 === 0 && safe / 3600 <= MAX_CUSTOM_AMOUNT) {
+      return { amount: safe / 3600, unit: 'hour' };
+    }
+    if (safe > 0 && safe % 60 === 0 && safe / 60 <= MAX_CUSTOM_AMOUNT) {
+      return { amount: safe / 60, unit: 'min' };
+    }
+    return { amount: Math.min(MAX_CUSTOM_AMOUNT, safe), unit: 'sec' };
+  }
+
   let mode = $state<'platform' | 'drip'>('platform');
   let dripIntervalDays = $state(1);
   let dripHourLocal = $state(19);
+  let customMode = $state(false);
+  let customAmount = $state(15);
+  let customAmountInput = $state('15');
+  let customUnit = $state<'sec' | 'min' | 'hour'>('min');
+  let lastSyncedSeconds: number | null = null;
+
+  $effect(() => {
+    const incoming = staggerSeconds;
+    if (incoming === lastSyncedSeconds) return;
+    lastSyncedSeconds = incoming;
+    const isPreset = PRESET_SECONDS.includes(incoming as (typeof PRESET_SECONDS)[number]);
+    if (!isPreset) {
+      const dec = decomposeSeconds(incoming);
+      customMode = true;
+      customAmount = dec.amount;
+      customAmountInput = String(dec.amount);
+      customUnit = dec.unit;
+    }
+  });
+
+  let selectValue = $derived(
+    customMode || !PRESET_SECONDS.includes(staggerSeconds as (typeof PRESET_SECONDS)[number])
+      ? 'custom'
+      : String(staggerSeconds),
+  );
+
+  function unitMultiplier(u: 'sec' | 'min' | 'hour'): number {
+    if (u === 'hour') return 3600;
+    if (u === 'min') return 60;
+    return 1;
+  }
+
+  function applyCustomStagger(
+    rawAmount: number,
+    unit: 'sec' | 'min' | 'hour',
+    syncInput = false,
+  ) {
+    const safeAmt = Number.isFinite(rawAmount)
+      ? Math.min(MAX_CUSTOM_AMOUNT, Math.max(0, Math.floor(rawAmount)))
+      : 0;
+    customAmount = safeAmt;
+    customUnit = unit;
+    if (syncInput) {
+      customAmountInput = String(safeAmt);
+    }
+    onStaggerChange(safeAmt * unitMultiplier(unit));
+  }
+
+  function handlePresetSelect(raw: string) {
+    if (raw === 'custom') {
+      customMode = true;
+      applyCustomStagger(customAmount, customUnit, true);
+      return;
+    }
+    customMode = false;
+    onStaggerChange(Number(raw) || 0);
+  }
+
+  function handleApplyQuickPreset() {
+    customMode = false;
+    onApplyCampaignPreset();
+  }
 
   let selectedCount = $derived(targets.filter((t) => selected[t]).length);
   const shortFormTargets: readonly StudioTarget[] = [
@@ -70,9 +146,10 @@
 
   {#if mode === 'platform'}
     <div class="batch-subhead">
-      <button type="button" class="btn btn-sm" onclick={onApplyCampaignPreset}>
+      <button type="button" class="btn btn-sm" onclick={handleApplyQuickPreset}>
         {i18n.t.studio.batchCampaignPresetBtn}
       </button>
+      <p class="preset-hint">{i18n.t.studio.batchCampaignPresetHint}</p>
     </div>
     <div class="batch-checks">
       {#each targets as bt}
@@ -92,14 +169,58 @@
         <select
           id="batch-stagger"
           class="select"
-          value={staggerHours}
-          onchange={(e) => onStaggerChange(Number(e.currentTarget.value) || 0)}
+          value={selectValue}
+          onchange={(e) => handlePresetSelect(e.currentTarget.value)}
         >
-          <option value={0}>{i18n.t.studio.batchStagger0}</option>
-          <option value={2}>{i18n.t.studio.batchStagger2}</option>
-          <option value={4}>{i18n.t.studio.batchStagger4}</option>
-          <option value={6}>{i18n.t.studio.batchStagger6}</option>
+          <option value="0">{i18n.t.studio.batchStagger0}</option>
+          <option value="7200">{i18n.t.studio.batchStagger2}</option>
+          <option value="14400">{i18n.t.studio.batchStagger4}</option>
+          <option value="21600">{i18n.t.studio.batchStagger6}</option>
+          <option value="custom">{i18n.t.studio.batchStaggerCustom}</option>
         </select>
+
+        {#if selectValue === 'custom'}
+          <div class="custom-stagger-row">
+            <input
+              type="number"
+              class="input mono custom-stagger-num"
+              min="0"
+              max="10000"
+              step="1"
+              aria-label={i18n.t.studio.batchStaggerValueAria}
+              value={customAmountInput}
+              oninput={(e) => {
+                customAmountInput = e.currentTarget.value;
+                if (customAmountInput.trim() === '') {
+                  applyCustomStagger(0, customUnit, false);
+                  return;
+                }
+                applyCustomStagger(Number(customAmountInput), customUnit, false);
+              }}
+              onchange={(e) => {
+                applyCustomStagger(Number(e.currentTarget.value), customUnit, true);
+              }}
+              onblur={(e) => {
+                applyCustomStagger(Number(e.currentTarget.value), customUnit, true);
+              }}
+            />
+            <select
+              class="select custom-stagger-unit"
+              aria-label={i18n.t.studio.batchStaggerUnitAria}
+              value={customUnit}
+              onchange={(e) =>
+                applyCustomStagger(
+                  customAmount,
+                  e.currentTarget.value as 'sec' | 'min' | 'hour',
+                  true,
+                )}
+            >
+              <option value="sec">{i18n.t.studio.batchUnitSec}</option>
+              <option value="min">{i18n.t.studio.batchUnitMin}</option>
+              <option value="hour">{i18n.t.studio.batchUnitHour}</option>
+            </select>
+          </div>
+        {/if}
       </div>
       <button
         type="button"
@@ -186,7 +307,30 @@
 
   .batch-subhead {
     display: flex;
-    justify-content: flex-end;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+  }
+
+  .preset-hint {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .custom-stagger-row {
+    margin-top: 8px;
+    display: grid;
+    grid-template-columns: minmax(76px, 0.75fr) minmax(108px, 1fr);
+    gap: 6px;
+  }
+
+  .custom-stagger-num,
+  .custom-stagger-unit {
+    min-height: 36px;
+    padding-top: 6px;
+    padding-bottom: 6px;
   }
 
   .batch-title {

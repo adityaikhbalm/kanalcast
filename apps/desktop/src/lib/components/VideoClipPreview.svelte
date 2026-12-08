@@ -34,6 +34,7 @@
     onManualFocusClick?: (clipRelSec: number, centerXNorm: number) => void;
     onResetManualFocus?: () => void;
     onCaptureFrame?: (timestampSec: number) => void;
+    onPlay?: () => void;
     onPickVideo?: () => void;
     onPickFolder?: () => void;
   }
@@ -61,6 +62,7 @@
     onManualFocusClick,
     onResetManualFocus,
     onCaptureFrame,
+    onPlay,
     onPickVideo,
     onPickFolder,
   }: Props = $props();
@@ -140,17 +142,32 @@
     stopRafLoop();
   });
 
+  function releaseVideoDecoder() {
+    if (!videoEl) return;
+    if (!videoEl.paused) {
+      videoEl.pause();
+    }
+    videoEl.removeAttribute('src');
+    videoEl.load();
+  }
+
   $effect(() => {
     if (!isActive) {
       if (currentTime > 0) {
         savedInactiveTime = currentTime;
       }
-      pause();
+      stopRafLoop();
+      isPlaying = false;
+      segmentPlayEnd = null;
+      montageQueue = [];
+      montageIndex = 0;
+      releaseVideoDecoder();
     }
   });
 
   onDestroy(() => {
     stopRafLoop();
+    releaseVideoDecoder();
   });
 
   function stopRafLoop() {
@@ -202,7 +219,11 @@
 
   function startRafLoop() {
     stopRafLoop();
-    rafId = requestAnimationFrame(tickRaf);
+    // Only run 60fps RAF when live auto-track or segment/montage bounds require frame precision;
+    // regular playback uses native ontimeupdate (~4Hz) to avoid unnecessary main-thread churn.
+    if ((autoTrackFace && trackKeyframes.length > 0) || segmentPlayEnd !== null) {
+      rafId = requestAnimationFrame(tickRaf);
+    }
   }
 
   export function seekTo(sec: number) {
@@ -211,9 +232,13 @@
     segmentPlayEnd = null;
     montageQueue = [];
     montageIndex = 0;
-    if (videoEl) {
-      videoEl.currentTime = clamped;
+    pendingPlayRange = null;
+    if (!videoEl || videoEl.readyState < 1) {
+      savedInactiveTime = clamped;
+      return;
     }
+    savedInactiveTime = null;
+    videoEl.currentTime = clamped;
   }
 
   export function playSegment(start: number, end: number) {
@@ -350,6 +375,7 @@
         onloadedmetadata={handleLoadedMetadata}
         onplay={() => {
           isPlaying = true;
+          onPlay?.();
           startRafLoop();
         }}
         onpause={() => {
@@ -382,6 +408,16 @@
       {/if}
 
       {#if cropMode === 'crop' || autoTrackFace}
+        <div
+          class="crop-dim crop-dim-left"
+          style={`width: ${cropBoxLeftPct.toFixed(2)}%;`}
+          aria-hidden="true"
+        ></div>
+        <div
+          class="crop-dim crop-dim-right"
+          style={`left: ${(cropBoxLeftPct + cropBoxWidthPct).toFixed(2)}%;`}
+          aria-hidden="true"
+        ></div>
         <div
           class="crop-frame"
           style={`left: ${cropBoxLeftPct.toFixed(2)}%; width: ${cropBoxWidthPct.toFixed(2)}%;`}
@@ -679,12 +715,27 @@
     display: block;
   }
 
+  .crop-dim {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    background: rgba(8, 10, 14, 0.62);
+    pointer-events: none;
+  }
+
+  .crop-dim-left {
+    left: 0;
+  }
+
+  .crop-dim-right {
+    right: 0;
+  }
+
   .crop-frame {
     position: absolute;
     top: 0;
     bottom: 0;
     border: 2px solid var(--accent);
-    box-shadow: 0 0 0 9999px rgba(8, 10, 14, 0.62);
     pointer-events: none;
   }
 

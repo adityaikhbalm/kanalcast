@@ -36,10 +36,14 @@
   let filterQuery = $state('');
   let containerEl: HTMLDivElement | null = $state(null);
 
+  const MAX_VISIBLE_SUGGESTIONS = 80;
+
   let filteredSuggestions = $derived.by(() => {
     const q = filterQuery.trim().toLowerCase();
-    if (!q) return suggestions;
-    return suggestions.filter((m) => m.toLowerCase().includes(q));
+    const list = !q ? suggestions : suggestions.filter((m) => m.toLowerCase().includes(q));
+    return list.length > MAX_VISIBLE_SUGGESTIONS
+      ? list.slice(0, MAX_VISIBLE_SUGGESTIONS)
+      : list;
   });
 
   export function openList() {

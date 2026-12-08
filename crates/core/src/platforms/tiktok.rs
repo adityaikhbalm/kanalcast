@@ -329,18 +329,20 @@ impl TiktokClient {
     ) -> Result<()> {
         let content_range = format!("bytes {start}-{end}/{total_size}");
         let content_len = chunk.len().to_string();
+        let req_template = self
+            .upload_http
+            .put(upload_url)
+            .header("Content-Type", "video/mp4")
+            .header("Content-Length", &content_len)
+            .header("Content-Range", &content_range)
+            .body(chunk);
         let mut attempt = 0u8;
         let put = loop {
             attempt += 1;
-            let res = self
-                .upload_http
-                .put(upload_url)
-                .header("Content-Type", "video/mp4")
-                .header("Content-Length", &content_len)
-                .header("Content-Range", &content_range)
-                .body(chunk.clone())
-                .send()
-                .await;
+            let req = req_template.try_clone().ok_or_else(|| {
+                KanalCastError::Media("Failed to clone TikTok upload chunk request.".into())
+            })?;
+            let res = req.send().await;
             match res {
                 Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt < 3 => {
                     tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;

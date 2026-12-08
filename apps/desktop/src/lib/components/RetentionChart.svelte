@@ -172,14 +172,28 @@
     </div>
   {:else}
     <div class="empty-chart" role="status">
-      <div class="empty-chart-head">
+      <div class="empty-guides" aria-hidden="true">
+        <div class="guide-row">
+          <span class="mono">100%</span>
+          <span class="guide-line"></span>
+        </div>
+        <div class="guide-row">
+          <span class="mono">50%</span>
+          <span class="guide-line"></span>
+        </div>
+        <div class="guide-row">
+          <span class="mono">0%</span>
+          <span class="guide-line"></span>
+        </div>
+      </div>
+      <div class="empty-center">
         <span class="empty-icon" aria-hidden="true">
           <Icon name="pulse" size={18} />
         </span>
         <strong class="empty-title">{i18n.t.retention.emptyTitle}</strong>
+        <p class="empty-body">{i18n.t.retention.emptyBody}</p>
+        <p class="empty-note">{i18n.t.retention.emptyNote}</p>
       </div>
-      <p class="empty-body">{i18n.t.retention.emptyBody}</p>
-      <p class="empty-note">{i18n.t.retention.emptyNote}</p>
     </div>
   {/if}
 </div>
@@ -280,28 +294,55 @@
     flex: 1;
     display: flex;
     flex-direction: column;
-    justify-content: center;
-    gap: 8px;
-    min-height: 196px;
-    padding: 18px;
+    justify-content: space-between;
+    gap: 14px;
+    min-height: 204px;
+    padding: 16px 18px;
     border-radius: var(--radius-md);
     background: var(--bg-inset);
     border: 1px dashed var(--border-strong);
   }
 
-  .empty-chart-head {
+  .empty-guides {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .guide-row {
     display: flex;
     align-items: center;
     gap: 8px;
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .guide-row span:first-child {
+    width: 30px;
+    text-align: right;
+  }
+
+  .guide-line {
+    flex: 1;
+    height: 1px;
+    background: var(--border);
+  }
+
+  .empty-center {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 6px;
   }
 
   .empty-icon {
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-sm);
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
     background: var(--bg-surface);
     border: 1px solid var(--border);
-    color: var(--text-muted);
+    color: var(--accent-text);
     display: grid;
     place-items: center;
     flex-shrink: 0;

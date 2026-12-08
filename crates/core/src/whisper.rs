@@ -489,6 +489,15 @@ pub fn save_words_sidecar(srt_path: &Path, words: &[WordTimestamp]) -> Result<()
         return Ok(());
     }
     let sidecar = words_sidecar_path(srt_path);
+    crate::media::reject_unsafe_media_path(&sidecar, "subtitle sidecar")?;
+    if std::fs::symlink_metadata(&sidecar)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err(KanalCastError::Validation(
+            "Refusing to write subtitle sidecar through a symlink.".into(),
+        ));
+    }
     if let Some(parent) = sidecar.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -543,21 +552,37 @@ pub async fn transcribe_video_detailed(
     }
 }
 
-/// Parses `whisper.cpp` full JSON (`-oj -ojf`) into clean word-level timestamps by merging
-/// subword BPE tokens and skipping control tokens like `[_BEG_]`, `[_TT_...]`.
-pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) else {
-        return Vec::new();
-    };
-    let Some(segments) = val["transcription"].as_array() else {
-        return Vec::new();
-    };
+#[derive(serde::Deserialize)]
+struct WhisperCppOutput {
+    #[serde(default)]
+    transcription: Vec<WhisperCppSegment>,
+}
 
+#[derive(serde::Deserialize)]
+struct WhisperCppSegment {
+    #[serde(default)]
+    tokens: Vec<WhisperCppToken>,
+}
+
+#[derive(serde::Deserialize)]
+struct WhisperCppToken {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    offsets: WhisperCppOffsets,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct WhisperCppOffsets {
+    #[serde(default)]
+    from: f64,
+    #[serde(default)]
+    to: f64,
+}
+
+fn extract_whisper_cpp_words(parsed: WhisperCppOutput) -> Vec<WordTimestamp> {
     let mut words = Vec::new();
-    for seg in segments {
-        let Some(tokens) = seg["tokens"].as_array() else {
-            continue;
-        };
+    for seg in parsed.transcription {
         let mut cur_word = String::new();
         let mut cur_start: Option<f64> = None;
         let mut cur_end: f64 = 0.0;
@@ -580,8 +605,8 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
             *cur_end = 0.0;
         };
 
-        for tok in tokens {
-            let text = tok["text"].as_str().unwrap_or("");
+        for tok in seg.tokens {
+            let text = tok.text.as_str();
             if text.is_empty() {
                 continue;
             }
@@ -593,8 +618,12 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
                 flush(&mut words, &mut cur_word, &mut cur_start, &mut cur_end);
                 continue;
             }
-            let from_ms = tok["offsets"]["from"].as_f64().unwrap_or(0.0);
-            let to_ms = tok["offsets"]["to"].as_f64().unwrap_or(from_ms);
+            let from_ms = tok.offsets.from;
+            let to_ms = if tok.offsets.to >= from_ms {
+                tok.offsets.to
+            } else {
+                from_ms
+            };
             let s = from_ms / 1000.0;
             let e = to_ms / 1000.0;
 
@@ -614,6 +643,26 @@ pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
     }
 
     words
+}
+
+/// Parses `whisper.cpp` full JSON (`-oj -ojf`) into clean word-level timestamps by merging
+/// subword BPE tokens and skipping control tokens like `[_BEG_]`, `[_TT_...]`.
+pub fn parse_whisper_cpp_json_words(raw_json: &str) -> Vec<WordTimestamp> {
+    let Ok(parsed) = serde_json::from_str::<WhisperCppOutput>(raw_json) else {
+        return Vec::new();
+    };
+    extract_whisper_cpp_words(parsed)
+}
+
+fn parse_whisper_cpp_json_file(path: &Path) -> Vec<WordTimestamp> {
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let reader = std::io::BufReader::new(file);
+    let Ok(parsed) = serde_json::from_reader::<_, WhisperCppOutput>(reader) else {
+        return Vec::new();
+    };
+    extract_whisper_cpp_words(parsed)
 }
 
 /// Parses OpenAI / Groq `verbose_json` responses containing `words[]` and `segments[]`
@@ -775,10 +824,9 @@ async fn transcribe_video_offline_detailed(
         ));
     }
 
-    let words = tokio::fs::read_to_string(&out_json)
+    let json_path = out_json.clone();
+    let words = tokio::task::spawn_blocking(move || parse_whisper_cpp_json_file(&json_path))
         .await
-        .ok()
-        .map(|raw| parse_whisper_cpp_json_words(&raw))
         .unwrap_or_default();
 
     Ok(TranscriptResult {
@@ -794,10 +842,11 @@ async fn transcribe_mp3_chunk_online(
     api_key: Option<&str>,
     model: &str,
     lang: &str,
-    audio_bytes: Vec<u8>,
+    audio_path: &Path,
+    file_size: u64,
 ) -> Result<(Vec<SubtitleCue>, Vec<WordTimestamp>)> {
-    let build_form = |want_verbose: bool| -> Result<reqwest::multipart::Form> {
-        let part = reqwest::multipart::Part::bytes(audio_bytes.clone())
+    let build_form = |file: tokio::fs::File, want_verbose: bool| -> Result<reqwest::multipart::Form> {
+        let part = reqwest::multipart::Part::stream_with_length(reqwest::Body::from(file), file_size)
             .file_name("audio.mp3")
             .mime_str("audio/mpeg")
             .map_err(|e| KanalCastError::Media(format!("Failed to build multipart audio: {e}")))?;
@@ -830,7 +879,8 @@ async fn transcribe_mp3_chunk_online(
     };
 
     // First try `verbose_json` with word + segment timestamps (supported by Groq & OpenAI).
-    let resp = send_req(build_form(true)?).await?;
+    let file_verbose = tokio::fs::File::open(audio_path).await?;
+    let resp = send_req(build_form(file_verbose, true)?).await?;
     let status = resp.status();
     let body = resp.text().await?;
     if status.is_success() {
@@ -848,7 +898,8 @@ async fn transcribe_mp3_chunk_online(
     }
 
     // Fallback to plain `response_format=srt` only when verbose_json is unsupported or unparseable.
-    let resp_srt = send_req(build_form(false)?).await?;
+    let file_srt = tokio::fs::File::open(audio_path).await?;
+    let resp_srt = send_req(build_form(file_srt, false)?).await?;
     let srt_status = resp_srt.status();
     let srt_text = resp_srt.text().await?;
     if !srt_status.is_success() {
@@ -914,14 +965,14 @@ async fn transcribe_video_online_detailed(
     let client = upload_client();
 
     if audio_meta.len() <= MAX_ONLINE_WHISPER_BYTES as u64 || is_localhost_url(&endpoint) {
-        let audio_bytes = tokio::fs::read(&tmp_mp3).await?;
         let (cues, words) = transcribe_mp3_chunk_online(
             &client,
             &endpoint,
             api_key.as_deref(),
             &model,
             &lang,
-            audio_bytes,
+            &tmp_mp3,
+            audio_meta.len(),
         )
         .await?;
         let srt = format_cues_to_srt(&cues);
@@ -951,12 +1002,12 @@ async fn transcribe_video_online_detailed(
     let mut offset_sec = 0.0_f64;
 
     for chunk_path in &chunk_paths {
-        let chunk_bytes = tokio::fs::read(chunk_path).await?;
-        if chunk_bytes.len() > MAX_ONLINE_WHISPER_BYTES {
+        let chunk_len = tokio::fs::metadata(chunk_path).await?.len();
+        if chunk_len > MAX_ONLINE_WHISPER_BYTES as u64 {
             return Err(KanalCastError::Validation(format!(
                 "Audio segment {} is {:.1} MB, exceeding 25 MB online Whisper limit.",
                 chunk_path.display(),
-                chunk_bytes.len() as f64 / 1_048_576.0
+                chunk_len as f64 / 1_048_576.0
             )));
         }
         let media_probe = MediaEngine::from_config(cfg);
@@ -972,7 +1023,8 @@ async fn transcribe_video_online_detailed(
             api_key.as_deref(),
             &model,
             &lang,
-            chunk_bytes,
+            chunk_path,
+            chunk_len,
         )
         .await?;
 

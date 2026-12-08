@@ -87,11 +87,59 @@ fn is_path_inside_data_dir(path: &Path) -> bool {
     canon_target.starts_with(&canon_dir)
 }
 
-fn validate_local_asset_path(path: &Path, allowed_exts: &[&str], label: &str) -> Result<()> {
-    let raw = path.to_string_lossy();
-    if raw.trim().is_empty() || raw.trim_start().starts_with('-') {
-        return Err(KanalCastError::Validation(format!("Invalid {label} path.")));
+fn has_ntfs_ads_colon(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let is_drive_letter = idx == 1
+                && bytes[0].is_ascii_alphabetic()
+                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None);
+            if !is_drive_letter {
+                return true;
+            }
+        }
     }
+    false
+}
+
+fn reject_unsafe_asset_syntax(path: &Path, label: &str) -> Result<()> {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    let normalized = trimmed.replace('/', "\\");
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || normalized.starts_with(r"\\")
+        || has_ntfs_ads_colon(trimmed)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(KanalCastError::Validation(format!(
+            "Invalid or network UNC {label} path."
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::Verbatim(_)
+                    | Prefix::DeviceNS(_)
+            ) {
+                return Err(KanalCastError::Validation(format!(
+                    "Network UNC or device path is not allowed for {label}."
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_local_asset_path(path: &Path, allowed_exts: &[&str], label: &str) -> Result<()> {
+    reject_unsafe_asset_syntax(path, label)?;
     let sym = std::fs::symlink_metadata(path).map_err(|_| {
         KanalCastError::Validation(format!("{label} file does not exist: {}", path.display()))
     })?;
@@ -118,6 +166,15 @@ fn validate_local_asset_path(path: &Path, allowed_exts: &[&str], label: &str) ->
     Ok(())
 }
 
+fn local_video_ready(path: &Path) -> Result<bool> {
+    reject_unsafe_asset_syntax(path, "video")?;
+    if std::fs::symlink_metadata(path).is_err() {
+        return Ok(false);
+    }
+    validate_local_asset_path(path, &["mp4", "mov", "mkv", "webm"], "video")?;
+    Ok(true)
+}
+
 fn is_terminal_status(st: JobStatus) -> bool {
     matches!(
         st,
@@ -128,25 +185,26 @@ fn is_terminal_status(st: JobStatus) -> bool {
 /// Converts any jobs left stuck in `Publishing` (e.g. after an abrupt app close/crash) into
 /// `Failed` on startup so users can inspect/verify on the platform and retry safely.
 pub fn recover_stuck_publishing_jobs(db: &Database) -> usize {
-    let Ok(jobs) = db.list_jobs(None) else {
+    let Ok(jobs) = db.list_jobs(Some(JobStatus::Publishing)) else {
         return 0;
     };
-    let mut recovered = 0usize;
+    if jobs.is_empty() {
+        return 0;
+    }
     let now = Utc::now();
-    for mut job in jobs {
-        if job.status == JobStatus::Publishing {
+    let updated: Vec<ScheduledJob> = jobs
+        .into_iter()
+        .map(|mut job| {
             job.status = JobStatus::Failed;
             job.error_message = Some(
                 "Interrupted while publishing (app closed or crashed). Verify on the platform before retrying."
                     .into(),
             );
             job.updated_at = now;
-            if db.upsert_job(&job).is_ok() {
-                recovered += 1;
-            }
-        }
-    }
-    recovered
+            job
+        })
+        .collect();
+    db.upsert_jobs_batch(&updated).unwrap_or(0)
 }
 
 /// Reconciles local SQLite jobs with the remote Cloudflare R2 queue so Desktop and
@@ -174,6 +232,13 @@ pub fn merge_job_lists(
                 rjob.r2_object_key = None;
             }
         }
+        // Never trust filesystem paths supplied by the remote R2 queue; only local records
+        // created on this machine may reference local files.
+        rjob.local_video_path = None;
+        if let PlatformPayload::Youtube(ref mut yt) = rjob.payload {
+            yt.thumbnail_path = None;
+            yt.caption_srt_path = None;
+        }
         rjob.release_url = rjob
             .release_url
             .as_deref()
@@ -196,6 +261,14 @@ pub fn merge_job_lists(
                     rjob.updated_at > ljob.updated_at
                 };
                 if take_remote {
+                    // Preserve this machine's original local asset paths if the job already existed locally.
+                    rjob.local_video_path = ljob.local_video_path.clone();
+                    if let (PlatformPayload::Youtube(ref mut ryt), PlatformPayload::Youtube(ref lyt)) =
+                        (&mut rjob.payload, &ljob.payload)
+                    {
+                        ryt.thumbnail_path = lyt.thumbnail_path.clone();
+                        ryt.caption_srt_path = lyt.caption_srt_path.clone();
+                    }
                     merged.insert(rjob.id.clone(), rjob);
                 }
             }
@@ -639,8 +712,7 @@ async fn execute_job_publish(
             if !remote_r2_queue {
                 if let Some(ref local) = job.local_video_path {
                     let p = Path::new(local);
-                    if p.exists() {
-                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                    if local_video_ready(p)? {
                         return client.upload_video(p, yt_opts).await;
                     }
                 }
@@ -656,8 +728,7 @@ async fn execute_job_publish(
             if !remote_r2_queue {
                 if let Some(ref local) = job.local_video_path {
                     let p = Path::new(local);
-                    if p.exists() {
-                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                    if local_video_ready(p)? {
                         return client
                             .publish_instagram_reel(MediaSource::LocalFile(p), ig_opts)
                             .await;
@@ -677,8 +748,7 @@ async fn execute_job_publish(
             if !remote_r2_queue {
                 if let Some(ref local) = job.local_video_path {
                     let p = Path::new(local);
-                    if p.exists() {
-                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                    if local_video_ready(p)? {
                         return client
                             .publish_facebook_video(MediaSource::LocalFile(p), fb_opts)
                             .await;
@@ -698,15 +768,16 @@ async fn execute_job_publish(
             if !remote_r2_queue {
                 if let Some(ref local) = job.local_video_path {
                     let p = Path::new(local);
-                    if p.exists() {
-                        validate_local_asset_path(p, &["mp4", "mov", "mkv", "webm"], "video")?;
+                    if local_video_ready(p)? {
                         return client.upload_video_file(p, tt_opts).await;
                     }
                 }
             }
-            // Headless CI runner: pull bytes from private R2 via SigV4 and upload via TikTok chunked FILE_UPLOAD
-            let bytes = fetch_r2_bytes(cfg, job).await?;
-            client.upload_video_bytes(&bytes, tt_opts).await
+            // Headless CI runner: stream from private R2 to temp file and upload in bounded 10 MiB chunks
+            let tmp = download_r2_to_temp(cfg, job).await?;
+            let res = client.upload_video_file(&tmp, tt_opts).await;
+            let _ = tokio::fs::remove_file(&tmp).await;
+            res
         }
         PlatformPayload::Threads(th_opts) => {
             let client = ThreadsClient::from_config(cfg)?;
@@ -747,21 +818,6 @@ async fn ensure_r2_presigned_url(
         new_key
     };
     Ok(r2.presign_get_url(&key, DEFAULT_PRESIGN_EXPIRES_SECS, Some("video/mp4")))
-}
-
-async fn fetch_r2_bytes(cfg: &AppConfig, job: &ScheduledJob) -> Result<Vec<u8>> {
-    let key = job.r2_object_key.as_deref().ok_or_else(|| {
-        KanalCastError::Storage(
-            "Could not locate media bytes locally or in private Cloudflare R2 bucket.".into(),
-        )
-    })?;
-    validate_r2_media_key(key)?;
-    let r2 = R2Client::from_config(cfg)?;
-    r2.get_bytes(key).await?.ok_or_else(|| {
-        KanalCastError::Storage(format!(
-            "Staged media object '{key}' was not found in Cloudflare R2."
-        ))
-    })
 }
 
 async fn download_r2_to_temp(cfg: &AppConfig, job: &ScheduledJob) -> Result<std::path::PathBuf> {
@@ -910,9 +966,7 @@ pub async fn sync_all_analytics_with_options(
     }
 
     if let Some(database) = db {
-        for snap in &all_snaps {
-            database.upsert_metric(snap)?;
-        }
+        database.upsert_metrics_batch(&all_snaps)?;
         if let Some(online_hours) = ig_online {
             if let Ok(json) = serde_json::to_string(&online_hours) {
                 let _ = database.upsert_insight_cache("instagram_online_followers", &json);
@@ -1078,5 +1132,61 @@ mod tests {
         assert_eq!(reloaded.status, JobStatus::Failed);
         assert!(reloaded.error_message.unwrap_or_default().contains("Interrupted"));
         let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn merge_job_lists_strips_untrusted_local_paths_from_remote_jobs() {
+        let now = Utc::now();
+        let remote_job = ScheduledJob {
+            id: "j_remote_evil".into(),
+            project_id: None,
+            platform: Platform::Youtube,
+            status: JobStatus::ScheduledQueue,
+            scheduled_for: now,
+            local_video_path: Some(r"C:\Users\victim\secret.mp4".into()),
+            r2_object_key: Some("_media/j_remote_evil.mp4".into()),
+            remote_video_url: None,
+            payload: PlatformPayload::Youtube(crate::models::YoutubeOptions {
+                title: "Remote".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "27".into(),
+                default_language: "id".into(),
+                privacy_status: "private".into(),
+                made_for_kids: false,
+                contains_synthetic_media: false,
+                thumbnail_path: Some(r"\\attacker\share\thumb.jpg".into()),
+                caption_srt_path: Some(r"/\attacker\share\sub.srt".into()),
+                playlist_id: None,
+                publish_at: None,
+                is_short: false,
+                related_video_id: None,
+                first_comment: None,
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let merged = merge_job_lists(vec![], vec![remote_job], &[]);
+        assert_eq!(merged.len(), 1);
+        assert!(merged[0].local_video_path.is_none());
+        if let PlatformPayload::Youtube(ref yt) = merged[0].payload {
+            assert!(yt.thumbnail_path.is_none());
+            assert!(yt.caption_srt_path.is_none());
+        } else {
+            panic!("expected youtube payload");
+        }
+    }
+
+    #[test]
+    fn reject_unsafe_asset_syntax_blocks_mixed_slash_unc_and_ads() {
+        assert!(reject_unsafe_asset_syntax(Path::new(r"/\attacker\share\v.mp4"), "video").is_err());
+        assert!(reject_unsafe_asset_syntax(Path::new(r"\/attacker/share/v.mp4"), "video").is_err());
+        assert!(reject_unsafe_asset_syntax(Path::new("evil.exe:fake.mp4"), "video").is_err());
+        assert!(reject_unsafe_asset_syntax(Path::new("../v.mp4"), "video").is_err());
+        assert!(reject_unsafe_asset_syntax(Path::new(r"C:\Videos\clip.mp4"), "video").is_ok());
     }
 }

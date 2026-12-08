@@ -51,26 +51,48 @@ class I18nStore {
     }
   }
 
+  private numberFormatters = new Map<string, Intl.NumberFormat>();
+  private dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+
   formatNumber(value: number): string {
-    return value.toLocaleString(this.bcp47);
+    const key = this.bcp47;
+    let fmt = this.numberFormatters.get(key);
+    if (!fmt) {
+      fmt = new Intl.NumberFormat(key);
+      this.numberFormatters.set(key, fmt);
+    }
+    return fmt.format(value);
   }
 
   formatDateTime(iso: string, timeZone?: string): string {
     try {
-      const opts: Intl.DateTimeFormatOptions = {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      };
-      if (timeZone && timeZone.trim()) {
-        opts.timeZone = timeZone.trim();
-      }
-      return new Date(iso).toLocaleString(this.bcp47, opts);
-    } catch {
-      try {
-        return new Date(iso).toLocaleString(this.bcp47, {
+      const tz = timeZone?.trim() ?? '';
+      const key = `${this.bcp47}|${tz}`;
+      let fmt = this.dateTimeFormatters.get(key);
+      if (!fmt) {
+        const opts: Intl.DateTimeFormatOptions = {
           dateStyle: 'medium',
           timeStyle: 'short',
-        });
+        };
+        if (tz) {
+          opts.timeZone = tz;
+        }
+        fmt = new Intl.DateTimeFormat(this.bcp47, opts);
+        this.dateTimeFormatters.set(key, fmt);
+      }
+      return fmt.format(new Date(iso));
+    } catch {
+      try {
+        const fallbackKey = `${this.bcp47}|`;
+        let fmt = this.dateTimeFormatters.get(fallbackKey);
+        if (!fmt) {
+          fmt = new Intl.DateTimeFormat(this.bcp47, {
+            dateStyle: 'medium',
+            timeStyle: 'short',
+          });
+          this.dateTimeFormatters.set(fallbackKey, fmt);
+        }
+        return fmt.format(new Date(iso));
       } catch {
         return iso;
       }

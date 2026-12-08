@@ -23,7 +23,7 @@
 
   let { srtContent, clipStart, clipEnd, wordCount = 0, onSave, onClose }: Props = $props();
 
-  let cues = $state<CueItem[]>([]);
+  let cues = $state.raw<CueItem[]>([]);
   let filterInClip = $state(true);
   let findText = $state('');
   let replaceText = $state('');
@@ -169,9 +169,12 @@
             aria-label={`Subtitle ${cue.index}`}
             oninput={(e) => {
               const val = (e.currentTarget as HTMLInputElement).value;
-              cues = cues.map((item) =>
-                item.index === cue.index ? { ...item, text: val } : item,
-              );
+              const pos = cues.findIndex((item) => item.index === cue.index);
+              if (pos >= 0) {
+                const next = cues.slice();
+                next[pos] = { ...next[pos], text: val };
+                cues = next;
+              }
             }}
           />
         </div>

@@ -69,6 +69,7 @@ pub fn save_cli_oauth_state(
         expires_at: Utc::now() + Duration::minutes(10),
     };
     let raw = serde_json::to_string_pretty(&rec)?;
+    let bytes = crate::config::seal_local_text(&raw)?;
     #[cfg(unix)]
     {
         use std::io::Write;
@@ -79,11 +80,11 @@ pub fn save_cli_oauth_state(
             .truncate(true)
             .mode(0o600)
             .open(&path)?;
-        f.write_all(raw.as_bytes())?;
+        f.write_all(&bytes)?;
     }
     #[cfg(not(unix))]
     {
-        std::fs::write(&path, raw.as_bytes())?;
+        std::fs::write(&path, &bytes)?;
     }
     Ok(())
 }
@@ -93,7 +94,8 @@ pub fn save_cli_oauth_state(
 pub fn peek_cli_oauth_state(provider: &str) -> Option<PendingCliOAuthState> {
     let path = data_dir().ok()?.join("oauth_pending.json");
     let raw = std::fs::read_to_string(&path).ok()?;
-    let rec: PendingCliOAuthState = serde_json::from_str(&raw).ok()?;
+    let decoded = crate::config::open_local_text(&raw).ok()?;
+    let rec: PendingCliOAuthState = serde_json::from_str(&decoded).ok()?;
     if Utc::now() > rec.expires_at {
         let _ = std::fs::remove_file(&path);
         return None;

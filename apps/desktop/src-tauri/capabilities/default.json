@@ -9,7 +9,21 @@
     {
       "identifier": "opener:allow-open-url",
       "allow": [
-        { "url": "https://*" }
+        { "url": "https://github.com/adityaikhbalm/kanalcast*" },
+        { "url": "https://youtube.com/*" },
+        { "url": "https://*.youtube.com/*" },
+        { "url": "https://youtu.be/*" },
+        { "url": "https://accounts.google.com/*" },
+        { "url": "https://instagram.com/*" },
+        { "url": "https://*.instagram.com/*" },
+        { "url": "https://facebook.com/*" },
+        { "url": "https://*.facebook.com/*" },
+        { "url": "https://threads.net/*" },
+        { "url": "https://*.threads.net/*" },
+        { "url": "https://threads.com/*" },
+        { "url": "https://*.threads.com/*" },
+        { "url": "https://tiktok.com/*" },
+        { "url": "https://*.tiktok.com/*" }
       ]
     },
     "updater:default",
