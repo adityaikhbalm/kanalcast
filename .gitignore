@@ -55,3 +55,7 @@ desktop.ini
 # Local AI agent skills & workspace rules
 .agents/
 AGENTS.md
+
+# Local UI design reference exports
+stitch_*/
+*.zip

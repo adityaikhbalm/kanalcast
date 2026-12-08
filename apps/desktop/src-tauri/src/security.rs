@@ -1,5 +1,6 @@
 use kanalcast_core::config::data_dir;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 pub fn map_err<E: std::fmt::Display>(e: E) -> String {
     e.to_string()
@@ -44,23 +45,88 @@ pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
     }
 }
 
+fn normalize_canonical_for_compare(canon: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = canon.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        canon.to_path_buf()
+    }
+}
+
+fn cached_normalized_data_dir() -> Option<&'static Path> {
+    static DATA_DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DATA_DIR_CACHE
+        .get_or_init(|| data_dir().ok().map(|d| normalize_path_for_compare(&d)))
+        .as_deref()
+}
+
 pub fn is_inside_data_dir(path: &Path) -> bool {
-    let Ok(cfg_dir) = data_dir() else {
+    let Some(norm_dir) = cached_normalized_data_dir() else {
         return false;
     };
-    let norm_dir = normalize_path_for_compare(&cfg_dir);
     let norm_target = normalize_path_for_compare(path);
-    norm_target.starts_with(&norm_dir)
+    norm_target.starts_with(norm_dir)
+}
+
+fn is_canonical_inside_data_dir(canon: &Path) -> bool {
+    let Some(norm_dir) = cached_normalized_data_dir() else {
+        return false;
+    };
+    normalize_canonical_for_compare(canon).starts_with(norm_dir)
+}
+
+fn has_ntfs_ads_colon(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            // Allow only a standard Windows drive-letter prefix like `C:\...` or `C:/...`
+            let is_drive_letter = idx == 1
+                && bytes[0].is_ascii_alphabetic()
+                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None);
+            if !is_drive_letter {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_unc_or_device_path(trimmed: &str, path: &Path) -> bool {
+    let normalized = trimmed.replace('/', "\\");
+    if normalized.starts_with(r"\\") {
+        return true;
+    }
+    if has_ntfs_ads_colon(trimmed) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::Verbatim(_)
+                    | Prefix::DeviceNS(_)
+            ) {
+                return true;
+            }
+        }
+    }
+    let _ = path;
+    false
 }
 
 pub fn reject_unsafe_ipc_path(path: &Path, label: &str, reject_symlink: bool) -> Result<(), String> {
     let s = path.to_string_lossy();
     let trimmed = s.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed.starts_with(r"\\")
-        || trimmed.starts_with("//")
-    {
+    if trimmed.is_empty() || trimmed.starts_with('-') || is_unc_or_device_path(trimmed, path) {
         return Err(format!("Invalid or network UNC path for {label}."));
     }
     if path
@@ -102,16 +168,20 @@ pub fn validate_allowed_extension(
 
 pub fn validate_binary_name(bin: &str, expected_stem: &str) -> Result<(), String> {
     let trimmed = bin.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.starts_with('-') {
         return Err(format!("{expected_stem} binary path cannot be empty."));
     }
-    // Reject Windows UNC network shares (`\\host\share\...`) to prevent NTLM leaks & remote execution.
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+    let path = Path::new(trimmed);
+    // Reject Windows UNC network shares (`\\`, `//`, `/\`, `\/`), device namespaces, ADS, and `..`.
+    if is_unc_or_device_path(trimmed, path)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(format!(
-            "Network UNC paths are not allowed for '{expected_stem}'."
+            "Network UNC or traversal paths are not allowed for '{expected_stem}'."
         ));
     }
-    let path = Path::new(trimmed);
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
@@ -152,18 +222,110 @@ pub fn allow_asset_if_media(app: &tauri::AppHandle, path_str: &str) {
         return;
     }
     let p = Path::new(trimmed);
-    if validate_local_ipc_path(p, "media asset", true).is_err() {
+    let allowed = ["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"];
+    if validate_allowed_extension(p, &allowed, "media").is_err() {
+        return;
+    }
+    if reject_unsafe_ipc_path(p, "media asset", true).is_err() {
         return;
     }
     let Ok(canon) = std::fs::canonicalize(p) else {
         return;
     };
-    if is_inside_data_dir(&canon) {
+    if is_canonical_inside_data_dir(&canon) {
         return;
     }
-    let allowed = ["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"];
     if validate_allowed_extension(&canon, &allowed, "media").is_ok() {
         let _ = app.asset_protocol_scope().allow_file(&canon);
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceMediaEnvelope {
+    project: Option<WorkspaceProjectMedia>,
+    yt_thumb_path: Option<String>,
+    #[serde(default)]
+    rendered_clips: Vec<WorkspaceRenderedClipMedia>,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceProjectMedia {
+    master_video_path: Option<String>,
+    share_video_path: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct WorkspaceRenderedClipMedia {
+    output_path: Option<String>,
+    thumbnail_path: Option<String>,
+}
+
+pub fn extract_workspace_media_paths_from_json(raw: &str) -> Vec<String> {
+    let Ok(env) = serde_json::from_str::<WorkspaceMediaEnvelope>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut push_clean = |opt: Option<String>| {
+        if let Some(s) = opt {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+        }
+    };
+    if let Some(proj) = env.project {
+        push_clean(proj.master_video_path);
+        push_clean(proj.share_video_path);
+    }
+    push_clean(env.yt_thumb_path);
+    for clip in env.rendered_clips {
+        push_clean(clip.output_path);
+        push_clean(clip.thumbnail_path);
+    }
+    out
+}
+
+pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
+    let clean_opt = |slot: &mut serde_json::Value| {
+        if let Some(raw) = slot.as_str() {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty()
+                && reject_unsafe_ipc_path(Path::new(trimmed), "workspace path", false).is_err()
+            {
+                *slot = serde_json::Value::Null;
+            }
+        }
+    };
+
+    if let Some(proj) = val.get_mut("project").and_then(|v| v.as_object_mut()) {
+        for key in ["root_dir", "master_video_path", "share_video_path"] {
+            if let Some(slot) = proj.get_mut(key) {
+                clean_opt(slot);
+            }
+        }
+    }
+    for key in [
+        "project_path_input",
+        "yt_thumb_path",
+        "yt_srt_path",
+        "bgm_path",
+        "watermark_path",
+        "active_clip_path",
+    ] {
+        if let Some(slot) = val.get_mut(key) {
+            clean_opt(slot);
+        }
+    }
+    if let Some(clips) = val.get_mut("rendered_clips").and_then(|v| v.as_array_mut()) {
+        for clip in clips {
+            if let Some(obj) = clip.as_object_mut() {
+                for key in ["output_path", "thumbnail_path"] {
+                    if let Some(slot) = obj.get_mut(key) {
+                        clean_opt(slot);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -201,8 +363,21 @@ mod tests {
         assert!(reject_unsafe_ipc_path(Path::new("-y"), "test", false).is_err());
         assert!(reject_unsafe_ipc_path(Path::new(r"\\server\share\a.mp4"), "test", false).is_err());
         assert!(reject_unsafe_ipc_path(Path::new("//server/share/a.mp4"), "test", false).is_err());
+        assert!(reject_unsafe_ipc_path(Path::new(r"/\server\share\a.mp4"), "test", false).is_err());
+        assert!(reject_unsafe_ipc_path(Path::new(r"\/server/share/a.mp4"), "test", false).is_err());
+        assert!(reject_unsafe_ipc_path(Path::new(r"/\?\C:\Windows\win.ini"), "test", false).is_err());
+        assert!(reject_unsafe_ipc_path(Path::new("target.exe:payload.srt"), "test", false).is_err());
         assert!(reject_unsafe_ipc_path(Path::new("../secret.txt"), "test", false).is_err());
         assert!(reject_unsafe_ipc_path(Path::new("clips/demo.mp4"), "test", false).is_ok());
+        assert!(reject_unsafe_ipc_path(Path::new(r"C:\Videos\demo.mp4"), "test", false).is_ok());
+    }
+
+    #[test]
+    fn validate_binary_name_blocks_mixed_slash_unc_and_traversal() {
+        assert!(validate_binary_name(r"/\attacker\share\ffmpeg.exe", "ffmpeg").is_err());
+        assert!(validate_binary_name(r"\/attacker/share/ffmpeg.exe", "ffmpeg").is_err());
+        assert!(validate_binary_name(r"..\ffmpeg.exe", "ffmpeg").is_err());
+        assert!(validate_binary_name("ffmpeg", "ffmpeg").is_ok());
     }
 
     #[test]

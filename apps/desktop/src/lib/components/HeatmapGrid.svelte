@@ -54,10 +54,22 @@
   }: Props = $props();
 
   const hours = Array.from({ length: 24 }, (_, i) => i);
+  const days = [0, 1, 2, 3, 4, 5, 6] as const;
   const filterTabs = ['all', 'youtube', 'instagram', 'tiktok', 'facebook', 'threads'] as const;
   const otherWorldTimezones = getWorldTimezones().filter((z) => !POPULAR_MARKET_IDS.has(z));
   let selectedPlatform = $state<(typeof filterTabs)[number]>('all');
-  let inspected = $state<{ day: number; hour: number; score: number } | null>(null);
+  let lockedSlot = $state<{ day: number; hour: number } | null>(null);
+  let hoveredSlot = $state<{ day: number; hour: number } | null>(null);
+
+  $effect(() => {
+    // Reset selection whenever the underlying heatmap context changes externally.
+    void mode;
+    void timezone;
+    void effectiveAudienceTz;
+    void selectedPlatform;
+    lockedSlot = null;
+    hoveredSlot = null;
+  });
 
   let effectiveAudienceTz = $derived(audienceTimezone.trim() || timezone);
   let audienceShiftHours = $derived(
@@ -104,7 +116,8 @@
 
   function switchMode(next: TimingMode) {
     if (next === mode) return;
-    inspected = null;
+    lockedSlot = null;
+    hoveredSlot = null;
     onChangeMode?.(next);
   }
 
@@ -131,7 +144,18 @@
     return best;
   });
 
-  let activeInspector = $derived(inspected ?? topSlot);
+  let activeInspector = $derived.by(() => {
+    const pick = hoveredSlot ?? lockedSlot;
+    if (pick && activeMatrix) {
+      const val = activeMatrix[pick.day]?.[pick.hour] ?? 0;
+      return {
+        day: pick.day,
+        hour: pick.hour,
+        score: Math.round(Math.max(0, Math.min(1, val)) * 100),
+      };
+    }
+    return topSlot;
+  });
 
   let activeInspectorAudienceEquiv = $derived.by(() => {
     if (!activeInspector || !isConvertedFromForeignAudience) return null;
@@ -140,7 +164,8 @@
 
   function handleAudienceSelect(e: Event) {
     const next = (e.currentTarget as HTMLSelectElement).value;
-    inspected = null;
+    lockedSlot = null;
+    hoveredSlot = null;
     onChangeAudienceTimezone?.(next);
   }
 
@@ -163,8 +188,16 @@
     return 0;
   }
 
-  function inspectCell(day: number, hour: number, val: number) {
-    inspected = { day, hour, score: Math.round(Math.max(0, Math.min(1, val)) * 100) };
+  function hoverCell(day: number, hour: number) {
+    hoveredSlot = { day, hour };
+  }
+
+  function lockCell(day: number, hour: number) {
+    if (lockedSlot && lockedSlot.day === day && lockedSlot.hour === hour) {
+      lockedSlot = null;
+    } else {
+      lockedSlot = { day, hour };
+    }
   }
 </script>
 
@@ -260,7 +293,8 @@
               type="button"
               class="btn btn-sm"
               onclick={() => {
-                inspected = null;
+                lockedSlot = null;
+                hoveredSlot = null;
                 onChangeAudienceTimezone?.(timezone);
               }}
             >
@@ -294,7 +328,8 @@
           aria-pressed={selectedPlatform === fk}
           onclick={() => {
             selectedPlatform = fk;
-            inspected = null;
+            lockedSlot = null;
+            hoveredSlot = null;
           }}
         >
           {fk === 'all' ? i18n.t.heatmap.filterAll : i18n.t.platformShort[fk]}
@@ -315,33 +350,46 @@
   </div>
 
   {#if hasRealData && activeMatrix}
-    <div class="grid-scroll">
+    <div
+      class="grid-scroll"
+      onmouseleave={() => (hoveredSlot = null)}
+      onfocusout={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+          hoveredSlot = null;
+        }
+      }}
+      role="region"
+      aria-label={i18n.t.heatmap.title}
+    >
       <div class="grid">
         <div class="corner"></div>
         {#each hours as h}
           <div class="hr-label mono">{h % 3 === 0 ? String(h).padStart(2, '0') : ''}</div>
         {/each}
 
-        {#each Array.from({ length: 7 }, (_, i) => i) as dayIdx}
+        {#each days as dayIdx}
           <div class="day-label">{i18n.weekdayLabel(dayIdx, true)}</div>
           {#each hours as hr}
             {@const val = activeMatrix[dayIdx]?.[hr] ?? 0}
             {@const score = Math.round(Math.max(0, Math.min(1, val)) * 100)}
+            {@const tip = cellTooltip(dayIdx, hr, score)}
             {@const isSelected =
               activeInspector !== null &&
               activeInspector.day === dayIdx &&
               activeInspector.hour === hr}
+            {@const isLocked =
+              lockedSlot !== null &&
+              lockedSlot.day === dayIdx &&
+              lockedSlot.hour === hr}
             <button
               type="button"
-              class="cell lv-{cellLevel(val)} {isSelected ? 'selected' : ''}"
-              title={cellTooltip(dayIdx, hr, score)}
-              onmouseenter={() => inspectCell(dayIdx, hr, val)}
-              onfocus={() => inspectCell(dayIdx, hr, val)}
-              onclick={() => {
-                inspectCell(dayIdx, hr, val);
-                onSelectSlot?.(dayIdx, hr);
-              }}
-              aria-label={cellTooltip(dayIdx, hr, score)}
+              class="cell lv-{cellLevel(val)} {isSelected ? 'selected' : ''} {isLocked ? 'locked' : ''}"
+              title={tip}
+              aria-pressed={isLocked}
+              onmouseenter={() => hoverCell(dayIdx, hr)}
+              onfocus={() => hoverCell(dayIdx, hr)}
+              onclick={() => lockCell(dayIdx, hr)}
+              aria-label={tip}
             ></button>
           {/each}
         {/each}
@@ -362,12 +410,12 @@
               (= {i18n.weekdayLabel(activeInspectorAudienceEquiv.weekday)}, {String(activeInspectorAudienceEquiv.hour).padStart(2, '0')}:00 {formatTimezoneShort(effectiveAudienceTz)})
             </span>
           {/if}
-          <span class="tag tag-accent mono">{activeInspector.score}/100</span>
+          <span class="tag {activeInspector.score >= 80 ? 'tag-emerald' : 'tag-accent'} mono">{activeInspector.score}/100</span>
         </div>
         {#if onSelectSlot}
           <button
             type="button"
-            class="btn btn-sm"
+            class="btn btn-primary btn-sm"
             onclick={() => onSelectSlot?.(activeInspector.day, activeInspector.hour)}
           >
             {i18n.t.heatmap.scheduleThisSlot}
@@ -549,9 +597,9 @@
   }
 
   .hm-mode-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
     font-weight: 700;
   }
 
@@ -604,9 +652,9 @@
   }
 
   .hm-filter-btn.active {
-    background: var(--accent-soft);
-    border-color: var(--accent-border);
-    color: var(--accent);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
     font-weight: 700;
   }
 
@@ -635,7 +683,10 @@
     width: 100%;
     max-width: 100%;
     overflow-x: auto;
-    padding-bottom: 4px;
+    padding: 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
     -webkit-overflow-scrolling: touch;
   }
 
@@ -660,11 +711,11 @@
   }
 
   .cell {
-    height: 20px;
+    height: 22px;
     border: 1px solid transparent;
-    border-radius: 3px;
+    border-radius: 4px;
     padding: 0;
-    transition: transform 110ms ease, border-color 110ms ease;
+    transition: transform 110ms ease, border-color 110ms ease, box-shadow 110ms ease;
   }
 
   .lv-0 {
@@ -686,8 +737,14 @@
   .cell:hover,
   .cell.selected {
     border-color: var(--text);
-    transform: scale(1.1);
+    transform: scale(1.12);
     z-index: 2;
+  }
+
+  .cell.locked {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--focus-ring);
+    z-index: 3;
   }
 
   .inspector-bar {

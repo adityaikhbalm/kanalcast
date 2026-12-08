@@ -1,6 +1,7 @@
 use crate::security::{
-    allow_asset_if_media, authorize_workspace_media, is_inside_data_dir, map_err,
-    reject_unsafe_ipc_path, validate_allowed_extension, validate_local_ipc_path,
+    allow_asset_if_media, authorize_workspace_media, extract_workspace_media_paths_from_json,
+    is_inside_data_dir, map_err, reject_unsafe_ipc_path, validate_allowed_extension,
+    validate_local_ipc_path,
 };
 use crate::state::{DbState, RenderCancelState, ServicesState};
 use kanalcast_core::config::AppConfig;
@@ -99,6 +100,11 @@ pub async fn list_projects_cmd(
     Ok(list)
 }
 
+#[derive(serde::Deserialize)]
+struct WorkspaceSaveEnvelope {
+    project: Option<ProjectImport>,
+}
+
 #[tauri::command]
 pub async fn save_studio_workspace_cmd(
     db_state: tauri::State<'_, DbState>,
@@ -112,14 +118,14 @@ pub async fn save_studio_workspace_cmd(
     if state_json.len() > MAX_WORKSPACE_JSON_BYTES {
         return Err("Studio workspace snapshot exceeds 20 MB limit.".into());
     }
-    let val: serde_json::Value = serde_json::from_str(&state_json)
-        .map_err(|e| format!("Invalid studio workspace JSON: {e}"))?;
-    if !val.is_object() {
-        return Err("Studio workspace snapshot must be a JSON object.".into());
-    }
     let db = db_state.0.clone();
     tokio::task::spawn_blocking(move || {
-        if let Ok(proj) = serde_json::from_value::<ProjectImport>(val["project"].clone()) {
+        if !state_json.trim_start().starts_with('{') {
+            return Err("Studio workspace snapshot must be a JSON object.".into());
+        }
+        let env: WorkspaceSaveEnvelope = serde_json::from_str(&state_json)
+            .map_err(|e| format!("Invalid studio workspace JSON: {e}"))?;
+        if let Some(proj) = env.project {
             let _ = db.upsert_project(&proj);
         }
         db.upsert_studio_workspace(&clean_id, &state_json)
@@ -136,22 +142,25 @@ pub async fn load_studio_workspace_cmd(
     project_id: Option<String>,
 ) -> Result<Option<String>, String> {
     let db = db_state.0.clone();
-    let json_opt = tokio::task::spawn_blocking(move || {
-        if let Some(ref pid) = project_id {
-            db.get_studio_workspace(pid.trim()).map_err(map_err)
+    let (json_opt, media_paths) = tokio::task::spawn_blocking(move || {
+        let json_opt = if let Some(ref pid) = project_id {
+            db.get_studio_workspace(pid.trim()).map_err(map_err)?
         } else {
             db.get_latest_studio_workspace()
                 .map(|opt| opt.map(|(_, j)| j))
-                .map_err(map_err)
-        }
+                .map_err(map_err)?
+        };
+        let paths = json_opt
+            .as_deref()
+            .map(extract_workspace_media_paths_from_json)
+            .unwrap_or_default();
+        Ok::<(Option<String>, Vec<String>), String>((json_opt, paths))
     })
     .await
     .map_err(map_err)??;
 
-    if let Some(ref raw) = json_opt {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
-            authorize_workspace_media(&app, &val);
-        }
+    for p in media_paths {
+        allow_asset_if_media(&app, &p);
     }
     Ok(json_opt)
 }
@@ -161,12 +170,6 @@ pub async fn save_project_file_cmd(output_path: String, state_json: String) -> R
     if state_json.len() > MAX_WORKSPACE_JSON_BYTES {
         return Err("Project file exceeds 20 MB limit.".into());
     }
-    let val: serde_json::Value =
-        serde_json::from_str(&state_json).map_err(|e| format!("Invalid project JSON: {e}"))?;
-    if !val.is_object() {
-        return Err("Project snapshot must be a JSON object.".into());
-    }
-    let pretty = serde_json::to_string_pretty(&val).map_err(map_err)?;
     tokio::task::spawn_blocking(move || {
         let p = Path::new(&output_path);
         reject_unsafe_ipc_path(p, "project file", true)?;
@@ -174,6 +177,12 @@ pub async fn save_project_file_cmd(output_path: String, state_json: String) -> R
             return Err("Refusing to write files inside KanalCast config directory.".into());
         }
         validate_allowed_extension(p, &["kanalcast"], "project file")?;
+        let val: serde_json::Value =
+            serde_json::from_str(&state_json).map_err(|e| format!("Invalid project JSON: {e}"))?;
+        if !val.is_object() {
+            return Err("Project snapshot must be a JSON object.".into());
+        }
+        let pretty = serde_json::to_string_pretty(&val).map_err(map_err)?;
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(map_err)?;
         }
@@ -208,16 +217,18 @@ pub async fn load_project_file_cmd(
             return Err("Project file exceeds 20 MB limit.".into());
         }
         let raw = std::fs::read_to_string(&canon).map_err(map_err)?;
-        let val: serde_json::Value =
+        let mut val: serde_json::Value =
             serde_json::from_str(&raw).map_err(|e| format!("Invalid .kanalcast file: {e}"))?;
         if !val.is_object() || val.get("project").is_none() || val["project"].is_null() {
             return Err("Invalid .kanalcast project file (missing 'project' object).".into());
         }
+        crate::security::sanitize_workspace_json_paths(&mut val);
+        let sanitized_raw = serde_json::to_string(&val).map_err(map_err)?;
         if let Ok(proj) = serde_json::from_value::<ProjectImport>(val["project"].clone()) {
             db.upsert_project(&proj).map_err(map_err)?;
-            db.upsert_studio_workspace(&proj.id, &raw).map_err(map_err)?;
+            db.upsert_studio_workspace(&proj.id, &sanitized_raw).map_err(map_err)?;
         }
-        Ok::<(String, serde_json::Value), String>((raw, val))
+        Ok::<(String, serde_json::Value), String>((sanitized_raw, val))
     })
     .await
     .map_err(map_err)??;
@@ -343,11 +354,11 @@ pub async fn validate_video_cmd(
 #[tauri::command]
 pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>, String> {
     let vp = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&vp, "audio media", true)?;
     tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&vp, "audio media", true)?;
         let cfg = AppConfig::load().map_err(map_err)?;
-        let media = MediaEngine::from_config(&cfg);
-        media.detect_audio_peaks(&vp).map_err(map_err)
+        let env = scan_or_load_audio_envelope_blocking(&vp, &cfg)?;
+        Ok(env.0)
     })
     .await
     .map_err(map_err)?
@@ -368,6 +379,43 @@ fn audio_envelope_cache() -> &'static std::sync::Mutex<Vec<(EnvelopeCacheKey, Au
     CACHE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
+fn scan_or_load_audio_envelope_blocking(
+    vp: &Path,
+    cfg: &AppConfig,
+) -> Result<AudioEnvelope, String> {
+    validate_local_ipc_path(vp, "audio envelope media", true)?;
+    let meta = std::fs::metadata(vp).map_err(map_err)?;
+    if !meta.is_file() {
+        return Err("Audio media path is not a regular file.".into());
+    }
+    let key = EnvelopeCacheKey {
+        path: vp.to_path_buf(),
+        len_bytes: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if let Ok(mut guard) = audio_envelope_cache().lock() {
+        if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+            let entry = guard.remove(pos);
+            let cached = entry.1.clone();
+            guard.push(entry);
+            return Ok(cached);
+        }
+    }
+    let media = MediaEngine::from_config(cfg);
+    let env = media.analyze_audio_envelope(vp).map_err(map_err)?;
+    if !env.0.is_empty() || !env.1.is_empty() {
+        if let Ok(mut guard) = audio_envelope_cache().lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
+                guard.remove(pos);
+            } else if guard.len() >= MAX_ENVELOPE_CACHE_ENTRIES {
+                guard.remove(0);
+            }
+            guard.push((key, env.clone()));
+        }
+    }
+    Ok(env)
+}
+
 pub(crate) async fn scan_project_audio_envelope(
     project: &ProjectImport,
     cfg: &AppConfig,
@@ -382,43 +430,9 @@ pub(crate) async fn scan_project_audio_envelope(
         return (Vec::new(), Vec::new());
     };
     let vp = PathBuf::from(&vp_str);
-    if is_inside_data_dir(&vp) {
-        return (Vec::new(), Vec::new());
-    }
     let cfg_clone = cfg.clone();
     tokio::task::spawn_blocking(move || {
-        let Ok(meta) = std::fs::metadata(&vp) else {
-            return (Vec::new(), Vec::new());
-        };
-        if !meta.is_file() {
-            return (Vec::new(), Vec::new());
-        }
-        let key = EnvelopeCacheKey {
-            path: vp.clone(),
-            len_bytes: meta.len(),
-            modified: meta.modified().ok(),
-        };
-        if let Ok(mut guard) = audio_envelope_cache().lock() {
-            if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-                let entry = guard.remove(pos);
-                let cached = entry.1.clone();
-                guard.push(entry);
-                return cached;
-            }
-        }
-        let media = MediaEngine::from_config(&cfg_clone);
-        let env = media.analyze_audio_envelope(&vp).unwrap_or_default();
-        if !env.0.is_empty() || !env.1.is_empty() {
-            if let Ok(mut guard) = audio_envelope_cache().lock() {
-                if let Some(pos) = guard.iter().position(|(k, _)| k == &key) {
-                    guard.remove(pos);
-                } else if guard.len() >= MAX_ENVELOPE_CACHE_ENTRIES {
-                    guard.remove(0);
-                }
-                guard.push((key, env.clone()));
-            }
-        }
-        env
+        scan_or_load_audio_envelope_blocking(&vp, &cfg_clone).unwrap_or_default()
     })
     .await
     .unwrap_or_default()

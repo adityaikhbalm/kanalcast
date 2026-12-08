@@ -530,10 +530,11 @@ impl ThreadsClient {
 
         let mut out = Vec::new();
         for item in list["data"].as_array().cloned().unwrap_or_default() {
-            let id = item["id"].as_str().unwrap_or_default().to_string();
-            if id.is_empty() {
+            let id_raw = item["id"].as_str().unwrap_or_default();
+            let Ok(id_clean) = validate_numeric_id(id_raw, "Threads media ID") else {
                 continue;
-            }
+            };
+            let id = id_clean.to_string();
             let title: String = item["text"]
                 .as_str()
                 .unwrap_or("Threads Post")

@@ -32,20 +32,25 @@ pub struct LocalSrtLookup {
 #[tauri::command]
 pub async fn allow_media_preview_cmd(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let p = PathBuf::from(path.trim());
-    reject_unsafe_ipc_path(&p, "media preview", true)?;
-    if is_inside_data_dir(&p) {
-        return Err("Refusing to expose internal KanalCast config directory.".into());
-    }
-    let canon =
-        std::fs::canonicalize(&p).map_err(|_| "Media preview file does not exist.".to_string())?;
-    if is_inside_data_dir(&canon) {
-        return Err("Refusing to expose internal KanalCast config directory.".into());
-    }
-    validate_allowed_extension(
-        &canon,
-        &["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"],
-        "media preview",
-    )?;
+    let canon = tokio::task::spawn_blocking(move || {
+        reject_unsafe_ipc_path(&p, "media preview", true)?;
+        if is_inside_data_dir(&p) {
+            return Err("Refusing to expose internal KanalCast config directory.".into());
+        }
+        let canon = std::fs::canonicalize(&p)
+            .map_err(|_| "Media preview file does not exist.".to_string())?;
+        if is_inside_data_dir(&canon) {
+            return Err("Refusing to expose internal KanalCast config directory.".into());
+        }
+        validate_allowed_extension(
+            &canon,
+            &["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"],
+            "media preview",
+        )?;
+        Ok::<PathBuf, String>(canon)
+    })
+    .await
+    .map_err(map_err)??;
     app.asset_protocol_scope()
         .allow_file(&canon)
         .map_err(map_err)
@@ -163,11 +168,16 @@ pub async fn detect_encoders_cmd() -> Result<EncoderCapabilities, String> {
 #[tauri::command]
 pub async fn reveal_in_folder_cmd(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let p = PathBuf::from(path.trim());
-    validate_local_ipc_path(&p, "reveal target", true)?;
-    if !p.exists() {
-        return Err("Target file or folder does not exist.".into());
-    }
-    app.opener().reveal_item_in_dir(&p).map_err(map_err)
+    let validated = tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&p, "reveal target", true)?;
+        if !p.exists() {
+            return Err("Target file or folder does not exist.".into());
+        }
+        Ok::<PathBuf, String>(p)
+    })
+    .await
+    .map_err(map_err)??;
+    app.opener().reveal_item_in_dir(&validated).map_err(map_err)
 }
 
 #[tauri::command]
@@ -251,7 +261,9 @@ pub async fn download_vision_pack_cmd(
     .await
     .map_err(map_err)?;
 
-    Ok(inspect_vision_status(&cfg))
+    tokio::task::spawn_blocking(move || inspect_vision_status(&cfg))
+        .await
+        .map_err(map_err)
 }
 
 #[tauri::command]

@@ -70,10 +70,11 @@
     renderedClip: ClipResult | null;
     publishMediaOverrides: Partial<Record<StudioTarget, string>>;
     scheduleLocal: string;
+    appliedSlotNotice?: string | null;
     activeSchedPreset: 'plus2h' | 'tomorrow19' | 'weekend19' | null;
     batchOpen: boolean;
     batchTargets: Record<StudioTarget, boolean>;
-    batchStaggerHours: number;
+    batchStaggerSeconds: number;
     canPublish: boolean;
     onCopyActive: () => Promise<void> | void;
     onCheckCompliance: () => Promise<void> | void;
@@ -152,10 +153,11 @@
     renderedClip = $bindable(),
     publishMediaOverrides = $bindable(),
     scheduleLocal = $bindable(),
+    appliedSlotNotice = $bindable(null),
     activeSchedPreset = $bindable(),
     batchOpen = $bindable(),
     batchTargets = $bindable(),
-    batchStaggerHours = $bindable(),
+    batchStaggerSeconds = $bindable(),
     canPublish,
     onCopyActive,
     onCheckCompliance,
@@ -290,7 +292,7 @@
               {#if titleAudit}
                 <span
                   class="tag {titleAudit.score >= 80
-                    ? 'tag-accent'
+                    ? 'tag-emerald'
                     : titleAudit.score >= 65
                       ? 'tag-amber'
                       : 'tag-danger'} mono"
@@ -863,7 +865,10 @@
           class="input mono"
           type="datetime-local"
           bind:value={scheduleLocal}
-          oninput={() => (activeSchedPreset = null)}
+          oninput={() => {
+            activeSchedPreset = null;
+            appliedSlotNotice = null;
+          }}
         />
         <div class="sched-presets">
           <button
@@ -926,14 +931,14 @@
       <StudioBatchDrawer
         targets={studioTargets}
         selected={batchTargets}
-        staggerHours={batchStaggerHours}
+        staggerSeconds={batchStaggerSeconds}
         renderedClipCount={renderedClips.length}
         disabled={Boolean(busyMessage)}
         onToggleTarget={(t, checked) => {
           batchTargets[t] = checked;
         }}
-        onStaggerChange={(h) => {
-          batchStaggerHours = h;
+        onStaggerChange={(sec) => {
+          batchStaggerSeconds = sec;
         }}
         onApplyCampaignPreset={onApplyCampaignPreset}
         onDispatch={onDispatchBatch}
@@ -984,9 +989,9 @@
 
   .segmented-tabs {
     display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 5px;
+    padding: 5px;
     border-radius: var(--radius-md);
     background: var(--bg-inset);
     border: 1px solid var(--border);
@@ -994,7 +999,7 @@
 
   .seg-tab {
     min-height: 36px;
-    padding: 6px 6px;
+    padding: 6px 8px;
     border: 1px solid transparent;
     background: transparent;
     border-radius: var(--radius-sm);

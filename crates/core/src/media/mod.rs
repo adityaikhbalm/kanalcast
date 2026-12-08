@@ -15,23 +15,61 @@ use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
 use crate::models::{AudioPeak, EncoderCapabilities, FaceTrackResult, VideoProbe};
 use crate::tracker::{analyze_subject_trajectory_with_options, TrackOptions};
-use std::collections::HashMap;
-use std::io::{BufReader, Read};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+fn has_ntfs_ads_colon(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b':' {
+            let is_drive_letter = idx == 1
+                && bytes[0].is_ascii_alphabetic()
+                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None);
+            if !is_drive_letter {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub(super) fn reject_unsafe_media_path(path: &Path, label: &str) -> Result<()> {
     let s = path.to_string_lossy();
     let trimmed = s.trim();
+    let normalized = trimmed.replace('/', "\\");
     if trimmed.is_empty()
         || trimmed.starts_with('-')
-        || trimmed.starts_with(r"\\")
-        || trimmed.starts_with("//")
+        || normalized.starts_with(r"\\")
+        || has_ntfs_ads_colon(trimmed)
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
     {
         return Err(KanalCastError::Validation(format!(
             "Invalid {label} file path."
         )));
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::Verbatim(_)
+                    | Prefix::DeviceNS(_)
+            ) {
+                return Err(KanalCastError::Validation(format!(
+                    "Invalid {label} network or device path."
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -101,6 +139,22 @@ impl Drop for TempFileGuard {
 pub type AudioEnvelope = (Vec<AudioPeak>, Vec<(f64, f64)>);
 
 static ENCODER_CACHE: OnceLock<Mutex<HashMap<String, EncoderCapabilities>>> = OnceLock::new();
+static FFMPEG_VERSION_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+#[derive(Clone, PartialEq, Eq)]
+struct ProbeCacheKey {
+    ffprobe_bin: String,
+    path: PathBuf,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+const MAX_PROBE_CACHE_ENTRIES: usize = 16;
+
+fn probe_cache() -> &'static Mutex<VecDeque<(ProbeCacheKey, VideoProbe)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(ProbeCacheKey, VideoProbe)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_PROBE_CACHE_ENTRIES)))
+}
 
 pub struct MediaEngine {
     pub(super) ffmpeg_bin: String,
@@ -116,6 +170,12 @@ impl MediaEngine {
     }
 
     pub fn check_ffmpeg(&self) -> Result<String> {
+        let cache = FFMPEG_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(hit) = guard.get(&self.ffmpeg_bin) {
+                return Ok(hit.clone());
+            }
+        }
         let out = new_command(&self.ffmpeg_bin)
             .arg("-version")
             .output()
@@ -135,6 +195,9 @@ impl MediaEngine {
             .next()
             .unwrap_or("ffmpeg")
             .to_string();
+        if let Ok(mut guard) = cache.lock() {
+            guard.insert(self.ffmpeg_bin.clone(), first_line.clone());
+        }
         Ok(first_line)
     }
 
@@ -198,6 +261,25 @@ impl MediaEngine {
 
     pub fn probe(&self, video_path: &Path) -> Result<VideoProbe> {
         validate_local_video_path(video_path)?;
+
+        let meta = std::fs::metadata(video_path)?;
+        let size_bytes = meta.len();
+        let cache_key = ProbeCacheKey {
+            ffprobe_bin: self.ffprobe_bin.clone(),
+            path: std::fs::canonicalize(video_path).unwrap_or_else(|_| video_path.to_path_buf()),
+            size_bytes,
+            modified: meta.modified().ok(),
+        };
+        if let Ok(mut guard) = probe_cache().lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
+                if let Some(entry) = guard.remove(pos) {
+                    let mut hit = entry.1.clone();
+                    hit.path = video_path.to_string_lossy().into_owned();
+                    guard.push_back(entry);
+                    return Ok(hit);
+                }
+            }
+        }
 
         let output = new_command(&self.ffprobe_bin)
             .args([
@@ -274,7 +356,6 @@ impl MediaEngine {
             })
             .unwrap_or(0.0);
 
-        let size_bytes = std::fs::metadata(video_path)?.len();
         let bitrate_kbps = json["format"]["bit_rate"]
             .as_str()
             .and_then(|b| b.parse::<u64>().ok())
@@ -287,7 +368,7 @@ impl MediaEngine {
                 }
             });
 
-        Ok(VideoProbe {
+        let probe = VideoProbe {
             path: video_path.to_string_lossy().into_owned(),
             width,
             height,
@@ -297,7 +378,15 @@ impl MediaEngine {
             audio_codec,
             size_bytes,
             bitrate_kbps,
-        })
+        };
+        if let Ok(mut guard) = probe_cache().lock() {
+            guard.retain(|(k, _)| *k != cache_key);
+            while guard.len() >= MAX_PROBE_CACHE_ENTRIES {
+                guard.pop_front();
+            }
+            guard.push_back((cache_key, probe.clone()));
+        }
+        Ok(probe)
     }
 
     /// Scans audio energy across a video in 50 ms mono PCM chunks (4 kHz 16-bit) and returns both
@@ -403,12 +492,34 @@ impl MediaEngine {
         threshold_db: f32,
         min_silence_sec: f32,
     ) -> Result<(Vec<(f64, f64)>, f64)> {
+        self.detect_speech_segments_with_cancel(
+            video_path,
+            start_sec,
+            end_sec,
+            threshold_db,
+            min_silence_sec,
+            None,
+        )
+    }
+
+    pub fn detect_speech_segments_with_cancel(
+        &self,
+        video_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        threshold_db: f32,
+        min_silence_sec: f32,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(Vec<(f64, f64)>, f64)> {
+        if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+            return Err(KanalCastError::Validation("Render cancelled by user.".into()));
+        }
         validate_local_video_path(video_path)?;
         let dur = (end_sec - start_sec).max(0.1);
         let db = threshold_db.clamp(-55.0, -18.0);
         let min_d = min_silence_sec.clamp(0.25, 2.5);
 
-        let out = new_command(&self.ffmpeg_bin)
+        let mut child = new_command(&self.ffmpeg_bin)
             .args([
                 "-v",
                 "info",
@@ -429,11 +540,27 @@ impl MediaEngine {
                 "null",
                 "-",
             ])
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| KanalCastError::Media(format!("FFmpeg silencedetect failed: {e}")))?;
 
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let silences = parse_silencedetect_log(&stderr, dur);
+        let mut silence_lines = String::new();
+        if let Some(stderr) = child.stderr.take() {
+            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(KanalCastError::Validation("Render cancelled by user.".into()));
+                }
+                if line.contains("silence_start:") || line.contains("silence_end:") {
+                    silence_lines.push_str(&line);
+                    silence_lines.push('\n');
+                }
+            }
+        }
+        let _ = child.wait();
+        let silences = parse_silencedetect_log(&silence_lines, dur);
         Ok(build_kept_speech_segments(&silences, dur, 0.10, 24))
     }
 

@@ -7,9 +7,10 @@ use crate::error::{KanalCastError, Result};
 use crate::http::kanalcast_temp_dir;
 use crate::models::{ClipPreset, ClipResult, FaceTrackKeyframe, RenderProgressEvent, VerticalCropMode, WordTimestamp};
 use crate::seo::sanitize_montage_segments;
-use crate::tracker::{analyze_subject_trajectory_with_options, remap_keyframes, TrackOptions};
+use crate::tracker::{analyze_subject_trajectory_with_cancel, remap_keyframes, TrackOptions};
 use crate::whisper::load_words_sidecar;
-use std::io::{BufRead, BufReader, Read};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -177,21 +178,32 @@ impl MediaEngine {
                 speed: String::new(),
                 stage: "silence_scan".into(),
             });
-            if let Ok((segs, removed)) = self.detect_speech_segments(
+            match self.detect_speech_segments_with_cancel(
                 input_path,
                 clip_start,
                 clip_end,
                 preset.silence_threshold_db,
                 preset.silence_min_sec,
+                cancel_flag,
             ) {
-                if removed >= 0.35 && !segs.is_empty() {
-                    let rm = TimeRemapper::from_kept_segments(&segs);
-                    if rm.output_duration() >= 1.0 {
-                        kept_segments = segs;
-                        silence_removed_sec = removed;
-                        remapper_opt = Some(rm);
+                Ok((segs, removed)) => {
+                    if removed >= 0.35 && !segs.is_empty() {
+                        let rm = TimeRemapper::from_kept_segments(&segs);
+                        if rm.output_duration() >= 1.0 {
+                            kept_segments = segs;
+                            silence_removed_sec = removed;
+                            remapper_opt = Some(rm);
+                        }
                     }
                 }
+                Err(err)
+                    if cancel_flag
+                        .map(|f| f.load(Ordering::Relaxed))
+                        .unwrap_or(false) =>
+                {
+                    return Err(err);
+                }
+                Err(_) => {}
             }
         }
 
@@ -330,13 +342,25 @@ impl MediaEngine {
                 let (layout, _) = montage_output_layout(&montage_pairs, montage_fade_sec);
                 let mut combined_kfs: Vec<FaceTrackKeyframe> = Vec::new();
                 for (seg_idx, &(s, e)) in montage_pairs.iter().enumerate() {
-                    if let Ok(res) = analyze_subject_trajectory_with_options(
+                    let res = match analyze_subject_trajectory_with_cancel(
                         &self.ffmpeg_bin,
                         input_path,
                         s,
                         e,
                         &track_opts,
+                        cancel_flag,
                     ) {
+                        Ok(r) => r,
+                        Err(err)
+                            if cancel_flag
+                                .map(|f| f.load(Ordering::Relaxed))
+                                .unwrap_or(false) =>
+                        {
+                            return Err(err);
+                        }
+                        Err(_) => continue,
+                    };
+                    {
                         let base_t = layout[seg_idx].0;
                         let seg_visible_end = if seg_idx + 1 < montage_pairs.len() {
                             layout[seg_idx + 1].0 - 0.01
@@ -374,12 +398,13 @@ impl MediaEngine {
                     speed: String::new(),
                     stage: "face_track".into(),
                 });
-                match analyze_subject_trajectory_with_options(
+                match analyze_subject_trajectory_with_cancel(
                     &self.ffmpeg_bin,
                     input_path,
                     clip_start,
                     clip_end,
                     &track_opts,
+                    cancel_flag,
                 ) {
                     Ok(res) if !res.keyframes.is_empty() => {
                         let kfs = if let Some(ref rm) = remapper_opt {
@@ -388,6 +413,13 @@ impl MediaEngine {
                             res.keyframes
                         };
                         Some(kfs)
+                    }
+                    Err(err)
+                        if cancel_flag
+                            .map(|f| f.load(Ordering::Relaxed))
+                            .unwrap_or(false) =>
+                    {
+                        return Err(err);
                     }
                     _ => None,
                 }
@@ -486,13 +518,18 @@ impl MediaEngine {
         }
 
         let thumb_path = output_path.with_extension("jpg");
-        let thumb_ok = self
-            .extract_thumbnail(
-                output_path,
-                &thumb_path,
-                (effective_duration * 0.25).min(2.0),
-            )
-            .is_ok();
+        let thumb_safe = reject_unsafe_media_path(&thumb_path, "clip thumbnail").is_ok()
+            && !std::fs::symlink_metadata(&thumb_path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+        let thumb_ok = thumb_safe
+            && self
+                .extract_thumbnail(
+                    output_path,
+                    &thumb_path,
+                    (effective_duration * 0.25).min(2.0),
+                )
+                .is_ok();
 
         let out_probe = self.probe(output_path)?;
         on_progress(RenderProgressEvent {
@@ -673,11 +710,16 @@ impl MediaEngine {
 
         let stderr_pipe = child.stderr.take();
         let stderr_handle = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_string(&mut s);
+            let mut ring: VecDeque<String> = VecDeque::with_capacity(32);
+            if let Some(pipe) = stderr_pipe {
+                for line in BufReader::new(pipe).lines().map_while(std::result::Result::ok) {
+                    if ring.len() >= 32 {
+                        ring.pop_front();
+                    }
+                    ring.push_back(line);
+                }
             }
-            s
+            ring.into_iter().collect::<Vec<_>>().join("\n")
         });
 
         let mut last_pct: u8 = 12;

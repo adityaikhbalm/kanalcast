@@ -817,6 +817,13 @@ impl SecretStore {
         }
         #[cfg(not(target_os = "windows"))]
         {
+            static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+            WARNED.get_or_init(|| {
+                tracing::warn!(
+                    "OS keyring is unavailable on non-Windows builds; secrets are persisted in '{}' with 0600 file permissions.",
+                    path.display()
+                );
+            });
             atomic_write_file(&path, raw.as_bytes(), true)
         }
     }
@@ -1216,6 +1223,42 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// Encrypts a short-lived local secret file payload using Windows DPAPI (`KCDPAPI1:` envelope)
+/// on Windows, or returns raw UTF-8 bytes (written with `0600` permissions) on Unix.
+pub(crate) fn seal_local_text(raw: &str) -> Result<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    {
+        use base64::Engine;
+        let encrypted = win_dpapi::protect(raw.as_bytes())?;
+        let envelope = format!(
+            "KCDPAPI1:{}",
+            base64::engine::general_purpose::STANDARD.encode(encrypted)
+        );
+        Ok(envelope.into_bytes())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(raw.as_bytes().to_vec())
+    }
+}
+
+/// Decrypts a `KCDPAPI1:` envelope on Windows, transparently falling back to plaintext for legacy files.
+pub(crate) fn open_local_text(raw: &str) -> Result<String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(b64) = raw.trim().strip_prefix("KCDPAPI1:") {
+            use base64::Engine;
+            let cipher = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| KanalCastError::Crypto(format!("Invalid DPAPI payload base64: {e}")))?;
+            let plain = win_dpapi::unprotect(&cipher)?;
+            return String::from_utf8(plain)
+                .map_err(|e| KanalCastError::Crypto(format!("Invalid DPAPI payload UTF-8: {e}")));
+        }
+    }
+    Ok(raw.to_string())
 }
 
 #[cfg(target_os = "windows")]

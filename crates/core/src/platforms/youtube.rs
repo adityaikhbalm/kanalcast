@@ -339,19 +339,22 @@ impl YoutubeClient {
 
             let end = offset + chunk_len as u64 - 1;
             let content_range = format!("bytes {offset}-{end}/{file_size}");
+            // Build RequestBuilder once so retries use O(1) ref-counted Bytes clones via try_clone().
+            let req_template = self
+                .upload_http
+                .put(&upload_uri)
+                .bearer_auth(&access_token)
+                .header("Content-Type", "video/mp4")
+                .header("Content-Range", &content_range)
+                .body(buf);
 
             let mut attempt = 0u8;
             let put_resp = loop {
                 attempt += 1;
-                let res = self
-                    .upload_http
-                    .put(&upload_uri)
-                    .bearer_auth(&access_token)
-                    .header("Content-Type", "video/mp4")
-                    .header("Content-Range", &content_range)
-                    .body(buf.clone())
-                    .send()
-                    .await;
+                let req = req_template.try_clone().ok_or_else(|| {
+                    KanalCastError::Media("Failed to clone YouTube upload chunk request.".into())
+                })?;
+                let res = req.send().await;
                 match res {
                     Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt < 3 => {
                         tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;

@@ -29,6 +29,7 @@
   let sidebarCollapsed = $state(false);
   let mobileMenuOpen = $state(false);
   let mobileTriggerEl: HTMLButtonElement | null = $state(null);
+  let mobileCloseEl: HTMLButtonElement | null = $state(null);
 
   let status = $state.raw<SystemStatus | null>(null);
   let report = $state.raw<AlgorithmReport | null>(null);
@@ -38,6 +39,7 @@
   let previewMode = $state(false);
   let savingTimezone = $state(false);
   let tzPopoverOpen = $state(false);
+  let tzPopoverVisible = $derived(tzPopoverOpen && !sidebarCollapsed);
   let updateState = $state<AppUpdateState>(createInitialUpdateState());
   let startupUpdateChecked = false;
 
@@ -245,7 +247,22 @@
   function handlePickSlot(weekday: number, hour: number) {
     suggestedSlot = nextDateForSlot(weekday, hour);
     suggestedSlotSeq += 1;
-    activeTab = 'studio';
+    selectTab('studio');
+  }
+
+  function handlePickCalendarDate(dateKey: string) {
+    const clean = dateKey.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+      selectTab('studio');
+      return;
+    }
+    const now = new Date();
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const targetHour = clean === today && now.getHours() >= 19 ? Math.min(23, now.getHours() + 1) : 19;
+    suggestedSlot = `${clean}T${pad(targetHour)}:00`;
+    suggestedSlotSeq += 1;
+    selectTab('studio');
   }
 
   function handleUseTrendIdea(titleHint: string, isShort: boolean) {
@@ -267,6 +284,12 @@
     selectTab('settings');
   }
 
+  function openMobileMenu() {
+    sidebarCollapsed = false;
+    mobileMenuOpen = true;
+    queueMicrotask(() => mobileCloseEl?.focus());
+  }
+
   function closeMobileMenu() {
     mobileMenuOpen = false;
     mobileTriggerEl?.focus();
@@ -274,7 +297,7 @@
 
   function handleWindowKeydown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
-      if (tzPopoverOpen) {
+      if (tzPopoverVisible) {
         e.preventDefault();
         tzPopoverOpen = false;
         return;
@@ -322,7 +345,7 @@
       aria-expanded={mobileMenuOpen}
       aria-controls="studio-sidebar"
       aria-label={i18n.t.nav.openMenu}
-      onclick={() => (mobileMenuOpen = !mobileMenuOpen)}
+      onclick={() => (mobileMenuOpen ? closeMobileMenu() : openMobileMenu())}
     >
       <Icon name="menu" size={16} />
       <span>{i18n.t.nav.menuLabel}</span>
@@ -398,12 +421,16 @@
         aria-expanded={!sidebarCollapsed}
         aria-label={sidebarCollapsed ? i18n.t.nav.expandSidebar : i18n.t.nav.collapseSidebar}
         title={sidebarCollapsed ? i18n.t.nav.expandSidebar : i18n.t.nav.collapseSidebar}
-        onclick={() => (sidebarCollapsed = !sidebarCollapsed)}
+        onclick={() => {
+          sidebarCollapsed = !sidebarCollapsed;
+          if (sidebarCollapsed) tzPopoverOpen = false;
+        }}
       >
         <Icon name="sidebar" size={15} />
       </button>
 
       <button
+        bind:this={mobileCloseEl}
         type="button"
         class="icon-btn mobile-close-btn"
         aria-label={i18n.t.nav.closeMenu}
@@ -525,63 +552,74 @@
         </button>
       </div>
 
-      <!-- Real Engine Telemetry + 1-Click Quick Timezone -->
+      <!-- Separate Engine Telemetry (FFmpeg) & Quick Timezone Control -->
       <div class="telemetry-wrap">
-        {#if tzPopoverOpen && !sidebarCollapsed}
-          <div class="tz-popover" role="dialog" aria-label={i18n.t.dashboard.quickTzLabel}>
-            <div class="tz-popover-head">
-              <span class="field-label">{i18n.t.dashboard.timezoneLabel}</span>
-              <button
-                type="button"
-                class="icon-btn tz-close-btn"
-                aria-label={i18n.t.chrome.dismissNotice}
-                onclick={() => (tzPopoverOpen = false)}
-              >
-                <Icon name="close" size={12} />
-              </button>
-            </div>
-            <TimezoneQuickSelect
-              timezone={status?.config.timezone ?? 'Asia/Jakarta'}
-              saving={savingTimezone}
-              compact={true}
-              onChange={handleTimezoneChange}
-            />
-          </div>
-        {/if}
-
         <button
           type="button"
-          class="telemetry-row {sidebarCollapsed ? 'centered' : ''} {tzPopoverOpen ? 'open' : ''}"
-          title={`${status?.ffmpeg_version ?? status?.ffmpeg_error ?? ''} · ${i18n.t.dashboard.quickTzSidebarHint}`}
-          aria-expanded={tzPopoverOpen}
-          aria-label={`${i18n.t.dashboard.timezoneLabel}: ${status?.config.timezone ?? 'Asia/Jakarta'}. ${i18n.t.dashboard.quickTzSidebarHint}`}
-          onclick={() => {
-            if (sidebarCollapsed) {
-              sidebarCollapsed = false;
-              tzPopoverOpen = true;
-            } else {
-              tzPopoverOpen = !tzPopoverOpen;
-            }
-          }}
+          class="ffmpeg-row {status?.ffmpeg_version ? 'ok' : 'warn'} {sidebarCollapsed ? 'centered' : ''}"
+          title={status?.ffmpeg_version ?? status?.ffmpeg_error ?? i18n.t.chrome.ffmpegCheck}
+          aria-label={status?.ffmpeg_version ? i18n.t.chrome.ffmpegReady : i18n.t.chrome.ffmpegCheck}
+          onclick={() => openSettings('advanced')}
         >
           <span
             class="ff-dot {status?.ffmpeg_version ? 'ok' : 'warn'}"
             aria-hidden="true"
           ></span>
           {#if !sidebarCollapsed}
-            <div class="telemetry-text">
-              <div class="ff-label">
-                {status?.ffmpeg_version ? i18n.t.chrome.ffmpegReady : i18n.t.chrome.ffmpegCheck}
-              </div>
-              <div class="mono tz-foot">
-                {formatTimezoneCompact(status?.config.timezone ?? 'Asia/Jakarta')}
-              </div>
-            </div>
-            <span class="tz-foot-ico" aria-hidden="true">
-              <Icon name="clock" size={13} />
+            <span class="ff-label">
+              {status?.ffmpeg_version ? i18n.t.chrome.ffmpegReady : i18n.t.chrome.ffmpegCheck}
             </span>
           {/if}
         </button>
+
+        <div class="tz-wrap">
+          {#if tzPopoverVisible}
+            <div class="tz-popover" role="dialog" aria-label={i18n.t.dashboard.quickTzLabel}>
+              <div class="tz-popover-head">
+                <span class="field-label">{i18n.t.dashboard.timezoneLabel}</span>
+                <button
+                  type="button"
+                  class="icon-btn tz-close-btn"
+                  aria-label={i18n.t.chrome.dismissNotice}
+                  onclick={() => (tzPopoverOpen = false)}
+                >
+                  <Icon name="close" size={12} />
+                </button>
+              </div>
+              <TimezoneQuickSelect
+                timezone={status?.config.timezone ?? 'Asia/Jakarta'}
+                saving={savingTimezone}
+                compact={true}
+                onChange={handleTimezoneChange}
+              />
+            </div>
+          {/if}
+
+          <button
+            type="button"
+            class="tz-row {sidebarCollapsed ? 'centered' : ''} {tzPopoverVisible ? 'open' : ''}"
+            title={`${i18n.t.dashboard.timezoneLabel}: ${status?.config.timezone ?? 'Asia/Jakarta'} · ${i18n.t.dashboard.quickTzSidebarHint}`}
+            aria-expanded={tzPopoverVisible}
+            aria-label={`${i18n.t.dashboard.timezoneLabel}: ${status?.config.timezone ?? 'Asia/Jakarta'}. ${i18n.t.dashboard.quickTzSidebarHint}`}
+            onclick={() => {
+              if (sidebarCollapsed) {
+                sidebarCollapsed = false;
+                tzPopoverOpen = true;
+              } else {
+                tzPopoverOpen = !tzPopoverOpen;
+              }
+            }}
+          >
+            <span class="tz-foot-ico" aria-hidden="true">
+              <Icon name="clock" size={13} />
+            </span>
+            {#if !sidebarCollapsed}
+              <span class="mono tz-foot">
+                {formatTimezoneCompact(status?.config.timezone ?? 'Asia/Jakarta')}
+              </span>
+            {/if}
+          </button>
+        </div>
       </div>
     </div>
   </aside>
@@ -676,6 +714,7 @@
             {jobs}
             onRefresh={refreshAll}
             onOpenStudio={() => selectTab('studio')}
+            onScheduleDate={handlePickCalendarDate}
           />
         {/if}
       {:else if activeTab === 'settings'}
@@ -729,14 +768,14 @@
 
   .shell {
     display: grid;
-    grid-template-columns: 248px minmax(0, 1fr);
+    grid-template-columns: 236px minmax(0, 1fr);
     height: 100vh;
+    height: 100dvh;
     overflow: hidden;
-    transition: grid-template-columns 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .shell.collapsed {
-    grid-template-columns: 74px minmax(0, 1fr);
+    grid-template-columns: 68px minmax(0, 1fr);
   }
 
   .mobile-bar {
@@ -824,14 +863,19 @@
   }
 
   .nav-group-label {
-    font-size: 11px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
     font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
     color: var(--text-muted);
     padding: 4px 10px 6px;
   }
 
   .system-group {
-    margin-top: 10px;
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
   }
 
   .nav-divider {
@@ -844,15 +888,15 @@
     position: relative;
     display: flex;
     align-items: center;
-    gap: 11px;
-    min-height: 42px;
-    padding: 9px 12px;
+    gap: 10px;
+    min-height: 40px;
+    padding: 8px 11px;
     border: 1px solid transparent;
     background: transparent;
     border-radius: var(--radius-md);
-    color: var(--text-secondary);
+    color: var(--text-muted);
     font-weight: 600;
-    font-size: 13.5px;
+    font-size: 13px;
     text-align: left;
     transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
   }
@@ -863,14 +907,7 @@
   }
 
   .nav-signal {
-    position: absolute;
-    left: 0;
-    top: 8px;
-    bottom: 8px;
-    width: 3px;
-    border-radius: 0 3px 3px 0;
-    background: transparent;
-    transition: background-color 140ms ease;
+    display: none;
   }
 
   .nav-item:hover {
@@ -879,13 +916,15 @@
   }
 
   .nav-item.active {
-    background: var(--bg-surface);
-    border-color: var(--border);
-    color: var(--text);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
+    box-shadow: var(--shadow-card);
   }
 
-  .nav-item.active .nav-signal {
-    background: var(--accent);
+  .nav-item.active:hover {
+    background: var(--accent-hover);
+    color: var(--accent-ink);
   }
 
   .nav-label {
@@ -902,7 +941,13 @@
     border-radius: 999px;
     background: var(--bg-inset);
     border: 1px solid var(--border);
-    color: var(--text-muted);
+    color: var(--text-secondary);
+  }
+
+  .nav-item.active .nav-count {
+    background: rgba(255, 255, 255, 0.22);
+    border-color: transparent;
+    color: var(--accent-ink);
   }
 
   .nav-update-dot {
@@ -981,7 +1026,26 @@
     color: var(--accent-ink);
   }
 
+  .shell.collapsed .lang-switch {
+    flex-direction: column;
+    gap: 2px;
+    padding: 3px;
+  }
+
+  .shell.collapsed .lang-opt {
+    min-width: 34px;
+    min-height: 24px;
+    padding: 2px 4px;
+    font-size: 11px;
+  }
+
   .telemetry-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+  }
+
+  .tz-wrap {
     position: relative;
   }
 
@@ -1015,44 +1079,41 @@
     min-height: 24px;
   }
 
-  .telemetry-row {
+  .ffmpeg-row {
     width: 100%;
     text-align: left;
     display: flex;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
     padding: 8px 10px;
     border-radius: var(--radius-md);
-    background: var(--bg-inset);
-    border: 1px solid var(--border);
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
-  .telemetry-row:hover,
-  .telemetry-row.open {
-    border-color: var(--accent-border);
-    background: var(--bg-hover);
+  .ffmpeg-row.ok {
+    background: var(--emerald-soft);
+    border: 1px solid var(--emerald-border);
+    color: var(--emerald-text);
   }
 
-  .telemetry-row.centered {
+  .ffmpeg-row.ok:hover {
+    border-color: var(--emerald);
+  }
+
+  .ffmpeg-row.warn {
+    background: var(--amber-soft);
+    border: 1px solid var(--amber-border);
+    color: var(--amber-text);
+  }
+
+  .ffmpeg-row.warn:hover {
+    border-color: var(--amber);
+  }
+
+  .ffmpeg-row.centered,
+  .tz-row.centered {
     justify-content: center;
     padding: 9px 6px;
-  }
-
-  .telemetry-text {
-    min-width: 0;
-    flex: 1;
-  }
-
-  .tz-foot-ico {
-    color: var(--text-muted);
-    display: inline-flex;
-    flex-shrink: 0;
-  }
-
-  .telemetry-row:hover .tz-foot-ico,
-  .telemetry-row.open .tz-foot-ico {
-    color: var(--accent);
   }
 
   .ff-dot {
@@ -1063,7 +1124,7 @@
   }
 
   .ff-dot.ok {
-    background: var(--accent);
+    background: var(--emerald);
   }
 
   .ff-dot.warn {
@@ -1072,15 +1133,47 @@
 
   .ff-label {
     font-size: 12px;
-    font-weight: 600;
-    color: var(--text-secondary);
+    font-weight: 700;
+    color: inherit;
     line-height: 1.2;
   }
 
-  .tz-foot {
-    font-size: 11px;
+  .tz-row {
+    width: 100%;
+    text-align: left;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    transition: border-color 140ms ease, background-color 140ms ease, color 140ms ease;
+  }
+
+  .tz-row:hover,
+  .tz-row.open {
+    border-color: var(--accent-border);
+    background: var(--bg-hover);
+    color: var(--text);
+  }
+
+  .tz-foot-ico {
     color: var(--text-muted);
-    margin-top: 2px;
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .tz-row:hover .tz-foot-ico,
+  .tz-row.open .tz-foot-ico {
+    color: var(--accent-text);
+  }
+
+  .tz-foot {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: inherit;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1143,6 +1236,8 @@
     }
 
     .mobile-bar {
+      position: sticky;
+      top: 0;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -1187,13 +1282,16 @@
       width: 268px;
       max-width: 84vw;
       transform: translateX(-104%);
-      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+      visibility: hidden;
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 200ms step-end;
       box-shadow: var(--shadow-popover);
       z-index: 50;
     }
 
     .sidebar.open {
       transform: translateX(0);
+      visibility: visible;
+      transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0ms step-start;
     }
 
     .collapse-btn {

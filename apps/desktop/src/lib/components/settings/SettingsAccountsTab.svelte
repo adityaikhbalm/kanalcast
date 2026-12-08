@@ -115,7 +115,7 @@
   <section class="panel">
     <div class="panel-head-row">
       <h2 class="section-title">{i18n.t.settings.connectionsHeading}</h2>
-      <span class="tag {readySocialCount > 0 ? 'tag-accent' : 'tag-neutral'} mono">
+      <span class="tag {readySocialCount > 0 ? 'tag-emerald' : 'tag-neutral'} mono">
         {readySocialCount}/{socialCredentials.length} {i18n.t.settings.readySummary}
       </span>
     </div>
@@ -129,7 +129,7 @@
             <strong class="cred-name">{i18n.platformName(c.platform)}</strong>
             <span
               class="tag {c.configured && c.has_token
-                ? 'tag-accent'
+                ? 'tag-emerald'
                 : c.configured || c.has_token
                   ? 'tag-amber'
                   : 'tag-neutral'}"
@@ -536,7 +536,7 @@
 
   .status-grid {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
     gap: 10px;
   }
 

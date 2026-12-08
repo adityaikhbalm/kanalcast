@@ -99,9 +99,7 @@ impl ProjectRepositoryPort for LocalDbRepository {
     }
 
     fn delete_project(&self, id: &str) -> Result<bool> {
-        let existed = self.db.list_projects()?.iter().any(|p| p.id == id);
-        self.db.delete_project(id)?;
-        Ok(existed)
+        self.db.delete_project(id)
     }
 }
 
@@ -115,9 +113,7 @@ impl JobRepositoryPort for LocalDbRepository {
     }
 
     fn delete_job(&self, id: &str) -> Result<bool> {
-        let existed = self.db.get_job(id)?.is_some();
-        self.db.delete_job(id)?;
-        Ok(existed)
+        self.db.delete_job(id)
     }
 }
 
