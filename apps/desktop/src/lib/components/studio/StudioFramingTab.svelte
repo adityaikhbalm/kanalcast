@@ -32,7 +32,9 @@
     manageVisionModels: boolean;
     confirmDeleteVisionModel: string | null;
     deletingVisionModel: string | null;
-    onCropChange: (mode: VerticalCropMode, offset: number) => void;
+    onCropChange: (mode: VerticalCropMode, offset: number, recordHistory?: boolean) => void;
+    onPanStart?: () => void;
+    onRangeChange: (start: number, end: number) => void;
     onScheduleRetrackPreview: () => void;
     onToggleAutoTrack: (enabled: boolean) => void;
     onResetManualFocus: () => void;
@@ -46,13 +48,13 @@
     project,
     clipCropMode,
     clipPanX,
-    clipStart = $bindable(),
-    clipEnd = $bindable(),
+    clipStart,
+    clipEnd,
     autoTrackFace,
-    trackKeyframes = $bindable(),
+    trackKeyframes,
     trackEngineUsed,
     trackingBusy,
-    manualFocusCount = $bindable(),
+    manualFocusCount,
     visionStatus,
     visionSubjectMode,
     visionModelTier,
@@ -64,6 +66,8 @@
     confirmDeleteVisionModel,
     deletingVisionModel,
     onCropChange,
+    onPanStart,
+    onRangeChange,
     onScheduleRetrackPreview,
     onToggleAutoTrack,
     onResetManualFocus,
@@ -110,7 +114,9 @@
           step="0.05"
           disabled={clipCropMode !== 'crop' || autoTrackFace}
           value={clipPanX}
-          oninput={(e) => onCropChange(clipCropMode, parseFloat(e.currentTarget.value))}
+          onpointerdown={() => onPanStart?.()}
+          onkeydown={() => onPanStart?.()}
+          oninput={(e) => onCropChange(clipCropMode, parseFloat(e.currentTarget.value), false)}
         />
       </div>
     </div>
@@ -130,12 +136,14 @@
           value={clipStart}
           onchange={(e) => {
             const val = parseFloat(e.currentTarget.value);
+            const maxDur = Math.max(1, project?.probe?.duration_sec ?? 60);
             if (Number.isFinite(val) && val >= 0) {
-              clipStart = val;
-              if (clipEnd <= val + 1) clipEnd = val + 5;
-              trackKeyframes = [];
-              manualFocusCount = 0;
-              onScheduleRetrackPreview();
+              const clampedStart = Math.min(val, Math.max(0, maxDur - 1));
+              const nextEnd =
+                clipEnd <= clampedStart + 1
+                  ? Math.min(maxDur, clampedStart + 5)
+                  : Math.min(maxDur, clipEnd);
+              onRangeChange(clampedStart, nextEnd);
             }
           }}
         />
@@ -154,11 +162,9 @@
           value={clipEnd}
           onchange={(e) => {
             const val = parseFloat(e.currentTarget.value);
-            if (Number.isFinite(val) && val > clipStart + 1) {
-              clipEnd = val;
-              trackKeyframes = [];
-              manualFocusCount = 0;
-              onScheduleRetrackPreview();
+            const maxDur = Math.max(1, project?.probe?.duration_sec ?? 60);
+            if (Number.isFinite(val) && val > clipStart + 0.5) {
+              onRangeChange(clipStart, Math.min(maxDur, val));
             }
           }}
         />

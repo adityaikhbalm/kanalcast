@@ -40,12 +40,14 @@ export interface JobAttemptRecord {
   outcome: 'ok' | 'needs_review' | 'failed' | string;
 }
 
+export type PreflightAction = 'open_settings_accounts' | 'open_settings_storage';
+
 export interface PreflightCheckItem {
   id: string;
   status: PreflightStatus;
   title: string;
   detail: string;
-  action?: string | null;
+  action?: PreflightAction | null;
 }
 
 export interface PreflightReport {

@@ -111,6 +111,7 @@
   let clipDraftStart = $state(0);
   let clipDraftEnd = $state(30);
   let clipDraftHook = $state('');
+  let clipRangeError = $state<string | null>(null);
 
   let editingPlanId = $state<string | null>(null);
   let planDraftLabel = $state('');
@@ -121,10 +122,21 @@
   let sceneDraftNote = $state('');
   let sceneDraftStart = $state(0);
   let sceneDraftEnd = $state(10);
+  let sceneRangeError = $state<string | null>(null);
+
+  $effect(() => {
+    void project?.id;
+    editingClipId = null;
+    editingPlanId = null;
+    editingSceneIdx = null;
+    clipRangeError = null;
+    sceneRangeError = null;
+  });
 
   $effect(() => {
     if (editingSceneIdx !== null && editingSceneIdx >= montageSegments.length) {
       editingSceneIdx = null;
+      sceneRangeError = null;
     }
   });
 
@@ -134,9 +146,23 @@
     clipDraftStart = c.start_sec;
     clipDraftEnd = c.end_sec;
     clipDraftHook = c.hook_banner_text ?? '';
+    clipRangeError = null;
   }
 
   function saveEditClip(id: string) {
+    if (
+      !Number.isFinite(clipDraftStart) ||
+      !Number.isFinite(clipDraftEnd) ||
+      clipDraftStart < 0 ||
+      clipDraftEnd <= clipDraftStart + 0.5
+    ) {
+      clipRangeError =
+        i18n.locale === 'en'
+          ? 'End time must be at least 0.5s after start time.'
+          : 'Waktu akhir harus minimal 0.5 detik setelah waktu mulai.';
+      return;
+    }
+    clipRangeError = null;
     onUpdatePreset(id, {
       label: clipDraftLabel,
       start_sec: clipDraftStart,
@@ -166,9 +192,23 @@
     sceneDraftNote = seg.note;
     sceneDraftStart = seg.start_sec;
     sceneDraftEnd = seg.end_sec;
+    sceneRangeError = null;
   }
 
   function saveEditScene(idx: number) {
+    if (
+      !Number.isFinite(sceneDraftStart) ||
+      !Number.isFinite(sceneDraftEnd) ||
+      sceneDraftStart < 0 ||
+      sceneDraftEnd <= sceneDraftStart + 0.5
+    ) {
+      sceneRangeError =
+        i18n.locale === 'en'
+          ? 'End time must be at least 0.5s after start time.'
+          : 'Waktu akhir harus minimal 0.5 detik setelah waktu mulai.';
+      return;
+    }
+    sceneRangeError = null;
     onUpdateMontageSegment(idx, {
       role: sceneDraftRole.trim(),
       note: sceneDraftNote.trim(),
@@ -320,12 +360,22 @@
                     {i18n.t.studio.clipEditUsePlayerRangeBtn}
                   </button>
                 </div>
+                {#if clipRangeError}
+                  <p class="inline-error" role="alert">{clipRangeError}</p>
+                {/if}
                 <div class="inline-editor-actions">
                   <button type="button" class="btn btn-primary btn-sm" onclick={() => saveEditClip(c.id)}>
                     <Icon name="check" size={12} />
                     <span>{i18n.t.studio.clipEditSaveBtn}</span>
                   </button>
-                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => (editingClipId = null)}>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => {
+                      editingClipId = null;
+                      clipRangeError = null;
+                    }}
+                  >
                     {i18n.t.studio.clipEditCancelBtn}
                   </button>
                 </div>
@@ -633,12 +683,22 @@
                     {i18n.t.studio.clipEditUsePlayerRangeBtn}
                   </button>
                 </div>
+                {#if sceneRangeError}
+                  <p class="inline-error" role="alert">{sceneRangeError}</p>
+                {/if}
                 <div class="inline-editor-actions">
                   <button type="button" class="btn btn-primary btn-sm" onclick={() => saveEditScene(idx)}>
                     <Icon name="check" size={12} />
                     <span>{i18n.t.studio.clipEditSaveBtn}</span>
                   </button>
-                  <button type="button" class="btn btn-sm btn-ghost" onclick={() => (editingSceneIdx = null)}>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    onclick={() => {
+                      editingSceneIdx = null;
+                      sceneRangeError = null;
+                    }}
+                  >
                     {i18n.t.studio.clipEditCancelBtn}
                   </button>
                 </div>
@@ -1205,6 +1265,13 @@
     gap: 5px;
     font-size: 10.5px;
     color: var(--text-muted);
+  }
+
+  .inline-error {
+    margin: 0;
+    font-size: 11.5px;
+    color: var(--danger);
+    font-weight: 600;
   }
 
   @media (max-width: 640px) {

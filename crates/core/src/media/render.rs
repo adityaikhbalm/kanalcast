@@ -330,7 +330,10 @@ impl MediaEngine {
                 } else {
                     clean
                 };
-                Some(kfs)
+                Some(crate::tracker::downsample_keyframes(
+                    &kfs,
+                    crate::tracker::MAX_DYNAMIC_CROP_KEYFRAMES,
+                ))
             } else if is_montage {
                 on_progress(RenderProgressEvent {
                     clip_label: clip_label.clone(),
@@ -388,7 +391,10 @@ impl MediaEngine {
                 if combined_kfs.is_empty() {
                     None
                 } else {
-                    Some(combined_kfs)
+                    Some(crate::tracker::downsample_keyframes(
+                        &combined_kfs,
+                        crate::tracker::MAX_DYNAMIC_CROP_KEYFRAMES,
+                    ))
                 }
             } else {
                 on_progress(RenderProgressEvent {

@@ -3,6 +3,7 @@ use crate::error::{KanalCastError, Result};
 use crate::models::{AutoQcReport, AutoQcSpan, PreflightStatus};
 use crate::process_guard::ChildKillGuard;
 use regex::Regex;
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::Stdio;
@@ -54,6 +55,16 @@ fn max_vol_re() -> &'static Regex {
 
 /// Deterministic parser for FFmpeg `blackdetect`, `freezedetect`, and `volumedetect` stderr output.
 pub fn parse_auto_qc_stderr(video_path: &str, stderr: &str) -> AutoQcReport {
+    parse_auto_qc_stderr_with_duration(video_path, stderr, None)
+}
+
+/// Deterministic Auto-QC parser with optional probed duration so freezes that continue until EOF
+/// (where FFmpeg emits `freeze_start:` without a closing `freeze_end:`) are still recorded.
+pub fn parse_auto_qc_stderr_with_duration(
+    video_path: &str,
+    stderr: &str,
+    total_duration_sec: Option<f64>,
+) -> AutoQcReport {
     let mut black_segments = Vec::new();
     let mut freeze_segments = Vec::new();
     let mut mean_volume_db: Option<f64> = None;
@@ -109,6 +120,23 @@ pub fn parse_auto_qc_stderr(video_path: &str, stderr: &str) -> AutoQcReport {
             if let Ok(val) = caps[1].parse::<f64>() {
                 max_volume_db = Some(val);
             }
+        }
+    }
+
+    // Flush trailing freeze that ran until EOF without an explicit `freeze_end:`.
+    if let Some(start) = pending_freeze_start {
+        if freeze_segments.len() < 64 {
+            let end = total_duration_sec
+                .filter(|&d| d.is_finite() && d > start)
+                .unwrap_or_else(|| start + pending_freeze_dur.unwrap_or(1.5).max(1.5));
+            let dur = pending_freeze_dur
+                .filter(|&d| d.is_finite() && d > 0.0)
+                .unwrap_or_else(|| (end - start).max(1.5));
+            freeze_segments.push(AutoQcSpan {
+                start_sec: start,
+                end_sec: end,
+                duration_sec: dur,
+            });
         }
     }
 
@@ -187,6 +215,11 @@ impl MediaEngine {
             return Err(KanalCastError::Validation("Auto-QC cancelled by user.".into()));
         }
         validate_local_video_path(video_path)?;
+        let probed_duration = self
+            .probe(video_path)
+            .ok()
+            .map(|p| p.duration_sec)
+            .filter(|&d| d.is_finite() && d > 0.0);
 
         let mut child = ChildKillGuard::new(
             new_command(&self.ffmpeg_bin)
@@ -213,27 +246,30 @@ impl MediaEngine {
         })?;
 
         let mut relevant_lines: Vec<String> = Vec::new();
-        let mut tail_lines: Vec<String> = Vec::new();
+        let mut volume_lines: Vec<String> = Vec::new();
+        let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(25);
         let mut cancelled = false;
         for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
             if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
                 cancelled = true;
                 break;
             }
-            if relevant_lines.len() < 512
+            if line.contains("mean_volume:") || line.contains("max_volume:") {
+                if volume_lines.len() < 16 {
+                    volume_lines.push(line.clone());
+                }
+            } else if relevant_lines.len() < 512
                 && (line.contains("black_start:")
                     || line.contains("freeze_start:")
                     || line.contains("freeze_duration:")
-                    || line.contains("freeze_end:")
-                    || line.contains("mean_volume:")
-                    || line.contains("max_volume:"))
+                    || line.contains("freeze_end:"))
             {
                 relevant_lines.push(line.clone());
             }
             if tail_lines.len() >= 24 {
-                tail_lines.remove(0);
+                tail_lines.pop_front();
             }
-            tail_lines.push(line);
+            tail_lines.push_back(line);
         }
 
         if cancelled || cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
@@ -245,16 +281,18 @@ impl MediaEngine {
             .wait()
             .map_err(|e| KanalCastError::Media(format!("Failed waiting for FFmpeg Auto-QC: {e}")))?;
         if !status.success() {
+            let tail_joined = tail_lines.into_iter().collect::<Vec<_>>().join("\n");
             return Err(KanalCastError::Media(format!(
-                "FFmpeg Auto-QC failed:\n{}",
-                tail_lines.join("\n")
+                "FFmpeg Auto-QC failed:\n{tail_joined}"
             )));
         }
 
+        relevant_lines.extend(volume_lines);
         let combined = relevant_lines.join("\n");
-        Ok(parse_auto_qc_stderr(
+        Ok(parse_auto_qc_stderr_with_duration(
             &video_path.to_string_lossy(),
             &combined,
+            probed_duration,
         ))
     }
 }
@@ -304,5 +342,25 @@ mod tests {
         let log = "[blackdetect @ 0x1] black_start:10.0 black_end:16.5 black_duration:6.5\n";
         let rep = parse_auto_qc_stderr("black.mp4", log);
         assert_eq!(rep.status, PreflightStatus::Blocked);
+    }
+
+    #[test]
+    fn trailing_eof_freeze_without_freeze_end_uses_probed_duration() {
+        let log = "\
+[freezedetect @ 0x2] lavfi.freezedetect.freeze_start: 10.0
+[Parsed_volumedetect_0 @ 0x3] mean_volume: -14.2 dB
+[Parsed_volumedetect_0 @ 0x3] max_volume: -1.5 dB
+";
+        let rep = parse_auto_qc_stderr_with_duration("eof_freeze.mp4", log, Some(15.0));
+        assert_eq!(rep.freeze_segments.len(), 1);
+        assert!((rep.freeze_segments[0].start_sec - 10.0).abs() < 0.01);
+        assert!((rep.freeze_segments[0].end_sec - 15.0).abs() < 0.01);
+        assert!((rep.freeze_segments[0].duration_sec - 5.0).abs() < 0.01);
+        assert_eq!(rep.status, PreflightStatus::Blocked);
+
+        let short_rep = parse_auto_qc_stderr_with_duration("eof_freeze_short.mp4", log, Some(12.5));
+        assert_eq!(short_rep.freeze_segments.len(), 1);
+        assert!((short_rep.freeze_segments[0].duration_sec - 2.5).abs() < 0.01);
+        assert_eq!(short_rep.status, PreflightStatus::NeedsAttention);
     }
 }

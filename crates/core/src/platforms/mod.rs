@@ -70,22 +70,7 @@ pub fn save_cli_oauth_state(
     };
     let raw = serde_json::to_string_pretty(&rec)?;
     let bytes = crate::config::seal_local_text(&raw)?;
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        f.write_all(&bytes)?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, &bytes)?;
-    }
+    crate::config::atomic_write_file(&path, &bytes, true)?;
     Ok(())
 }
 

@@ -1,7 +1,8 @@
 use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
-    api_client, error_snippet, extract_safe_json_error, upload_client, validate_https_url_hosts,
+    api_client, error_snippet, extract_safe_json_error, sanitize_error_text, upload_client,
+    validate_https_url_hosts,
 };
 use crate::models::{
     Platform, PublishOutcome, RetentionPoint, TrendingVideo, VideoMetricSnapshot, YoutubeOptions,
@@ -473,17 +474,29 @@ impl YoutubeClient {
     }
 
     async fn set_thumbnail(&self, token: &str, video_id: &str, thumb_path: &Path) -> Result<()> {
-        let bytes = tokio::fs::read(thumb_path).await?;
-        let ct = if thumb_path
+        let ext = thumb_path
             .extension()
             .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("png"))
-            .unwrap_or(false)
-        {
-            "image/png"
-        } else {
-            "image/jpeg"
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let ct = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            _ => {
+                return Err(KanalCastError::Validation(format!(
+                    "YouTube thumbnails must be JPG or PNG (got '.{ext}')."
+                )));
+            }
         };
+        const MAX_YT_THUMB_BYTES: u64 = 2 * 1024 * 1024;
+        let meta = tokio::fs::metadata(thumb_path).await?;
+        if meta.len() == 0 || meta.len() > MAX_YT_THUMB_BYTES {
+            return Err(KanalCastError::Validation(format!(
+                "YouTube thumbnail must be non-empty and <= 2 MB (got {} bytes).",
+                meta.len()
+            )));
+        }
+        let bytes = tokio::fs::read(thumb_path).await?;
         let mut url =
             url::Url::parse("https://www.googleapis.com/upload/youtube/v3/thumbnails/set").unwrap();
         url.query_pairs_mut()
@@ -878,6 +891,7 @@ impl YoutubeClient {
             .to_string();
 
         let mut snapshots = Vec::new();
+        let mut analytics_v2_forbidden = false;
         for item in vids["items"].as_array().cloned().unwrap_or_default() {
             let vid = item["id"].as_str().unwrap_or_default().to_string();
             let title = item["snippet"]["title"]
@@ -897,15 +911,44 @@ impl YoutubeClient {
                 parse_iso8601_duration(item["contentDetails"]["duration"].as_str().unwrap_or("PT0S"));
 
             // 4. Deep Analytics v2 per video concurrently (watch time, traffic sources, retention curve)
-            let (core_res, traffic_res, retention_res) = tokio::join!(
-                self.fetch_video_core_analytics(&token, &vid, &start_date, &end_date),
-                self.fetch_traffic_sources(&token, &vid, &start_date, &end_date),
-                self.fetch_retention_curve(&token, &vid, &start_date, &end_date),
-            );
-            let (watch_min, avg_dur, avg_pct, subs, shares) =
-                core_res.unwrap_or((0.0, 0.0, 0.0, 0, 0));
-            let traffic_sources = traffic_res.unwrap_or_default();
-            let retention_curve = retention_res.unwrap_or_default();
+            let (watch_min, avg_dur, avg_pct, subs, shares, traffic_sources, retention_curve) =
+                if analytics_v2_forbidden {
+                    (0.0, 0.0, 0.0, 0, 0, HashMap::new(), Vec::new())
+                } else {
+                    let (core_res, traffic_res, retention_res) = tokio::join!(
+                        self.fetch_video_core_analytics(&token, &vid, &start_date, &end_date),
+                        self.fetch_traffic_sources(&token, &vid, &start_date, &end_date),
+                        self.fetch_retention_curve(&token, &vid, &start_date, &end_date),
+                    );
+                    for res_err in [
+                        core_res.as_ref().err(),
+                        traffic_res.as_ref().err(),
+                        retention_res.as_ref().err(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let msg = res_err.to_string();
+                        if msg.contains("403") || msg.contains("401") || msg.contains("Forbidden") {
+                            tracing::warn!(
+                                "YouTube Analytics v2 unavailable ({}); skipping deep analytics for remaining videos in this sync.",
+                                sanitize_error_text(&msg, 160)
+                            );
+                            analytics_v2_forbidden = true;
+                            break;
+                        }
+                    }
+                    let (w, ad, ap, s, sh) = core_res.unwrap_or((0.0, 0.0, 0.0, 0, 0));
+                    (
+                        w,
+                        ad,
+                        ap,
+                        s,
+                        sh,
+                        traffic_res.unwrap_or_default(),
+                        retention_res.unwrap_or_default(),
+                    )
+                };
 
             snapshots.push(VideoMetricSnapshot {
                 id: format!("yt_{}_{}", vid, Utc::now().format("%Y%m%d")),

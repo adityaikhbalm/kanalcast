@@ -2,13 +2,17 @@ use crate::config::{data_dir, AppConfig};
 use crate::error::{KanalCastError, Result};
 use crate::http::download_client;
 use crate::models::{VisionDownloadProgress, VisionModelInfo, VisionStatus};
+use crate::process_guard::BackgroundConcurrency;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 use tokio::io::AsyncWriteExt;
 use tract_onnx::prelude::*;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionModelKind {
@@ -251,7 +255,8 @@ where
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let part_path = dest.with_extension("onnx.part");
+    let part_path = dest.with_extension(format!("onnx.{}.part", Uuid::new_v4()));
+    let max_bytes: u64 = ((spec.size_mb as u64).max(16) * 2).max(256) * 1_048_576;
     let mut resp = client.get(spec.url).send().await?;
     let status = resp.status();
     if !status.is_success() {
@@ -264,15 +269,29 @@ where
     let total_bytes = resp
         .content_length()
         .unwrap_or((spec.size_mb as u64) * 1_048_576);
+    if total_bytes > max_bytes {
+        return Err(KanalCastError::Media(format!(
+            "Vision model '{}' exceeds safety download limit.",
+            spec.id
+        )));
+    }
     let mut file = tokio::fs::File::create(&part_path).await?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_reported_pct: u8 = 255;
 
     while let Some(chunk) = resp.chunk().await? {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > max_bytes {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(KanalCastError::Media(format!(
+                "Vision model '{}' download exceeded safety limit.",
+                spec.id
+            )));
+        }
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
         let pct = downloaded
             .saturating_mul(100)
             .checked_div(total_bytes)
@@ -327,6 +346,9 @@ where
     }
     let client = download_client();
     download_onnx_with_progress(&client, spec, &dest, on_progress).await?;
+    if let Ok(mut cache) = model_cache().lock() {
+        cache.retain(|(k, _)| k.id != spec.id);
+    }
     if let Ok(mut failed) = failed_model_cache().lock() {
         failed.remove(spec.id);
     }
@@ -341,6 +363,7 @@ pub async fn download_vision_pack<F>(
 where
     F: FnMut(VisionDownloadProgress),
 {
+    let _permit = BackgroundConcurrency::global().acquire_network_io().await;
     let ids = required_model_ids(subject_mode, tier);
     let mut installed_paths = Vec::with_capacity(ids.len());
     for id in ids {
@@ -365,7 +388,7 @@ pub fn delete_vision_model(model_id: &str) -> Result<bool> {
     })?;
     let dest = vision_models_dir()?.join(spec.filename);
     if let Ok(mut cache) = model_cache().lock() {
-        cache.retain(|(id, _)| id != spec.id);
+        cache.retain(|(k, _)| k.id != spec.id);
     }
     if let Ok(mut failed) = failed_model_cache().lock() {
         failed.remove(spec.id);
@@ -379,10 +402,17 @@ pub fn delete_vision_model(model_id: &str) -> Result<bool> {
 
 pub type RunnablePlan = Arc<TypedRunnableModel>;
 
+#[derive(Clone, PartialEq, Eq)]
+struct VisionCacheKey {
+    id: String,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+}
+
 const MAX_CACHED_VISION_MODELS: usize = 3;
 
-fn model_cache() -> &'static Mutex<VecDeque<(String, RunnablePlan)>> {
-    static CACHE: OnceLock<Mutex<VecDeque<(String, RunnablePlan)>>> = OnceLock::new();
+fn model_cache() -> &'static Mutex<VecDeque<(VisionCacheKey, RunnablePlan)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(VisionCacheKey, RunnablePlan)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_VISION_MODELS)))
 }
 
@@ -412,8 +442,14 @@ pub fn load_onnx_plan(path: &Path, input_w: usize, input_h: usize) -> Result<Run
 }
 
 fn get_cached_plan(spec: &VisionModelSpec, path: &Path) -> Result<RunnablePlan> {
+    let meta = std::fs::metadata(path).ok();
+    let cache_key = VisionCacheKey {
+        id: spec.id.to_string(),
+        size_bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        modified: meta.and_then(|m| m.modified().ok()),
+    };
     if let Ok(mut guard) = model_cache().lock() {
-        if let Some(pos) = guard.iter().position(|(id, _)| id == spec.id) {
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
             if let Some(entry) = guard.remove(pos) {
                 let plan = Arc::clone(&entry.1);
                 guard.push_back(entry);
@@ -423,11 +459,11 @@ fn get_cached_plan(spec: &VisionModelSpec, path: &Path) -> Result<RunnablePlan> 
     }
     let compiled = load_onnx_plan(path, spec.input_w, spec.input_h)?;
     if let Ok(mut guard) = model_cache().lock() {
-        guard.retain(|(id, _)| id != spec.id);
+        guard.retain(|(k, _)| k.id != spec.id);
         while guard.len() >= MAX_CACHED_VISION_MODELS {
             guard.pop_front();
         }
-        guard.push_back((spec.id.to_string(), Arc::clone(&compiled)));
+        guard.push_back((cache_key, Arc::clone(&compiled)));
     }
     Ok(compiled)
 }
@@ -566,6 +602,30 @@ fn fill_bilinear_nchw(
     out: &mut [f32],
 ) {
     let plane = out.len() / 3;
+    if src_w == fill_w && src_h == fill_h {
+        for y in 0..fill_h {
+            let src_row = y * src_w * 3;
+            let dst_row = y * dst_stride_w;
+            for x in 0..fill_w {
+                let p = src_row + x * 3;
+                let r = (rgb[p] as f32) * gain;
+                let g = (rgb[p + 1] as f32) * gain;
+                let b = (rgb[p + 2] as f32) * gain;
+                let idx = dst_row + x;
+                if swap_rb {
+                    out[idx] = b;
+                    out[plane + idx] = g;
+                    out[2 * plane + idx] = r;
+                } else {
+                    out[idx] = r;
+                    out[plane + idx] = g;
+                    out[2 * plane + idx] = b;
+                }
+            }
+        }
+        return;
+    }
+
     let max_sx = src_w.saturating_sub(1);
     let max_sy = src_h.saturating_sub(1);
 
@@ -916,6 +976,7 @@ struct ResolvedVisionModel {
     spec: &'static VisionModelSpec,
     plan: RunnablePlan,
     yolox_grid: Option<Vec<(f32, f32, f32)>>,
+    failed: AtomicBool,
 }
 
 /// Pre-resolved ONNX detector session constructed once per clip analysis so per-frame inference
@@ -955,6 +1016,7 @@ impl VisionSession {
                         spec,
                         plan,
                         yolox_grid,
+                        failed: AtomicBool::new(false),
                     });
                 }
                 Err(e) => {
@@ -986,6 +1048,9 @@ impl VisionSession {
         let mut active_ids = Vec::with_capacity(self.models.len());
 
         for model in &self.models {
+            if model.failed.load(Ordering::Relaxed) {
+                continue;
+            }
             match run_resolved_model_on_rgb(model, rgb, src_w, src_h) {
                 Ok(dets) => {
                     active_ids.push(model.spec.id);
@@ -1000,6 +1065,7 @@ impl VisionSession {
                     }
                 }
                 Err(e) => {
+                    model.failed.store(true, Ordering::Relaxed);
                     eprintln!("Vision model '{}' skipped: {e}", model.spec.id);
                     if let Ok(mut failed) = failed_model_cache().lock() {
                         failed.insert(model.spec.id.to_string());
@@ -1103,7 +1169,7 @@ fn run_resolved_model_on_rgb(
                 (spec.input_w, spec.input_h),
                 false,
                 true,
-                114.0,
+                114.0 / 255.0,
             );
             let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "AnimeHead")?;
             let outputs = model

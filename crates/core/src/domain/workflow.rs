@@ -220,12 +220,11 @@ impl ScheduleJobRequest<Draft> {
     pub fn validate(self) -> Result<ScheduleJobRequest<Validated>, DomainError> {
         let has_caption = match &self.inner.payload {
             PlatformPayload::Youtube(yt) => !yt.title.trim().is_empty(),
-            PlatformPayload::Instagram(ig) => !ig.caption.trim().is_empty(),
-            PlatformPayload::Tiktok(tt) => !tt.caption.trim().is_empty(),
+            PlatformPayload::Instagram(_) | PlatformPayload::Tiktok(_) => true,
             PlatformPayload::Facebook(fb) => {
                 !fb.title.trim().is_empty() || !fb.description.trim().is_empty()
             }
-            PlatformPayload::Threads(th) => !th.text.trim().is_empty(),
+            PlatformPayload::Threads(th) => !th.text.trim().is_empty() || th.attach_video,
         };
         if !has_caption {
             return Err(DomainError::EmptyScheduleCaption);

@@ -325,18 +325,19 @@ fn parse_manifest_chapters(
         .map(|src| parse_timeline_gaps(&src))
         .unwrap_or((0, std::collections::HashMap::new()));
 
-    let mut part_ids: Vec<usize> = parts_obj
+    let mut part_entries: Vec<(usize, &str)> = parts_obj
         .keys()
-        .filter_map(|k| k.parse::<usize>().ok())
+        .filter_map(|k| k.parse::<usize>().ok().map(|pid| (pid, k.as_str())))
         .collect();
-    part_ids.sort();
+    part_entries.sort_by_key(|(pid, _)| *pid);
 
     let mut cursor_f: u64 = 0;
     let mut chapters = Vec::new();
 
-    for (idx, pid) in part_ids.iter().enumerate() {
-        let pid_str = pid.to_string();
-        let part = &parts_obj[&pid_str];
+    for (idx, (pid, orig_key)) in part_entries.iter().enumerate() {
+        let Some(part) = parts_obj.get(*orig_key) else {
+            continue;
+        };
         let live_frames: u64 = part["shots"]
             .as_array()
             .map(|arr| {
@@ -349,11 +350,11 @@ fn parse_manifest_chapters(
         let head_pad = if idx == 0 {
             intro_pad
         } else {
-            let prev_key = format!("{}_{}", part_ids[idx - 1], pid);
+            let prev_key = format!("{}_{}", part_entries[idx - 1].0, pid);
             transitions.get(&prev_key).map(|t| t.2).unwrap_or(0)
         };
-        let (tail_pad, hold_dark) = if idx + 1 < part_ids.len() {
-            let next_key = format!("{}_{}", pid, part_ids[idx + 1]);
+        let (tail_pad, hold_dark) = if idx + 1 < part_entries.len() {
+            let next_key = format!("{}_{}", pid, part_entries[idx + 1].0);
             transitions
                 .get(&next_key)
                 .map(|t| (t.0, t.1))
@@ -445,4 +446,34 @@ fn split_narration_blocks(text: &str, count: usize) -> Vec<String> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_manifest_chapters_handles_zero_padded_part_keys_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("kanalcast-imp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("manifest.json");
+        std::fs::write(
+            &manifest,
+            r#"{
+              "fps": 30,
+              "parts": {
+                "01": { "title": "Part 1: Pembukaan", "shots": [{ "frames": 300 }] },
+                "02": { "title": "Part 2: Inti", "shots": [{ "frames": 600 }] }
+              }
+            }"#,
+        )
+        .unwrap();
+        let canon = std::fs::canonicalize(&dir).unwrap();
+        let chapters = parse_manifest_chapters(&canon, &manifest, None).unwrap();
+        assert_eq!(chapters.len(), 2);
+        assert_eq!(chapters[0].title, "Pembukaan");
+        assert!((chapters[1].start_sec - 10.0).abs() < 0.01);
+        assert_eq!(chapters[1].title, "Inti");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

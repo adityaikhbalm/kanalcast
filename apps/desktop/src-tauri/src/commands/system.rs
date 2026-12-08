@@ -4,11 +4,10 @@ use crate::security::{
 };
 use crate::state::{DbState, ServicesState, SystemStatus};
 use kanalcast_core::config::{
-    export_workspace_backup, import_workspace_backup, url_origin_key, validate_alert_webhook_url,
-    AppConfig, SecretKey, SecretStore,
+    export_workspace_backup, import_workspace_backup_with_db, url_origin_key,
+    validate_app_config_security, AppConfig, SecretKey, SecretStore,
 };
 use kanalcast_core::ffmpeg_setup::download_and_install_ffmpeg;
-use kanalcast_core::http::{validate_https_redirect_uri, validate_outbound_api_base_url};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
     ContentTemplate, EncoderCapabilities, PlatformCredentialStatus, StorageBreakdown,
@@ -80,23 +79,11 @@ pub async fn save_app_config(
     services: tauri::State<'_, ServicesState>,
     config: AppConfig,
 ) -> Result<AppConfig, String> {
-    validate_binary_name(&config.ffmpeg_bin, "ffmpeg")?;
-    validate_binary_name(&config.ffprobe_bin, "ffprobe")?;
-    if !config.llm_base_url.trim().is_empty() {
-        validate_outbound_api_base_url(&config.llm_base_url, "AI Base URL").map_err(map_err)?;
-    }
-    if !config.whisper_base_url.trim().is_empty() {
-        validate_outbound_api_base_url(&config.whisper_base_url, "Whisper Base URL")
-            .map_err(map_err)?;
-    }
-    if !config.oauth_https_redirect_uri.trim().is_empty() {
-        validate_https_redirect_uri(&config.oauth_https_redirect_uri).map_err(map_err)?;
-    }
-    if !config.alert_webhook_url.trim().is_empty() {
-        validate_alert_webhook_url(&config.alert_webhook_url).map_err(map_err)?;
-    }
     let svc = services.0.clone();
     tokio::task::spawn_blocking(move || {
+        validate_binary_name(&config.ffmpeg_bin, "ffmpeg")?;
+        validate_binary_name(&config.ffprobe_bin, "ffprobe")?;
+        validate_app_config_security(&config, false).map_err(map_err)?;
         if let Ok(prev) = AppConfig::load() {
             // Migrate any stored legacy `LLM_API_KEY` into the previous provider's isolated slot
             // before switching providers so it can never be sent to a new provider/host.
@@ -374,7 +361,8 @@ pub async fn write_srt_file_cmd(output_path: String, srt_content: String) -> Res
         return Err("SRT subtitle content exceeds 5 MB limit.".into());
     }
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&output_path);
+        let trimmed = output_path.trim().to_string();
+        let p = Path::new(&trimmed);
         reject_unsafe_ipc_path(p, "subtitle output", true)?;
         if is_inside_data_dir(p) {
             return Err("Refusing to write files inside KanalCast config directory.".into());
@@ -384,7 +372,7 @@ pub async fn write_srt_file_cmd(output_path: String, srt_content: String) -> Res
             std::fs::create_dir_all(parent).map_err(map_err)?;
         }
         std::fs::write(p, srt_content).map_err(map_err)?;
-        Ok(output_path)
+        Ok(trimmed)
     })
     .await
     .map_err(map_err)?
@@ -482,14 +470,16 @@ pub async fn export_workspace_backup_cmd(
 
 #[tauri::command]
 pub async fn import_workspace_backup_cmd(
+    db_state: tauri::State<'_, DbState>,
     input_path: String,
     passphrase: Option<String>,
 ) -> Result<Vec<String>, String> {
+    let db = db_state.0.clone();
     tokio::task::spawn_blocking(move || {
         let p = Path::new(input_path.trim());
         validate_local_ipc_path(p, "workspace backup", true)?;
         validate_allowed_extension(p, &["zip", "kcbkp"], "workspace backup")?;
-        import_workspace_backup(p, passphrase.as_deref()).map_err(map_err)
+        import_workspace_backup_with_db(&db, p, passphrase.as_deref()).map_err(map_err)
     })
     .await
     .map_err(map_err)?

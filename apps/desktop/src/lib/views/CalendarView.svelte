@@ -33,6 +33,7 @@
   let inspectedJob = $state<ScheduledJob | null>(null);
   let inspectedAttempts = $state<JobAttemptRecord[]>([]);
   let loadingAttempts = $state(false);
+  let inspectSeq = 0;
   let resolveUrlInput = $state('');
   let resolvingJob = $state(false);
 
@@ -65,7 +66,8 @@
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   }
 
-  let todayKey = $derived(localDateKey(new Date()));
+  let nowDateKey = $state(localDateKey(new Date()));
+  let todayKey = $derived(nowDateKey);
 
   let baseFilteredJobs = $derived.by(() => {
     return jobs.filter((j) => {
@@ -224,6 +226,10 @@
     const orig = new Date(job.scheduled_for);
     const [yr, mo, da] = targetDayKey.split('-').map(Number);
     const moved = new Date(yr, mo - 1, da, orig.getHours(), orig.getMinutes(), 0, 0);
+    if (!Number.isFinite(moved.getTime()) || moved.getTime() <= Date.now() + 2 * 60_000) {
+      toast = { kind: 'err', text: i18n.t.calendar.dragPastBlocked };
+      return;
+    }
     try {
       await api.rescheduleJob(job.id, moved.toISOString());
       await onRefresh();
@@ -252,17 +258,25 @@
   }
 
   async function openInspectModal(job: ScheduledJob) {
+    const seq = ++inspectSeq;
     inspectedJob = job;
     resolveUrlInput = job.release_url ?? '';
     inspectedAttempts = [];
     if (!isTauriRuntime()) return;
     loadingAttempts = true;
     try {
-      inspectedAttempts = await api.listJobAttempts(job.id);
+      const attempts = await api.listJobAttempts(job.id);
+      if (seq === inspectSeq && inspectedJob?.id === job.id) {
+        inspectedAttempts = attempts;
+      }
     } catch (err) {
-      toast = { kind: 'err', text: String(err) };
+      if (seq === inspectSeq) {
+        toast = { kind: 'err', text: String(err) };
+      }
     } finally {
-      loadingAttempts = false;
+      if (seq === inspectSeq) {
+        loadingAttempts = false;
+      }
     }
   }
 
@@ -350,7 +364,6 @@
     const startOffset = (first.getDay() + 6) % 7; // Monday = 0
     const daysInMonth = new Date(year, month + 1, 0).getDate();
     const totalCells = Math.ceil((startOffset + daysInMonth) / 7) * 7;
-    const todayKey = localDateKey(new Date());
 
     return Array.from({ length: totalCells }, (_, idx) => {
       const dayNum = idx - startOffset + 1;
@@ -395,7 +408,6 @@
   }
 
   let weekDays = $derived.by(() => {
-    const todayKey = localDateKey(new Date());
     return Array.from({ length: 7 }, (_, idx) => {
       const d = new Date(currentWeekStart);
       d.setDate(currentWeekStart.getDate() + idx);
@@ -485,13 +497,19 @@
 
   async function saveReschedule(id: string) {
     if (!rescheduleValue.trim()) return;
+    const parsed = new Date(rescheduleValue);
+    const parsedMs = parsed.getTime();
+    if (!Number.isFinite(parsedMs) || parsedMs <= Date.now() + 60_000) {
+      toast = { kind: 'err', text: i18n.t.calendar.dragPastBlocked };
+      return;
+    }
     if (!isTauriRuntime()) {
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
     savingReschedule = true;
     try {
-      await api.rescheduleJob(id, new Date(rescheduleValue).toISOString());
+      await api.rescheduleJob(id, parsed.toISOString());
       reschedulingId = null;
       await onRefresh();
       toast = { kind: 'ok', text: i18n.t.calendar.rescheduleSuccess };
@@ -582,6 +600,16 @@
     'threads',
   ] as const;
 </script>
+
+<svelte:window
+  onfocus={() => (nowDateKey = localDateKey(new Date()))}
+  onkeydown={(e) => {
+    if (inspectedJob && e.key === 'Escape') {
+      e.preventDefault();
+      inspectedJob = null;
+    }
+  }}
+/>
 
 <div class="cal view-enter">
   <header class="page-head">
@@ -812,51 +840,48 @@
 
       <div class="month-grid">
         {#each calendarCells as cell (cell.key)}
-          <div
-            class="day-cell {cell.inMonth ? '' : 'out-month'} {cell.isToday
-              ? 'today'
-              : ''} {selectedDateKey === cell.key ? 'selected' : ''} {dropTargetDay === cell.key
-              ? 'drop-hover'
-              : ''}"
-            role="button"
-            tabindex="0"
-            aria-pressed={selectedDateKey === cell.key}
-            onclick={() => (selectedDateKey = selectedDateKey === cell.key ? null : cell.key)}
-            onkeydown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
-                e.preventDefault();
-                selectedDateKey = selectedDateKey === cell.key ? null : cell.key;
-              }
-            }}
-            ondragover={(e) => handleDayDragOver(e, cell.key)}
-            ondragleave={() => {
-              if (dropTargetDay === cell.key) dropTargetDay = null;
-            }}
-            ondrop={(e) => void handleDayDrop(e, cell.key)}
-          >
-            <div class="day-top">
-              <span class="day-num mono">{cell.day}</span>
-              {#if cell.jobs.length > 0}
-                <span class="day-count mono">{cell.jobs.length}</span>
-              {/if}
+            <div
+              class="day-cell {cell.inMonth ? '' : 'out-month'} {cell.isToday
+                ? 'today'
+                : ''} {selectedDateKey === cell.key ? 'selected' : ''} {dropTargetDay === cell.key
+                ? 'drop-hover'
+                : ''}"
+              role="region"
+              aria-label={cell.key}
+              ondragover={(e) => handleDayDragOver(e, cell.key)}
+              ondragleave={() => {
+                if (dropTargetDay === cell.key) dropTargetDay = null;
+              }}
+              ondrop={(e) => void handleDayDrop(e, cell.key)}
+            >
+              <button
+                type="button"
+                class="day-top day-select-btn"
+                aria-pressed={selectedDateKey === cell.key}
+                onclick={() => (selectedDateKey = selectedDateKey === cell.key ? null : cell.key)}
+              >
+                <span class="day-num mono">{cell.day}</span>
+                {#if cell.jobs.length > 0}
+                  <span class="day-count mono">{cell.jobs.length}</span>
+                {/if}
+              </button>
+              <div class="day-pills" role="list">
+                {#each cell.jobs.slice(0, 3) as cj}
+                  <span
+                    class="day-pill {statusClass(cj.status)} {isJobDraggable(cj) ? 'draggable-chip' : ''}"
+                    draggable={isJobDraggable(cj)}
+                    role="listitem"
+                    ondragstart={(e) => handleJobDragStart(e, cj)}
+                    ondragend={() => {
+                      draggedJobId = null;
+                      dropTargetDay = null;
+                    }}
+                  >
+                    {jobShortPlatform(cj)}
+                  </span>
+                {/each}
+              </div>
             </div>
-            <div class="day-pills">
-              {#each cell.jobs.slice(0, 3) as cj}
-                <span
-                  class="day-pill {statusClass(cj.status)} {isJobDraggable(cj) ? 'draggable-chip' : ''}"
-                  draggable={isJobDraggable(cj)}
-                  role="listitem"
-                  ondragstart={(e) => handleJobDragStart(e, cj)}
-                  ondragend={() => {
-                    draggedJobId = null;
-                    dropTargetDay = null;
-                  }}
-                >
-                  {jobShortPlatform(cj)}
-                </span>
-              {/each}
-            </div>
-          </div>
         {/each}
       </div>
     </section>
@@ -1106,7 +1131,7 @@
                           : i18n.t.calendar.cancelBtn}
                       </button>
                     {/if}
-                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native' || job.status === 'publishing' || job.status === 'needs_review'}
+                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native' || job.status === 'needs_review'}
                       <button
                         type="button"
                         class="btn btn-sm {confirmingDeleteId === job.id
@@ -1132,7 +1157,22 @@
   </section>
 
   {#if inspectedJob}
-    <div class="inspect-backdrop" role="dialog" aria-modal="true" aria-label={i18n.t.calendar.inspectModalTitle}>
+    <div
+      class="inspect-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={i18n.t.calendar.inspectModalTitle}
+      tabindex="-1"
+      onclick={(e) => {
+        if (e.target === e.currentTarget) inspectedJob = null;
+      }}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          inspectedJob = null;
+        }
+      }}
+    >
       <div class="inspect-card panel">
         <div class="inspect-head">
           <div>
@@ -1673,6 +1713,15 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+  }
+
+  .day-select-btn {
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    text-align: left;
   }
 
   .day-num {

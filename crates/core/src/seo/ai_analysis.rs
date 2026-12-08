@@ -58,7 +58,7 @@ fn build_overlapping_utterance_chunks(
                 utterances[end].end_sec,
                 utterances[end].text
             );
-            if !cur.is_empty() && cur.len() + line.len() + 1 > max_chars {
+            if !cur.is_empty() && cur.chars().count() + line.chars().count() + 1 > max_chars {
                 break;
             }
             if !cur.is_empty() {
@@ -1064,14 +1064,23 @@ pub async fn enhance_seo_with_llm(
     if let Some(t) = parsed["primary_title"].as_str() {
         let clean_t = sanitize(t);
         if !clean_t.is_empty() {
-            out.primary_title = clean_t;
+            out.primary_title = if clean_t.chars().count() > 100 {
+                truncate_on_word_boundary(&clean_t, 100)
+            } else {
+                clean_t
+            };
         }
     }
     let mut titles = vec![out.primary_title.clone()];
     if let Some(arr) = parsed["alt_titles"].as_array() {
         for v in arr {
             if let Some(s) = v.as_str() {
-                let clean = sanitize(s);
+                let raw_c = sanitize(s);
+                let clean = if raw_c.chars().count() > 100 {
+                    truncate_on_word_boundary(&raw_c, 100)
+                } else {
+                    raw_c
+                };
                 if !clean.is_empty() && !titles.iter().any(|x| x == &clean) {
                     titles.push(clean);
                 }
@@ -1092,7 +1101,11 @@ pub async fn enhance_seo_with_llm(
             desc.push_str("\n\n");
             desc.push_str(footer);
         }
-        out.youtube_description = desc;
+        out.youtube_description = if desc.chars().count() > 5000 {
+            truncate_on_word_boundary(&desc, 5000)
+        } else {
+            desc
+        };
     }
     if let Some(arr) = parsed["youtube_tags"].as_array() {
         let mut tags: Vec<String> = arr
@@ -1115,23 +1128,46 @@ pub async fn enhance_seo_with_llm(
     if let Some(st) = parsed["shorts_title"].as_str() {
         let clean = sanitize(st);
         if !clean.is_empty() {
-            out.shorts_title = Some(clean);
+            out.shorts_title = Some(if clean.chars().count() > 90 {
+                truncate_on_word_boundary(&clean, 90)
+            } else {
+                clean
+            });
         }
     }
     if let Some(sd) = parsed["shorts_description"].as_str() {
         let clean = sanitize(sd);
         if !clean.is_empty() {
-            out.shorts_description = Some(clean);
+            out.shorts_description = Some(if clean.chars().count() > 5000 {
+                truncate_on_word_boundary(&clean, 5000)
+            } else {
+                clean
+            });
         }
     }
     if let Some(c) = parsed["instagram_caption"].as_str() {
-        out.instagram_caption = sanitize(c);
+        let clean = sanitize(c);
+        out.instagram_caption = if clean.chars().count() > 2200 {
+            truncate_on_word_boundary(&clean, 2200)
+        } else {
+            clean
+        };
     }
     if let Some(c) = parsed["tiktok_caption"].as_str() {
-        out.tiktok_caption = sanitize(c);
+        let clean = sanitize(c);
+        out.tiktok_caption = if clean.chars().count() > 2000 {
+            truncate_on_word_boundary(&clean, 2000)
+        } else {
+            clean
+        };
     }
     if let Some(c) = parsed["facebook_caption"].as_str() {
-        out.facebook_caption = sanitize(c);
+        let clean = sanitize(c);
+        out.facebook_caption = if clean.chars().count() > 5000 {
+            truncate_on_word_boundary(&clean, 5000)
+        } else {
+            clean
+        };
     }
     if let Some(c) = parsed["threads_post"].as_str() {
         let clean = sanitize(c);

@@ -370,16 +370,17 @@ impl ThreadsClient {
             })?;
         let post_id = validate_numeric_id(post_id_raw, "Threads post ID")?.to_string();
 
-        let perm: serde_json::Value = self
+        let perm: serde_json::Value = match self
             .http
             .get(format!("{THREADS_API_BASE}/{post_id}"))
             .bearer_auth(&token)
             .query(&[("fields", "permalink")])
             .send()
-            .await?
-            .json()
             .await
-            .unwrap_or_default();
+        {
+            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
 
         let release_url = perm["permalink"]
             .as_str()
@@ -552,16 +553,17 @@ impl ThreadsClient {
                 .and_then(crate::platforms::parse_platform_timestamp)
                 .unwrap_or_else(Utc::now);
 
-            let insights: serde_json::Value = self
+            let insights: serde_json::Value = match self
                 .http
                 .get(format!("{THREADS_API_BASE}/{id}/insights"))
                 .bearer_auth(&token)
                 .query(&[("metric", "views,likes,replies,reposts,quotes")])
                 .send()
-                .await?
-                .json()
                 .await
-                .unwrap_or_default();
+            {
+                Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+                _ => serde_json::Value::Null,
+            };
 
             let mut views = 0u64;
             let mut likes = 0u64;

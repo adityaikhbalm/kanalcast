@@ -15,8 +15,9 @@ use crate::platforms::youtube::YoutubeClient;
 use crate::storage::{R2Client, DEFAULT_PRESIGN_EXPIRES_SECS};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use uuid::Uuid;
 
@@ -80,13 +81,34 @@ pub fn sanitize_release_url(raw: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
+fn normalize_path_for_prefix_compare(path: &Path) -> PathBuf {
+    let anchored = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let resolved = std::fs::canonicalize(&anchored).unwrap_or(anchored);
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        PathBuf::from(stripped.to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        resolved
+    }
+}
+
 fn is_path_inside_data_dir(path: &Path) -> bool {
     let Ok(cfg_dir) = data_dir() else {
-        return false;
+        return true;
     };
-    let canon_dir = std::fs::canonicalize(&cfg_dir).unwrap_or(cfg_dir);
-    let canon_target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    canon_target.starts_with(&canon_dir)
+    let norm_dir = normalize_path_for_prefix_compare(&cfg_dir);
+    let norm_target = normalize_path_for_prefix_compare(path);
+    norm_target.starts_with(&norm_dir)
 }
 
 fn has_ntfs_ads_colon(trimmed: &str) -> bool {
@@ -196,7 +218,8 @@ pub fn classify_publish_error(err: &KanalCastError) -> (PublishErrorCategory, Op
         KanalCastError::Media(_) | KanalCastError::Validation(_) => {
             PublishErrorCategory::MediaInvalid
         }
-        KanalCastError::Config(_) => PublishErrorCategory::AuthExpired,
+        KanalCastError::Auth { .. } => PublishErrorCategory::AuthExpired,
+        KanalCastError::Config(_) => PublishErrorCategory::PermissionDenied,
         _ => {
             if http_status == Some(401)
                 || lower.contains("invalid_grant")
@@ -204,13 +227,19 @@ pub fn classify_publish_error(err: &KanalCastError) -> (PublishErrorCategory, Op
                 || lower.contains("session expired")
                 || lower.contains("error validating access token")
                 || lower.contains("sub:463")
-                || lower.contains("oauth") && lower.contains("expired")
+                || lower.contains("[190")
+                || lower.contains("(190")
+                || (lower.contains("oauth") && lower.contains("expired"))
             {
                 PublishErrorCategory::AuthExpired
             } else if http_status == Some(429)
                 || lower.contains("rate limit")
                 || lower.contains("too many requests")
                 || lower.contains("spam_risk_too_many_posts")
+                || lower.contains("[4/")
+                || lower.contains("[17/")
+                || lower.contains("[32/")
+                || lower.contains("[613/")
             {
                 PublishErrorCategory::RateLimited
             } else if lower.contains("quotaexceeded")
@@ -275,11 +304,12 @@ async fn send_failure_alert_webhook(
     if url.is_empty() {
         return;
     }
+    let job_short: String = job.id.chars().take(8).collect();
     let summary = format!(
         "[KanalCast] {} publish {} (job {}): [{}] {} | Hint: {}",
         job.platform,
         job.status.as_str(),
-        &job.id[..job.id.len().min(8)],
+        job_short,
         category.as_str(),
         sanitize_error_text(safe_msg, 220),
         category.remediation_hint(),
@@ -381,6 +411,8 @@ pub fn merge_job_lists(
                 rjob.r2_object_key = None;
             }
         }
+        // Ensure platform matches payload so tampered remote records cannot misclassify platform.
+        rjob.platform = rjob.payload.platform();
         // Never trust filesystem paths supplied by the remote R2 queue; only local records
         // created on this machine may reference local files.
         rjob.local_video_path = None;
@@ -429,8 +461,21 @@ pub fn merge_job_lists(
     out
 }
 
-/// Pulls remote R2 queue, reconciles with local SQLite, persists remote updates locally, and pushes merged state.
+/// Pulls remote R2 queue, reconciles with local SQLite, persists remote updates locally, and pushes merged state
+/// using optimistic ETag CAS (`If-Match`) so concurrent Desktop & CI Cron writers never clobber each other.
 pub async fn sync_queue_with_r2(
+    db: &Database,
+    cfg: &AppConfig,
+    deleted_ids: &[&str],
+) -> Result<()> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+    sync_queue_with_r2_unlocked(db, cfg, deleted_ids).await
+}
+
+async fn sync_queue_with_r2_unlocked(
     db: &Database,
     cfg: &AppConfig,
     deleted_ids: &[&str],
@@ -438,14 +483,39 @@ pub async fn sync_queue_with_r2(
     let Ok(r2) = R2Client::from_config(cfg) else {
         return Ok(());
     };
-    let remote = r2.pull_queue().await?;
-    let local = db.list_jobs(None)?;
-    let merged = merge_job_lists(local, remote, deleted_ids);
-    for job in &merged {
-        let _ = db.upsert_job(job);
+    for attempt in 0..3 {
+        let (remote, etag) = r2.pull_queue_with_etag().await?;
+        let local = db.list_jobs(None)?;
+        let merged = merge_job_lists(local, remote, deleted_ids);
+        let _ = db.upsert_jobs_batch(&merged);
+        if r2.push_queue_if_match(&merged, etag.as_deref()).await? {
+            return Ok(());
+        }
+        if attempt == 2 {
+            // Final fallback after 3 concurrent ETag conflicts: pull fresh, merge, unconditional push.
+            let remote_final = r2.pull_queue().await?;
+            let local_final = db.list_jobs(None)?;
+            let merged_final = merge_job_lists(local_final, remote_final, deleted_ids);
+            let _ = db.upsert_jobs_batch(&merged_final);
+            r2.push_queue(&merged_final).await?;
+        }
     }
-    r2.push_queue(&merged).await?;
     Ok(())
+}
+
+fn compute_idempotency_key(req: &ScheduleRequest) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(req.payload.platform().as_str().as_bytes());
+    hasher.update(b"|");
+    // Truncate to minute granularity so accidental rapid double-clicks produce the same key.
+    hasher.update((req.scheduled_for.timestamp() / 60).to_le_bytes());
+    hasher.update(b"|");
+    hasher.update(req.local_video_path.trim().as_bytes());
+    hasher.update(b"|");
+    if let Ok(payload_json) = serde_json::to_vec(&req.payload) {
+        hasher.update(&payload_json);
+    }
+    hex::encode(&hasher.finalize()[..16])
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +556,16 @@ pub async fn schedule_job(
     cfg: &AppConfig,
     req: ScheduleRequest,
 ) -> Result<ScheduledJob> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    let idemp_key = compute_idempotency_key(&req);
+    if let Some(existing) = db.find_active_job_by_idempotency_key(&idemp_key)? {
+        return Ok(existing);
+    }
+
     let now = Utc::now();
     let platform = req.payload.platform();
     let is_future = req.scheduled_for > now + chrono::Duration::minutes(2);
@@ -512,7 +592,7 @@ pub async fn schedule_job(
         release_url: None,
         error_message: None,
         error_category: None,
-        idempotency_key: Some(Uuid::new_v4().simple().to_string()),
+        idempotency_key: Some(idemp_key),
         attempts: 0,
         created_at: now,
         updated_at: now,
@@ -606,7 +686,7 @@ pub async fn schedule_job(
     db.upsert_job(&job)?;
 
     // Reconcile & push full active queue to R2 if configured so GitHub Actions cron picks it up safely.
-    if let Err(err) = sync_queue_with_r2(db, cfg, &[]).await {
+    if let Err(err) = sync_queue_with_r2_unlocked(db, cfg, &[]).await {
         // Avoid leaking orphaned media in R2 if queue push failed.
         cleanup_r2_if_any(cfg, &mut job).await;
         let _ = db.upsert_job(&job);
@@ -644,14 +724,19 @@ pub async fn run_due_queue_with_options(
     let mut published = 0usize;
     let mut failed = 0usize;
 
+    let mut pre_sync_r2_failed = false;
+    let mut remote_etag: Option<String> = None;
     let mut jobs = if remote_r2_queue {
         let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
-        r2.pull_queue().await?
+        let (pulled, etag) = r2.pull_queue_with_etag().await?;
+        remote_etag = etag;
+        pulled
     } else if let Some(database) = db {
         // Reconcile with R2 first so jobs already published by CI cron are not double-published locally.
-        if let Err(err) = sync_queue_with_r2(database, cfg, &[]).await {
+        if let Err(err) = sync_queue_with_r2_unlocked(database, cfg, &[]).await {
+            pre_sync_r2_failed = true;
             notes.push(format!(
-                "[WARN] Pre-run R2 sync skipped: {}",
+                "[WARN] Pre-run R2 sync failed (skipping R2-staged jobs locally to prevent duplicates): {}",
                 sanitize_error_text(&err.to_string(), 200)
             ));
         }
@@ -669,6 +754,27 @@ pub async fn run_due_queue_with_options(
         }
         if validate_job_id(&job.id).is_err() {
             continue;
+        }
+        if pre_sync_r2_failed && job.r2_object_key.is_some() {
+            continue;
+        }
+        // Defensively strip any stale native schedule timestamps because this queued job is due now.
+        let min_future = now + chrono::Duration::minutes(10);
+        match &mut job.payload {
+            PlatformPayload::Youtube(ref mut yt)
+                if yt.publish_at.map(|dt| dt <= min_future).unwrap_or(false) =>
+            {
+                yt.publish_at = None;
+            }
+            PlatformPayload::Facebook(ref mut fb)
+                if fb
+                    .scheduled_publish_time
+                    .map(|dt| dt <= min_future)
+                    .unwrap_or(false) =>
+            {
+                fb.scheduled_publish_time = None;
+            }
+            _ => {}
         }
         checked += 1;
         mutated = true;
@@ -769,11 +875,18 @@ pub async fn run_due_queue_with_options(
     if mutated {
         if remote_r2_queue {
             let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
-            let latest_remote = r2.pull_queue().await.unwrap_or_default();
-            let merged = merge_job_lists(jobs, latest_remote, &[]);
-            r2.push_queue(&merged).await?;
+            let pushed = if remote_etag.is_some() {
+                r2.push_queue_if_match(&jobs, remote_etag.as_deref()).await?
+            } else {
+                false
+            };
+            if !pushed {
+                let latest_remote = r2.pull_queue().await.unwrap_or_default();
+                let merged = merge_job_lists(jobs, latest_remote, &[]);
+                r2.push_queue(&merged).await?;
+            }
         } else if let Some(database) = db {
-            let _ = sync_queue_with_r2(database, cfg, &[]).await;
+            let _ = sync_queue_with_r2_unlocked(database, cfg, &[]).await;
         }
     }
 
@@ -792,13 +905,22 @@ pub async fn reschedule_job(
     job_id: &str,
     new_scheduled_for: DateTime<Utc>,
 ) -> Result<ScheduledJob> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
 
-    if matches!(job.status, JobStatus::Published | JobStatus::Publishing) {
+    if matches!(
+        job.status,
+        JobStatus::Published | JobStatus::Publishing | JobStatus::NeedsReview
+    ) {
         return Err(KanalCastError::Validation(
-            "Cannot reschedule a job that is already published or currently publishing.".into(),
+            "Cannot reschedule a job that is published, currently publishing, or awaiting NeedsReview verification."
+                .into(),
         ));
     }
     if job.status == JobStatus::ScheduledNative {
@@ -808,38 +930,61 @@ pub async fn reschedule_job(
         ));
     }
 
-    let is_future = new_scheduled_for > Utc::now() + chrono::Duration::minutes(2);
+    // Clear embedded native schedule timestamps so when `run_due_queue` executes this
+    // `ScheduledQueue` job at `now >= new_scheduled_for`, YouTube/Facebook publish cleanly instead
+    // of rejecting a past `publishAt`/`scheduled_publish_time`.
     match &mut job.payload {
-        PlatformPayload::Youtube(ref mut yt) => {
-            yt.publish_at = if is_future { Some(new_scheduled_for) } else { None };
-        }
-        PlatformPayload::Facebook(ref mut fb) => {
-            fb.scheduled_publish_time = if is_future { Some(new_scheduled_for) } else { None };
-        }
+        PlatformPayload::Youtube(ref mut yt) => yt.publish_at = None,
+        PlatformPayload::Facebook(ref mut fb) => fb.scheduled_publish_time = None,
         _ => {}
+    }
+
+    // If a previously failed job cleaned up its R2 object, re-stage from local media when R2 is configured.
+    if job.r2_object_key.is_none() && payload_needs_video(&job.payload) {
+        if let Some(ref local) = job.local_video_path {
+            let local_path = Path::new(local);
+            if local_video_ready(local_path).unwrap_or(false) {
+                if let Ok(r2) = R2Client::from_config(cfg) {
+                    validate_job_id(&job.id)?;
+                    let key = format!("_media/{}.mp4", job.id);
+                    r2.upload_media_file(local_path, &key).await?;
+                    job.r2_object_key = Some(key);
+                }
+            }
+        }
     }
 
     job.scheduled_for = new_scheduled_for;
     job.status = JobStatus::ScheduledQueue;
     job.attempts = 0;
     job.error_message = None;
+    job.error_category = None;
     job.updated_at = Utc::now();
     db.upsert_job(&job)?;
-    sync_queue_with_r2(db, cfg, &[]).await?;
+    sync_queue_with_r2_unlocked(db, cfg, &[]).await?;
     Ok(job)
 }
 
-/// Immediately retries a failed or draft job, updating SQLite and syncing R2 if configured.
+/// Immediately retries a failed, draft, cancelled, or queued job, updating SQLite and syncing R2 if configured.
 pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<ScheduledJob> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
     if matches!(
         job.status,
-        JobStatus::Published | JobStatus::ScheduledNative | JobStatus::Publishing
+        JobStatus::Published
+            | JobStatus::ScheduledNative
+            | JobStatus::Publishing
+            | JobStatus::NeedsReview
     ) {
         return Err(KanalCastError::Validation(
-            "Only failed, draft, cancelled, or queued jobs can be retried.".into(),
+            "Only failed, draft, cancelled, or queued jobs can be retried (resolve NeedsReview jobs first)."
+                .into(),
         ));
     }
 
@@ -893,7 +1038,7 @@ pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<S
                 job.error_message.as_deref().unwrap_or("Retry published successfully."),
                 "ok",
             );
-            let _ = sync_queue_with_r2(db, cfg, &[]).await;
+            let _ = sync_queue_with_r2_unlocked(db, cfg, &[]).await;
             Ok(job)
         }
         Err(err) => {
@@ -920,10 +1065,57 @@ pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<S
                 },
             );
             send_failure_alert_webhook(cfg, &job, cat, &safe_err).await;
-            let _ = sync_queue_with_r2(db, cfg, &[]).await;
+            let _ = sync_queue_with_r2_unlocked(db, cfg, &[]).await;
             Err(err)
         }
     }
+}
+
+/// Cancels a non-terminal, non-publishing job, cleans up any staged R2 media, and reconciles R2.
+pub async fn cancel_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<ScheduledJob> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
+    if matches!(
+        job.status,
+        JobStatus::Published | JobStatus::ScheduledNative | JobStatus::Publishing
+    ) {
+        return Err(KanalCastError::Validation(
+            "Cannot cancel a job that is already published, scheduled natively, or currently publishing."
+                .into(),
+        ));
+    }
+    job.status = JobStatus::Cancelled;
+    job.updated_at = Utc::now();
+    cleanup_r2_if_any(cfg, &mut job).await;
+    db.upsert_job(&job)?;
+    sync_queue_with_r2_unlocked(db, cfg, &[]).await?;
+    Ok(job)
+}
+
+/// Deletes a non-publishing job from SQLite and remote R2 queue, cleaning up any staged R2 media.
+pub async fn delete_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<()> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
+    if let Some(mut job) = db.get_job(job_id)? {
+        if job.status == JobStatus::Publishing {
+            return Err(KanalCastError::Validation(
+                "Cannot delete a job while it is actively publishing.".into(),
+            ));
+        }
+        cleanup_r2_if_any(cfg, &mut job).await;
+    }
+    db.delete_job(job_id)?;
+    sync_queue_with_r2_unlocked(db, cfg, &[job_id]).await?;
+    Ok(())
 }
 
 /// Resolves a `NeedsReview` job after the user inspects the target platform:
@@ -935,6 +1127,11 @@ pub async fn resolve_needs_review_job(
     mark_published: bool,
     release_url: Option<String>,
 ) -> Result<ScheduledJob> {
+    let _queue_guard = QUEUE_RUN_LOCK
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await;
+
     let mut job = db
         .get_job(job_id)?
         .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
@@ -975,7 +1172,7 @@ pub async fn resolve_needs_review_job(
     }
     job.updated_at = Utc::now();
     db.upsert_job(&job)?;
-    let _ = sync_queue_with_r2(db, cfg, &[]).await;
+    let _ = sync_queue_with_r2_unlocked(db, cfg, &[]).await;
     Ok(job)
 }
 
@@ -1161,6 +1358,7 @@ pub async fn sync_all_analytics_with_options(
         // Fail closed upfront in CI before running network calls if KANALCAST_QUEUE_KEY is missing.
         let _ = R2Client::from_config_with_options(cfg, true)?;
     }
+    let need_local_insights = db.is_some();
     let yt_fut = async {
         match YoutubeClient::from_config(cfg) {
             Ok(yt) => {
@@ -1169,15 +1367,23 @@ pub async fn sync_all_analytics_with_options(
                 } else {
                     cfg.trend_default_region.trim()
                 };
-                let (sync_res, trend_res) = tokio::join!(
-                    yt.sync_analytics(20),
-                    yt.fetch_trending_videos(region, None, 30)
-                );
+                let (sync_res, trend_res) = if need_local_insights {
+                    let (s, t) = tokio::join!(
+                        yt.sync_analytics(20),
+                        yt.fetch_trending_videos(region, None, 30)
+                    );
+                    (s, Some(t))
+                } else {
+                    (yt.sync_analytics(20).await, None)
+                };
                 let sync_tuple = match sync_res {
                     Ok(snaps) => (Platform::Youtube.as_str().to_string(), snaps, None),
                     Err(e) => (Platform::Youtube.as_str().to_string(), Vec::new(), Some(e.to_string())),
                 };
-                let pulse = trend_res.ok().filter(|v| !v.is_empty()).map(|videos| {
+                let pulse = trend_res
+                    .and_then(|r| r.ok())
+                    .filter(|v| !v.is_empty())
+                    .map(|videos| {
                     YoutubeTrendingPulse {
                         region_code: region.to_uppercase(),
                         fetched_at: Utc::now(),
@@ -1202,11 +1408,20 @@ pub async fn sync_all_analytics_with_options(
     let meta_fut = async {
         match MetaClient::from_config(cfg) {
             Ok(meta) => {
-                let (ig_res, fb_res, ig_online_res) = tokio::join!(
-                    meta.sync_instagram_analytics(20),
-                    meta.sync_facebook_analytics(20),
-                    meta.fetch_instagram_online_followers()
-                );
+                let (ig_res, fb_res, ig_online_res) = if need_local_insights {
+                    let (i, f, o) = tokio::join!(
+                        meta.sync_instagram_analytics(20),
+                        meta.sync_facebook_analytics(20),
+                        meta.fetch_instagram_online_followers()
+                    );
+                    (i, f, Some(o))
+                } else {
+                    let (i, f) = tokio::join!(
+                        meta.sync_instagram_analytics(20),
+                        meta.sync_facebook_analytics(20)
+                    );
+                    (i, f, None)
+                };
                 let ig = match ig_res {
                     Ok(snaps) => (Platform::Instagram.as_str().to_string(), snaps, None),
                     Err(e) => (Platform::Instagram.as_str().to_string(), Vec::new(), Some(e.to_string())),
@@ -1215,7 +1430,9 @@ pub async fn sync_all_analytics_with_options(
                     Ok(snaps) => (Platform::Facebook.as_str().to_string(), snaps, None),
                     Err(e) => (Platform::Facebook.as_str().to_string(), Vec::new(), Some(e.to_string())),
                 };
-                let ig_online = ig_online_res.ok().filter(|v| v.len() == 24);
+                let ig_online = ig_online_res
+                    .and_then(|r| r.ok())
+                    .filter(|v| v.len() == 24);
                 (ig, fb, ig_online)
             }
             Err(e) => {
@@ -1526,5 +1743,108 @@ mod tests {
         assert!(reject_unsafe_asset_syntax(Path::new("evil.exe:fake.mp4"), "video").is_err());
         assert!(reject_unsafe_asset_syntax(Path::new("../v.mp4"), "video").is_err());
         assert!(reject_unsafe_asset_syntax(Path::new(r"C:\Videos\clip.mp4"), "video").is_ok());
+    }
+
+    #[test]
+    fn classify_publish_error_distinguishes_auth_config_and_meta_codes() {
+        assert_eq!(
+            classify_publish_error(&KanalCastError::Auth {
+                platform: "youtube".into(),
+                message: "token expired".into(),
+            })
+            .0,
+            PublishErrorCategory::AuthExpired
+        );
+        assert_eq!(
+            classify_publish_error(&KanalCastError::Config("missing page id".into())).0,
+            PublishErrorCategory::PermissionDenied
+        );
+        let meta_190 = KanalCastError::PlatformApi {
+            platform: "meta".into(),
+            message: "[190/sub:463] Session has expired".into(),
+        };
+        assert_eq!(
+            classify_publish_error(&meta_190).0,
+            PublishErrorCategory::AuthExpired
+        );
+        let meta_rate = KanalCastError::PlatformApi {
+            platform: "meta".into(),
+            message: "[4/sub:0] Application request limit reached".into(),
+        };
+        assert_eq!(
+            classify_publish_error(&meta_rate).0,
+            PublishErrorCategory::RateLimited
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_guards_needs_review_publishing_and_clears_native_timestamps() {
+        let db = Database::open_in_memory().unwrap();
+        let cfg = AppConfig::default();
+        let now = Utc::now();
+
+        let mk_job = |id: &str, status: JobStatus| ScheduledJob {
+            id: id.into(),
+            project_id: None,
+            profile_id: "default".into(),
+            platform: Platform::Youtube,
+            status,
+            scheduled_for: now + chrono::Duration::hours(1),
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Youtube(crate::models::YoutubeOptions {
+                title: "Guard Test".into(),
+                description: "Desc".into(),
+                tags: vec![],
+                category_id: "27".into(),
+                default_language: "id".into(),
+                privacy_status: "private".into(),
+                made_for_kids: false,
+                contains_synthetic_media: false,
+                thumbnail_path: None,
+                caption_srt_path: None,
+                playlist_id: None,
+                publish_at: Some(now + chrono::Duration::hours(1)),
+                is_short: false,
+                related_video_id: None,
+                first_comment: None,
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            error_category: None,
+            idempotency_key: None,
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+        };
+
+        db.upsert_job(&mk_job("j_review", JobStatus::NeedsReview)).unwrap();
+        db.upsert_job(&mk_job("j_pub", JobStatus::Publishing)).unwrap();
+        db.upsert_job(&mk_job("j_fail", JobStatus::Failed)).unwrap();
+
+        // NeedsReview cannot be retried or rescheduled until explicitly resolved.
+        assert!(retry_job(&db, &cfg, "j_review").await.is_err());
+        assert!(
+            reschedule_job(&db, &cfg, "j_review", now + chrono::Duration::hours(3))
+                .await
+                .is_err()
+        );
+
+        // Actively Publishing job cannot be cancelled or deleted.
+        assert!(cancel_job(&db, &cfg, "j_pub").await.is_err());
+        assert!(delete_job(&db, &cfg, "j_pub").await.is_err());
+
+        // Rescheduling a Failed YouTube job clears embedded native publish_at.
+        let moved = reschedule_job(&db, &cfg, "j_fail", now + chrono::Duration::hours(4))
+            .await
+            .unwrap();
+        assert_eq!(moved.status, JobStatus::ScheduledQueue);
+        if let PlatformPayload::Youtube(ref yt) = moved.payload {
+            assert!(yt.publish_at.is_none());
+        } else {
+            panic!("expected youtube payload");
+        }
     }
 }

@@ -60,4 +60,5 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           KANALCAST_QUEUE_KEY: ${{ secrets.KANALCAST_QUEUE_KEY }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
         run: ./target/release/kanalcast run-queue --remote --require-encryption

@@ -16,6 +16,9 @@ concurrency:
 jobs:
   secret-scan:
     name: Secret Scan (Gitleaks)
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -82,7 +85,8 @@ jobs:
           root_pkg_v = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
           desktop_pkg_v = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
           tauri_v = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
-          api_ts_m = re.search(r"version:\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ts_text = pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8")
+          api_ts_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", api_ts_text) or re.search(r"version:\s*'([^']+)'", api_ts_text)
           api_ts_v = api_ts_m.group(1) if api_ts_m else "MISSING"
 
           versions = {
@@ -97,21 +101,32 @@ jobs:
 
           # 2. Ensure no sensitive local files are tracked by git.
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          forbidden_files = [
-              f for f in tracked
-              if f == ".env"
-              or f.endswith("/.env")
-              or f.endswith("secrets.local.json")
-              or f.endswith(".db")
-              or f.startswith(".agents/")
-              or f == "AGENTS.md"
-          ]
+          def is_forbidden_file(f: str) -> bool:
+              name = pathlib.PurePosixPath(f).name
+              lower = name.lower()
+              if lower == ".env.example":
+                  return False
+              if (
+                  lower == ".env"
+                  or lower.startswith(".env.")
+                  or lower == "secrets.local.json"
+                  or lower == "oauth_pending.json"
+                  or lower.endswith((".pem", ".key", ".p12", ".pfx", ".db", ".db-wal", ".db-shm", ".sqlite", ".sqlite3", ".sqlite-wal", ".sqlite-shm", ".bak", ".kcbkp", ".zip"))
+                  or f.startswith(".agents/")
+                  or f == "AGENTS.md"
+                  or f.startswith("stitch_")
+                  or "/stitch_" in f
+              ):
+                  return True
+              return False
+
+          forbidden_files = [f for f in tracked if is_forbidden_file(f)]
           if forbidden_files:
               errors.append(f"Forbidden local/secret files tracked in git: {forbidden_files}")
 
-          # 3. Ensure no hardcoded personal github.io callback URLs exist in source code.
+          # 3. Ensure no hardcoded personal github.io callback URLs exist in source/docs/site.
           grep = subprocess.run(
-              ["git", "grep", "-in", "github.io/kanalcast/callback", "--", "crates/", "apps/"],
+              ["git", "grep", "-in", "github.io/kanalcast/callback", "--", "crates/", "apps/", "docs/", "site/"],
               capture_output=True,
               text=True,
           )

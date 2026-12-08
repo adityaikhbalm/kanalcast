@@ -591,7 +591,7 @@ fn build_ass_core(
                                 (s, e)
                             };
 
-                        if !is_karaoke || chunk_len == 1 {
+                        if !is_karaoke {
                             let mapped = match remapper {
                                 Some(rm) => rm.map_span(chunk_start_raw, chunk_end_raw),
                                 None => Some((chunk_start_raw, chunk_end_raw)),
@@ -737,7 +737,7 @@ fn wrap_overlay_text(text: &str, max_chars: usize) -> String {
 }
 
 fn escape_ass_text(text: &str) -> String {
-    text.replace('\\', "\\\\")
+    text.replace('\\', "\\\u{200B}")
         .replace('{', "(")
         .replace('}', ")")
         .replace('\n', "\\N")
@@ -918,5 +918,21 @@ Penjelasan inti tengah
         assert!(used_words);
         assert!(ass.contains("WrapStyle: 0"));
         assert!(ass.contains("hebat!"));
+    }
+
+    #[test]
+    fn single_word_karaoke_and_backslash_escape_stay_valid() {
+        let srt = "1\n00:00:00,000 --> 00:00:02,000\nC:\\New\\nTest\n\n";
+        let opts = AssRenderOptions {
+            karaoke: true,
+            max_words: 1,
+            style_name: "cobalt".into(),
+            ..AssRenderOptions::default()
+        };
+        let (ass, _) = build_clip_ass(Some(srt), None, 0.0, 2.0, None, &opts);
+        // Single-word karaoke must still emit active word highlight override.
+        assert!(ass.contains("\\c&H00F6A45C\\fscx109\\fscy109"));
+        // Literal backslashes must not form ASS control sequences like \N or \n.
+        assert!(ass.contains("C:\\\u{200B}New\\\u{200B}nTest"));
     }
 }

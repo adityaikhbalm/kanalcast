@@ -8,7 +8,7 @@ pub use filters::{
     build_vertical_filter, build_vertical_filter_advanced, extract_silence_spans_from_rms,
     extract_top_audio_peaks, parse_silencedetect_log,
 };
-pub use qc::parse_auto_qc_stderr;
+pub use qc::{parse_auto_qc_stderr, parse_auto_qc_stderr_with_duration};
 pub use validation::{validate_for_platform, validate_for_platform_with_short};
 
 use filters::{parse_fraction, tail_lines};
@@ -16,6 +16,7 @@ use filters::{parse_fraction, tail_lines};
 use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
 use crate::models::{AudioPeak, EncoderCapabilities, FaceTrackResult, VideoProbe};
+use crate::process_guard::ChildKillGuard;
 use crate::tracker::{analyze_subject_trajectory_with_options, TrackOptions};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 fn has_ntfs_ads_colon(trimmed: &str) -> bool {
     let bytes = trimmed.as_bytes();
@@ -40,6 +41,46 @@ fn has_ntfs_ads_colon(trimmed: &str) -> bool {
     false
 }
 
+fn is_windows_reserved_device_name(path: &Path) -> bool {
+    for comp in path.components() {
+        let std::path::Component::Normal(part) = comp else {
+            continue;
+        };
+        let raw = part.to_string_lossy();
+        let trimmed = raw.trim_end_matches([' ', '.']);
+        let stem = trimmed.split('.').next().unwrap_or(trimmed);
+        let upper = stem.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn reject_unsafe_media_path(path: &Path, label: &str) -> Result<()> {
     let s = path.to_string_lossy();
     let trimmed = s.trim();
@@ -48,6 +89,7 @@ pub(super) fn reject_unsafe_media_path(path: &Path, label: &str) -> Result<()> {
         || trimmed.starts_with('-')
         || normalized.starts_with(r"\\")
         || has_ntfs_ads_colon(trimmed)
+        || is_windows_reserved_device_name(path)
         || path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -140,8 +182,25 @@ impl Drop for TempFileGuard {
 /// Single-pass audio analysis result: top energy peaks and adaptive silence spans `(start_sec, end_sec)`.
 pub type AudioEnvelope = (Vec<AudioPeak>, Vec<(f64, f64)>);
 
-static ENCODER_CACHE: OnceLock<Mutex<HashMap<String, EncoderCapabilities>>> = OnceLock::new();
-static FFMPEG_VERSION_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BinaryCacheKey {
+    bin: String,
+    size_bytes: u64,
+    modified: Option<SystemTime>,
+}
+
+fn binary_cache_key(bin: &str) -> BinaryCacheKey {
+    let meta = std::fs::metadata(bin).ok();
+    BinaryCacheKey {
+        bin: bin.to_string(),
+        size_bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+        modified: meta.and_then(|m| m.modified().ok()),
+    }
+}
+
+static ENCODER_CACHE: OnceLock<Mutex<HashMap<BinaryCacheKey, EncoderCapabilities>>> =
+    OnceLock::new();
+static FFMPEG_VERSION_CACHE: OnceLock<Mutex<HashMap<BinaryCacheKey, String>>> = OnceLock::new();
 
 #[derive(Clone, PartialEq, Eq)]
 struct ProbeCacheKey {
@@ -172,9 +231,10 @@ impl MediaEngine {
     }
 
     pub fn check_ffmpeg(&self) -> Result<String> {
+        let key = binary_cache_key(&self.ffmpeg_bin);
         let cache = FFMPEG_VERSION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
-            if let Some(hit) = guard.get(&self.ffmpeg_bin) {
+            if let Some(hit) = guard.get(&key) {
                 return Ok(hit.clone());
             }
         }
@@ -198,17 +258,21 @@ impl MediaEngine {
             .unwrap_or("ffmpeg")
             .to_string();
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(self.ffmpeg_bin.clone(), first_line.clone());
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, first_line.clone());
         }
         Ok(first_line)
     }
 
     /// Probes which GPU hardware H.264 encoders (`nvenc`, `qsv`, `amf`) actually initialize on
-    /// this machine by running a tiny 50 ms smoke test, cached per FFmpeg binary path.
+    /// this machine by running a tiny 50 ms smoke test, cached per FFmpeg binary path + metadata.
     pub fn detect_encoders(&self) -> EncoderCapabilities {
+        let key = binary_cache_key(&self.ffmpeg_bin);
         let cache = ENCODER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock() {
-            if let Some(hit) = guard.get(&self.ffmpeg_bin) {
+            if let Some(hit) = guard.get(&key) {
                 return hit.clone();
             }
         }
@@ -234,13 +298,16 @@ impl MediaEngine {
         };
 
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(self.ffmpeg_bin.clone(), caps.clone());
+            if guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(key, caps.clone());
         }
         caps
     }
 
     fn smoke_test_encoder(&self, codec: &str) -> bool {
-        new_command(&self.ffmpeg_bin)
+        let Ok(spawned) = new_command(&self.ffmpeg_bin)
             .args([
                 "-v",
                 "error",
@@ -256,8 +323,18 @@ impl MediaEngine {
                 "null",
                 "-",
             ])
-            .output()
-            .map(|o| o.status.success())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        let guard = ChildKillGuard::new(spawned);
+        guard
+            .wait_with_timeout(Duration::from_secs(5))
+            .ok()
+            .flatten()
+            .map(|s| s.success())
             .unwrap_or(false)
     }
 
@@ -395,25 +472,29 @@ impl MediaEngine {
     /// 1-second vocal energy peaks and adaptive acoustic pause spans `(start_sec, end_sec)` in one pass.
     pub fn analyze_audio_envelope(&self, video_path: &Path) -> Result<AudioEnvelope> {
         validate_local_video_path(video_path)?;
-        let mut child = new_command(&self.ffmpeg_bin)
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-t",
-                "7200",
-                "-i",
-            ])
-            .arg(video_path)
-            .args(["-vn", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| KanalCastError::Media(format!("Audio envelope scan failed to start: {e}")))?;
+        let mut child = ChildKillGuard::new(
+            new_command(&self.ffmpeg_bin)
+                .args([
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-t",
+                    "7200",
+                    "-i",
+                ])
+                .arg(video_path)
+                .args(["-vn", "-ac", "1", "-ar", "4000", "-f", "s16le", "-"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| {
+                    KanalCastError::Media(format!("Audio envelope scan failed to start: {e}"))
+                })?,
+        );
 
-        let Some(stdout) = child.stdout.take() else {
-            let _ = child.wait();
+        let Some(stdout) = child.as_mut().and_then(|c| c.stdout.take()) else {
+            child.kill_and_wait();
             return Ok((Vec::new(), Vec::new()));
         };
 
@@ -436,7 +517,9 @@ impl MediaEngine {
             }
         };
 
-        loop {
+        // Cap at 2 hours * 20 frames/sec = 144_000 frames (~1.1 MiB) so malformed streams cannot OOM.
+        const MAX_ENVELOPE_FRAMES: usize = 144_000;
+        while frame_dbs.len() < MAX_ENVELOPE_FRAMES {
             let mut filled = 0usize;
             while filled < buf.len() {
                 match reader.read(&mut buf[filled..]) {
@@ -470,6 +553,8 @@ impl MediaEngine {
         if sec_samples >= 200 {
             windows_db.push((sec_idx as f64 + 0.5, rms_to_db(sec_sum_sq, sec_samples)));
         }
+        // Drop pipe reader before waiting so FFmpeg cannot deadlock on a full stdout buffer.
+        drop(reader);
         let _ = child.wait();
 
         let peaks = extract_top_audio_peaks(&windows_db, 10, 22.0);
@@ -521,41 +606,45 @@ impl MediaEngine {
         let db = threshold_db.clamp(-55.0, -18.0);
         let min_d = min_silence_sec.clamp(0.25, 2.5);
 
-        let mut child = new_command(&self.ffmpeg_bin)
-            .args([
-                "-v",
-                "info",
-                "-protocol_whitelist",
-                "file",
-                "-ss",
-                &format!("{:.3}", start_sec.max(0.0)),
-                "-t",
-                &format!("{:.3}", dur),
-                "-i",
-            ])
-            .arg(video_path)
-            .args([
-                "-vn",
-                "-af",
-                &format!("silencedetect=noise={db:.1}dB:d={min_d:.2}"),
-                "-f",
-                "null",
-                "-",
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| KanalCastError::Media(format!("FFmpeg silencedetect failed: {e}")))?;
+        let mut child = ChildKillGuard::new(
+            new_command(&self.ffmpeg_bin)
+                .args([
+                    "-v",
+                    "info",
+                    "-protocol_whitelist",
+                    "file",
+                    "-ss",
+                    &format!("{:.3}", start_sec.max(0.0)),
+                    "-t",
+                    &format!("{:.3}", dur),
+                    "-i",
+                ])
+                .arg(video_path)
+                .args([
+                    "-vn",
+                    "-af",
+                    &format!("silencedetect=noise={db:.1}dB:d={min_d:.2}"),
+                    "-f",
+                    "null",
+                    "-",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| KanalCastError::Media(format!("FFmpeg silencedetect failed: {e}")))?,
+        );
 
         let mut silence_lines = String::new();
-        if let Some(stderr) = child.stderr.take() {
+        const MAX_SILENCE_LOG_BYTES: usize = 256 * 1024;
+        if let Some(stderr) = child.as_mut().and_then(|c| c.stderr.take()) {
             for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
                 if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    child.kill_and_wait();
                     return Err(KanalCastError::Validation("Render cancelled by user.".into()));
                 }
-                if line.contains("silence_start:") || line.contains("silence_end:") {
+                if (line.contains("silence_start:") || line.contains("silence_end:"))
+                    && silence_lines.len() + line.len() < MAX_SILENCE_LOG_BYTES
+                {
                     silence_lines.push_str(&line);
                     silence_lines.push('\n');
                 }

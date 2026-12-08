@@ -45,6 +45,8 @@ import type {
   WhisperStatus,
 } from './types';
 
+export const APP_VERSION = '0.4.0';
+
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -439,7 +441,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.4.0',
+    version: APP_VERSION,
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {

@@ -12,7 +12,9 @@ pub struct DbState(pub Arc<Database>);
 
 pub struct ServicesState(pub Arc<CoreServices<LocalCorePorts>>);
 
-pub struct RenderCancelState(pub Arc<AtomicBool>);
+pub struct RenderCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
+
+pub struct AutoQcCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
 
 pub struct OAuthCancelState(pub Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
 

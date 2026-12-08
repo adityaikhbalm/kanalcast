@@ -24,7 +24,7 @@ This guide walks through setting up official developer credentials for **YouTube
    - Authorized redirect URI: `http://127.0.0.1:8765/callback/youtube`
 5. Save `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET` in KanalCast **Settings -> Accounts & OAuth**, then click **Sign in with YouTube** right inside the Settings GUI (or run `kanalcast auth youtube` in CLI). Your browser opens automatically and stores the refresh token securely.
 
-> **YouTube Compliance Audit Note:** New Google Cloud projects created after July 2020 lock API-uploaded videos to **`private`** until passing the [YouTube API Services Compliance Audit](https://support.google.com/youtube/contact/yt_api_form) (typically 2-4 weeks). Keep `youtube_audit_locked_private = true` in Settings while waiting: KanalCast still uploads your video, title, chapters, tags, thumbnail, `.srt` captions, and playlist automatically so you only click **Schedule / Public** once in YouTube Studio. Once approved, uncheck the toggle for full native `publishAt` publishing.
+> **YouTube Compliance Audit Note:** New Google Cloud projects created after July 2020 lock API-uploaded videos to **`private`** until passing the [YouTube API Services Compliance Audit](https://support.google.com/youtube/contact/yt_api_form) (typically 2-4 weeks). `youtube_audit_locked_private` defaults to `false`; if your project has not passed audit yet, enable it in Settings (and set `YOUTUBE_AUDIT_LOCKED_PRIVATE=true` in GitHub Repository Variables if using CI cron): KanalCast still uploads your video, title, chapters, tags, thumbnail, `.srt` captions, and playlist automatically so you only click **Schedule / Public** once in YouTube Studio. Once approved, disable the toggle for full native `publishAt` publishing.
 
 ---
 
@@ -70,6 +70,7 @@ Posting to Instagram via Graph API does **not** cross-post to Threads. Meta expo
    kanalcast auth tiktok --redirect-uri https://your-domain/callback --code "<FULL_REDIRECT_URL>"
    ```
 5. **Audit note:** Keep `TIKTOK_POST_MODE=UPLOAD` until your TikTok app passes audit (videos land safely in your TikTok mobile Inbox Draft for 1-tap publish). Once audited, switch to `DIRECT_POST`.
+6. **GitHub Actions refresh-token note:** Because GitHub Actions runners are stateless and read `TIKTOK_REFRESH_TOKEN` from Repository Secrets, if TikTok rotates your refresh token during a CI run, update `TIKTOK_REFRESH_TOKEN` in GitHub Secrets with the newly issued token (KanalCast logs a redacted warning whenever rotation occurs in CI env-override mode).
 
 ---
 
@@ -111,12 +112,18 @@ gh secret set R2_ACCESS_KEY_ID
 gh secret set R2_SECRET_ACCESS_KEY
 gh secret set KANALCAST_QUEUE_KEY
 
+# Optional failure alert webhook (Discord, Slack, or Telegram Bot API with ?chat_id=<ID>):
+# gh secret set ALERT_WEBHOOK_URL
+
 # Non-secret repository variables:
 gh variable set R2_ACCOUNT_ID --body "<your-r2-account-id>"
 gh variable set R2_BUCKET --body "kanalcast-staging"
 gh variable set META_PAGE_ID --body "<your-fb-page-id>"
 gh variable set META_IG_USER_ID --body "<your-ig-user-id>"
 gh variable set THREADS_USER_ID --body "<your-threads-user-id>"
+gh variable set KANALCAST_TIMEZONE --body "Asia/Jakarta"
+gh variable set YOUTUBE_AUDIT_LOCKED_PRIVATE --body "true"   # set to "false" after YouTube audit approval
+gh variable set TIKTOK_POST_MODE --body "UPLOAD"              # set to "DIRECT_POST" after TikTok audit approval
 gh variable set ENABLE_AUTO_PUBLISH --body "true"
 gh variable set ENABLE_ANALYTICS_SYNC --body "true"
 ```
@@ -134,13 +141,13 @@ KanalCast works fully offline with its deterministic local SEO engine. In **Sett
 
 ### Text AI & SEO Assistant
 1. Choose your **AI Provider** (`Gemini`, `OpenAI`, `Anthropic`, or `OpenAI-Compatible`) and optionally click a 1-click preset (`OpenRouter`, `Groq`, `DeepSeek`, `Ollama`, or `LM Studio`).
-2. Save `LLM_API_KEY` directly inside the card (not sent to `http://localhost` / `http://127.0.0.1` endpoints).
+2. Save your provider-specific API key directly inside the card (`LLM_API_KEY_GEMINI`, `LLM_API_KEY_OPENAI`, `LLM_API_KEY_ANTHROPIC`, or `LLM_API_KEY_COMPATIBLE`, with legacy `LLM_API_KEY` fallback; never sent to `http://localhost` / `http://127.0.0.1` endpoints).
 3. Click **Load Models** to auto-fetch live model IDs from your provider's `/models` endpoint (or type any custom model ID manually), then verify with **Test AI Connection** (or `kanalcast test-ai` / `kanalcast models`).
 
 ### Whisper Audio-to-`.SRT` (Offline 1-Click or Online API)
 - **Offline Local (`whisper.cpp`, Free Forever):** Choose a multilingual model size (`large-v3-turbo-q5_0` ~547 MB recommended for Indonesian + ~99 languages, `small-q5_1` ~190 MB, or `base` ~142 MB) and click **Download Engine & Model** (or run `kanalcast whisper download --model large-v3-turbo-q5_0`). Every binary and model is verified against pinned SHA-256 checksums before installation and stored outside git in `%APPDATA%\kanalcast\whisper\`.
 - **Online API (Groq / OpenAI / Custom):** Switch Whisper mode to **Online API**, click the **Groq** (`whisper-large-v3-turbo`) or **OpenAI** (`whisper-1`) preset, and save `WHISPER_API_KEY` (automatically falls back to `LLM_API_KEY` only when sharing the same endpoint).
-- **Audio-First Studio Flow:** When an MP4 has no `.TXT` script attached, clicking **Enhance with AI** automatically runs Whisper once if ready (or shows a non-intrusive choice banner to download Offline Whisper, attach a `.TXT` script, or configure Online Whisper). Attaching a `.TXT` script skips Whisper automatically.
+- **Audio-First Studio Flow:** When an MP4 has no `.TXT` script attached, clicking **Enhance with AI** automatically runs Whisper once if ready (or shows a non-intrusive choice banner to download Offline Whisper, attach a `.TXT` script, or configure Online Whisper). You can also enable `auto_whisper_on_import` in **Settings -> AI & Whisper** to transcribe newly imported MP4 projects automatically. Attaching a `.TXT` script skips Whisper automatically.
 
 ---
 

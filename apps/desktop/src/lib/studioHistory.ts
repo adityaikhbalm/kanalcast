@@ -1,4 +1,4 @@
-import type { ClipPreset, MontageSegment, VerticalCropMode } from './types';
+import type { ClipPreset, MontagePlan, MontageSegment, VerticalCropMode } from './types';
 
 export interface StudioEditSnapshot {
   clipStart: number;
@@ -7,6 +7,10 @@ export interface StudioEditSnapshot {
   clipCropMode: VerticalCropMode;
   montageSegments: MontageSegment[];
   recommendedClips: ClipPreset[];
+  montagePlans?: MontagePlan[];
+  selectedMontageId?: string | null;
+  selectedPresetId?: string | null;
+  montageTransition?: 'cut' | 'crossfade';
 }
 
 export interface StudioHistoryStack {
@@ -33,23 +37,37 @@ export function cloneStudioSnapshot(snap: StudioEditSnapshot): StudioEditSnapsho
     clipCropMode: snap.clipCropMode,
     montageSegments: snap.montageSegments.map((s) => ({ ...s })),
     recommendedClips: snap.recommendedClips.map((c) => ({ ...c })),
+    montagePlans: (snap.montagePlans ?? []).map((p) => ({
+      ...p,
+      segments: p.segments.map((s) => ({ ...s })),
+    })),
+    selectedMontageId: snap.selectedMontageId ?? null,
+    selectedPresetId: snap.selectedPresetId ?? null,
+    montageTransition: snap.montageTransition ?? 'cut',
   };
 }
 
 function snapshotsEqual(a: StudioEditSnapshot, b: StudioEditSnapshot): boolean {
+  const aPlans = a.montagePlans ?? [];
+  const bPlans = b.montagePlans ?? [];
   if (
     Math.abs(a.clipStart - b.clipStart) > 0.001 ||
     Math.abs(a.clipEnd - b.clipEnd) > 0.001 ||
     Math.abs(a.clipPanX - b.clipPanX) > 0.001 ||
     a.clipCropMode !== b.clipCropMode ||
     a.montageSegments.length !== b.montageSegments.length ||
-    a.recommendedClips.length !== b.recommendedClips.length
+    a.recommendedClips.length !== b.recommendedClips.length ||
+    aPlans.length !== bPlans.length ||
+    (a.selectedMontageId ?? null) !== (b.selectedMontageId ?? null) ||
+    (a.selectedPresetId ?? null) !== (b.selectedPresetId ?? null) ||
+    (a.montageTransition ?? 'cut') !== (b.montageTransition ?? 'cut')
   ) {
     return false;
   }
   return (
     JSON.stringify(a.montageSegments) === JSON.stringify(b.montageSegments) &&
-    JSON.stringify(a.recommendedClips) === JSON.stringify(b.recommendedClips)
+    JSON.stringify(a.recommendedClips) === JSON.stringify(b.recommendedClips) &&
+    JSON.stringify(aPlans) === JSON.stringify(bPlans)
   );
 }
 

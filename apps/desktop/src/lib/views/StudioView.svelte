@@ -331,6 +331,10 @@
   let runningPreflight = $state(false);
   let autoQcReport = $state.raw<AutoQcReport | null>(null);
   let runningAutoQc = $state(false);
+  let clipRangeVersion = 0;
+  let faceTrackSeq = 0;
+  let titleLintSeq = 0;
+  let titleLintTimer: ReturnType<typeof setTimeout> | null = null;
 
   // Phase 1E: Undo/Redo history stack for clip/framing/montage edits
   let historyStack = $state.raw(createStudioHistory());
@@ -345,6 +349,10 @@
       clipCropMode,
       montageSegments,
       recommendedClips: project?.recommended_clips ?? [],
+      montagePlans,
+      selectedMontageId,
+      selectedPresetId,
+      montageTransition,
     };
   }
 
@@ -359,11 +367,31 @@
     clipPanX = snap.clipPanX;
     clipCropMode = snap.clipCropMode;
     montageSegments = snap.montageSegments;
+    montagePlans = snap.montagePlans ?? montagePlans;
+    selectedMontageId = snap.selectedMontageId ?? null;
+    selectedPresetId = snap.selectedPresetId ?? null;
+    montageTransition = snap.montageTransition ?? 'cut';
     if (project) {
       project = { ...project, recommended_clips: snap.recommendedClips };
     }
+    clipRangeVersion += 1;
     trackKeyframes = [];
     manualFocusCount = 0;
+  }
+
+  function handleRangeChange(s: number, e: number) {
+    const maxDur = Math.max(1, project?.probe?.duration_sec ?? Math.max(60, e));
+    const clampedStart = Math.round(Math.max(0, Math.min(s, Math.max(0, maxDur - 0.5))) * 10) / 10;
+    const clampedEnd = Math.round(Math.min(maxDur, Math.max(clampedStart + 0.5, e)) * 10) / 10;
+    recordHistoryBeforeEdit();
+    clipStart = clampedStart;
+    clipEnd = clampedEnd;
+    clipRangeVersion += 1;
+    trackKeyframes = [];
+    manualFocusCount = 0;
+    if (autoTrackFace && isTauriRuntime()) {
+      scheduleRetrackPreview();
+    }
   }
 
   function handleUndo() {
@@ -382,6 +410,9 @@
 
   function handleStudioKeydown(e: KeyboardEvent) {
     if (!isActive || !project) return;
+    if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]') !== null) {
+      return;
+    }
     const target = e.target as HTMLElement | null;
     const tag = target?.tagName;
     if (
@@ -434,13 +465,13 @@
     } else if (lower === 'i') {
       e.preventDefault();
       const t = videoPreviewRef?.getCurrentTime() ?? clipStart;
-      recordHistoryBeforeEdit();
-      clipStart = Math.max(0, Math.min(t, Math.max(0, clipEnd - 0.5)));
+      const nextStart = Math.max(0, Math.min(t, Math.max(0, clipEnd - 0.5)));
+      handleRangeChange(nextStart, clipEnd);
     } else if (lower === 'o') {
       e.preventDefault();
       const t = videoPreviewRef?.getCurrentTime() ?? clipEnd;
-      recordHistoryBeforeEdit();
-      clipEnd = Math.min(maxDur, Math.max(clipStart + 0.5, t));
+      const nextEnd = Math.min(maxDur, Math.max(clipStart + 0.5, t));
+      handleRangeChange(clipStart, nextEnd);
     }
   }
 
@@ -637,6 +668,7 @@
       th_attach_video: thAttachVideo,
       th_topic_tag: thTopicTag,
       th_reply_control: thReplyControl,
+      th_is_made_with_ai: thIsMadeWithAi,
     };
   }
 
@@ -737,6 +769,39 @@
   let activeMediaInfo = $derived(resolvedMediaForTarget(activeTarget));
   let activeVideoPath = $derived(activeMediaInfo.path);
   let ytThumbPreviewUrl = $derived(mediaUrlFromPath(ytThumbPath.trim() || null));
+
+  // Clear stale Preflight & Auto-QC reports whenever target, media, schedule, or copy changes.
+  $effect(() => {
+    void project?.id;
+    void activeTarget;
+    void activeVideoPath;
+    void scheduleLocal;
+    void ytTitle;
+    void ytDescription;
+    void ytTagsText;
+    void ytThumbPath;
+    void ytSrtPath;
+    void ytPrivacy;
+    void shortsTitle;
+    void shortsDescription;
+    void shortsTagsText;
+    void igCaption;
+    void ttCaption;
+    void fbTitle;
+    void fbCaption;
+    void fbAsReel;
+    void thText;
+    void thAttachVideo;
+    void thTopicTag;
+    void thReplyControl;
+    void thIsMadeWithAi;
+    preflightReport = null;
+  });
+
+  $effect(() => {
+    void activeVideoPath;
+    autoQcReport = null;
+  });
 
   let activeVerticalCaption = $derived.by(() => {
     if (activeTarget === 'youtube_shorts') return shortsTitle || shortsDescription;
@@ -941,10 +1006,15 @@
       thAttachVideo = Boolean(snap.th_attach_video);
       thTopicTag = snap.th_topic_tag ?? '';
       thReplyControl = snap.th_reply_control ?? 'everyone';
+      thIsMadeWithAi = Boolean(snap.th_is_made_with_ai);
 
       subtitleEditorOpen = false;
       videoWarnings = [];
       specsCheckedClean = false;
+      preflightReport = null;
+      autoQcReport = null;
+      historyStack = createStudioHistory();
+      clipRangeVersion += 1;
       dismissedWhisperPrompt = narrationSource !== 'none';
 
       const freshPayload = buildWorkspacePayload(false);
@@ -1032,6 +1102,7 @@
     if (copiedTimer) clearTimeout(copiedTimer);
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
     if (retrackTimer) clearTimeout(retrackTimer);
+    if (titleLintTimer) clearTimeout(titleLintTimer);
   });
 
   async function authorizeMediaPreview(path?: string | null) {
@@ -1077,13 +1148,23 @@
       ytSrtPath = '';
       ytPlaylistId = '';
       ytFirstComment = '';
+      shortsRelatedVideoId = '';
       shortsFirstComment = '';
       igFirstComment = '';
+      fbAsReel = true;
       fbFirstComment = '';
+      thAttachVideo = false;
+      thTopicTag = '';
+      thReplyControl = 'everyone';
+      thIsMadeWithAi = false;
       appliedSlotNotice = null;
       activeSchedPreset = null;
       videoWarnings = [];
       specsCheckedClean = false;
+      preflightReport = null;
+      autoQcReport = null;
+      historyStack = createStudioHistory();
+      clipRangeVersion += 1;
       dismissedWhisperPrompt = false;
       aiEnhanced = false;
 
@@ -1487,8 +1568,14 @@
     }, 450);
   }
 
-  function handleCropChange(mode: VerticalCropMode, offset: number) {
+  function handlePanStart() {
     recordHistoryBeforeEdit();
+  }
+
+  function handleCropChange(mode: VerticalCropMode, offset: number, recordHistory = true) {
+    if (recordHistory) {
+      recordHistoryBeforeEdit();
+    }
     clipCropMode = mode;
     clipPanX = offset;
     if (mode !== 'crop' && autoTrackFace) {
@@ -1604,6 +1691,9 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetProjectId = project?.id ?? null;
+    const reqRangeVersion = clipRangeVersion;
+    const reqSeq = ++faceTrackSeq;
     trackingBusy = true;
     manualFocusCount = 0;
     toast = null;
@@ -1615,6 +1705,14 @@
         visionSubjectMode,
         visionModelTier,
       );
+      if (
+        !studioMounted ||
+        (project?.id ?? null) !== targetProjectId ||
+        clipRangeVersion !== reqRangeVersion ||
+        reqSeq !== faceTrackSeq
+      ) {
+        return;
+      }
       trackKeyframes = res.keyframes;
       trackEngineUsed = res.engine_used ?? null;
       const engNote = res.engine_used ? ` [${res.engine_used}]` : '';
@@ -1623,9 +1721,13 @@
         text: `${i18n.t.studio.trackReadyMsg} ${res.keyframes.length} keyframe (${res.face_frames}/${res.frames_analyzed} frame)${engNote}.`,
       };
     } catch (err) {
-      toast = { kind: 'err', text: String(err) };
+      if (studioMounted && (project?.id ?? null) === targetProjectId && reqSeq === faceTrackSeq) {
+        toast = { kind: 'err', text: String(err) };
+      }
     } finally {
-      trackingBusy = false;
+      if (reqSeq === faceTrackSeq) {
+        trackingBusy = false;
+      }
     }
   }
 
@@ -1690,6 +1792,7 @@
 
   function addCurrentRangeToMontage() {
     if (clipEnd <= clipStart + 0.5) return;
+    recordHistoryBeforeEdit();
     const nextSeg: MontageSegment = {
       start_sec: Math.round(clipStart * 10) / 10,
       end_sec: Math.round(clipEnd * 10) / 10,
@@ -1718,6 +1821,7 @@
   }
 
   function moveMontageSegment(index: number, delta: number) {
+    recordHistoryBeforeEdit();
     const nextSegs = mutateMontageSegments(
       montageSegments,
       delta < 0 ? { type: 'moveUp', index } : { type: 'moveDown', index },
@@ -1732,6 +1836,7 @@
   }
 
   function removeMontageSegment(index: number) {
+    recordHistoryBeforeEdit();
     const nextSegs = mutateMontageSegments(montageSegments, { type: 'remove', index });
     montageSegments = nextSegs;
     montagePlans = syncMontagePlanSegments(
@@ -1743,6 +1848,7 @@
   }
 
   function updateMontageSegment(index: number, patch: Partial<MontageSegment>) {
+    recordHistoryBeforeEdit();
     const nextSegs = mutateMontageSegments(montageSegments, { type: 'update', index, patch });
     montageSegments = nextSegs;
     montagePlans = syncMontagePlanSegments(
@@ -1754,6 +1860,7 @@
   }
 
   function handleMontageTransitionChange(nextTransition: 'cut' | 'crossfade') {
+    recordHistoryBeforeEdit();
     montageTransition = nextTransition;
     montagePlans = syncMontagePlanSegments(
       montagePlans,
@@ -1764,6 +1871,7 @@
   }
 
   function createManualMontage() {
+    recordHistoryBeforeEdit();
     const initialSegs: MontageSegment[] =
       clipEnd > clipStart + 0.5
         ? [
@@ -1789,6 +1897,7 @@
     id: string,
     patch: { label?: string; reason?: string; transition?: 'cut' | 'crossfade' },
   ) {
+    recordHistoryBeforeEdit();
     montagePlans = updateMontagePlanMeta(montagePlans, id, patch);
   }
 
@@ -1804,6 +1913,7 @@
       defaultLabel,
     );
     if (!res.created) return;
+    recordHistoryBeforeEdit();
     project = { ...project, recommended_clips: res.clips };
     void selectPreset(res.created, false);
     toast = { kind: 'ok', text: `${i18n.t.studio.manualClipCreatedMsg} ${res.created.label}` };
@@ -1823,6 +1933,7 @@
     const maxDur = project.probe?.duration_sec ?? Math.max(30, patch.end_sec ?? clipEnd);
     const res = updateClipPreset(project.recommended_clips, id, patch, maxDur);
     if (!res.updated) return;
+    recordHistoryBeforeEdit();
     project = { ...project, recommended_clips: res.clips };
     if (selectedPresetId === id) {
       void selectPreset(res.updated, false);
@@ -1841,6 +1952,7 @@
   function deleteMontagePlan(id: string) {
     const res = removeMontagePlan(montagePlans, id, selectedMontageId);
     if (!res.removed) return;
+    recordHistoryBeforeEdit();
     dismissedMontages = [
       ...dismissedMontages,
       {
@@ -1864,6 +1976,7 @@
   }
 
   function clearAllMontagePlans() {
+    recordHistoryBeforeEdit();
     dismissedMontages = [];
     montagePlans = [];
     selectedMontageId = null;
@@ -1875,6 +1988,7 @@
     if (!project) return;
     const res = removeClipPreset(project.recommended_clips, id, selectedPresetId);
     if (!res.removed) return;
+    recordHistoryBeforeEdit();
     dismissedClipRanges = [
       ...dismissedClipRanges,
       {
@@ -1895,6 +2009,7 @@
 
   function clearAllRecommendedClips() {
     if (!project) return;
+    recordHistoryBeforeEdit();
     dismissedClipRanges = [];
     selectedPresetId = null;
     project = { ...project, recommended_clips: [] };
@@ -2193,6 +2308,7 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetProjectId = project?.id ?? null;
     busyAction = 'thumb';
     busyMessage = i18n.t.studio.busyThumb;
     toast = null;
@@ -2200,10 +2316,15 @@
       const stamp = Math.max(0, Math.floor(timestampSec));
       const outPath = `${project?.root_dir || '.'}/kanalcast_exports/thumb_${stamp}s.jpg`;
       const saved = await api.captureThumbnail(src, outPath, timestampSec);
+      if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
+      await authorizeMediaPreview(saved);
+      if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
       ytThumbPath = saved;
       toast = { kind: 'ok', text: `${i18n.t.studio.thumbCapturedMsg} ${saved}` };
     } catch (err) {
-      toast = { kind: 'err', text: String(err) };
+      if (studioMounted && (project?.id ?? null) === targetProjectId) {
+        toast = { kind: 'err', text: String(err) };
+      }
     } finally {
       busyAction = null;
       busyMessage = null;
@@ -2398,13 +2519,28 @@
     thText = trimmed ? `${trimmed}\n---\n` : '\n---\n';
   }
 
-  async function runTitleLint() {
-    if (!ytTitle.trim() || !isTauriRuntime()) return;
-    try {
-      titleAudit = await api.lintTitle(ytTitle);
-    } catch {
-      // ignore transient lint error
+  function runTitleLint() {
+    if (titleLintTimer) {
+      clearTimeout(titleLintTimer);
+      titleLintTimer = null;
     }
+    const candidate = ytTitle.trim();
+    if (!candidate || !isTauriRuntime()) return;
+    const seq = ++titleLintSeq;
+    const targetProjectId = project?.id ?? null;
+    titleLintTimer = setTimeout(() => {
+      titleLintTimer = null;
+      void api
+        .lintTitle(candidate)
+        .then((score) => {
+          if (studioMounted && seq === titleLintSeq && (project?.id ?? null) === targetProjectId) {
+            titleAudit = score;
+          }
+        })
+        .catch(() => {
+          // ignore transient lint error
+        });
+    }, 250);
   }
 
   async function runAiEnhance() {
@@ -2573,12 +2709,14 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetProjectId = project?.id ?? null;
     busyAction = 'render';
     busyMessage = i18n.t.studio.busyRender;
     renderProgress = null;
     toast = null;
     try {
       const srtPath = await prepareSrtForClip();
+      if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
       const sSec = presetOverride.start_sec ?? clipStart;
       const eSec = presetOverride.end_sec ?? clipEnd;
       const isMontage = Boolean(
@@ -2589,6 +2727,7 @@
         : `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(sSec)}_${Math.floor(eSec)}.mp4`;
       const preset = buildClipPresetPayload(presetOverride, srtPath);
       const res = await api.renderClip(src, outPath, preset, srtPath);
+      if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
       registerRenderedClip(res);
       previewStageMode = 'clip';
       const extraNotes: string[] = [];
@@ -2602,7 +2741,9 @@
         text: `${i18n.t.studio.clipReady} (${res.width}x${res.height}, ${res.duration_sec.toFixed(1)}s, ${(res.size_bytes / 1048576).toFixed(1)} MB)${suffix}.`,
       };
     } catch (err) {
-      toast = { kind: 'err', text: String(err) };
+      if (studioMounted && (project?.id ?? null) === targetProjectId) {
+        toast = { kind: 'err', text: String(err) };
+      }
     } finally {
       busyAction = null;
       busyMessage = null;
@@ -2637,6 +2778,7 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetProjectId = project?.id ?? null;
     cancelBatchRenderRequested = false;
     busyAction = 'render_batch';
     busyMessage = i18n.t.studio.renderingAllClips;
@@ -2645,16 +2787,21 @@
     let okCount = 0;
     try {
       const srtPath = await prepareSrtForClip();
+      if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
       for (let idx = 0; idx < list.length; idx += 1) {
-        if (cancelBatchRenderRequested) break;
+        if (cancelBatchRenderRequested || !studioMounted || (project?.id ?? null) !== targetProjectId) {
+          break;
+        }
         const presetItem = list[idx];
         busyMessage = `${i18n.t.studio.renderingAllClips} (${idx + 1}/${list.length})`;
         const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_${idx + 1}_${Math.floor(presetItem.start_sec)}_${Math.floor(presetItem.end_sec)}.mp4`;
         const built = buildClipPresetPayload(presetItem, srtPath);
         const res = await api.renderClip(src, outPath, built, srtPath);
+        if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
         registerRenderedClip(res);
         okCount += 1;
       }
+      if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
       if (okCount > 0) {
         previewStageMode = 'clip';
       }
@@ -2668,9 +2815,11 @@
             text: `${i18n.t.studio.clipReady}: ${okCount}/${list.length} ${i18n.t.studio.clipsWord}.`,
           };
     } catch (err) {
-      toast = cancelBatchRenderRequested
-        ? { kind: 'err', text: i18n.t.studio.renderCancelledMsg }
-        : { kind: 'err', text: String(err) };
+      if (studioMounted && (project?.id ?? null) === targetProjectId) {
+        toast = cancelBatchRenderRequested
+          ? { kind: 'err', text: i18n.t.studio.renderCancelledMsg }
+          : { kind: 'err', text: String(err) };
+      }
     } finally {
       cancelBatchRenderRequested = false;
       busyAction = null;
@@ -3415,17 +3564,9 @@
               {audioPeaks}
               {trackingBusy}
               {manualFocusCount}
-              onRangeChange={(s, e) => {
-                recordHistoryBeforeEdit();
-                clipStart = s;
-                clipEnd = e;
-                trackKeyframes = [];
-                manualFocusCount = 0;
-                if (autoTrackFace && isTauriRuntime()) {
-                  scheduleRetrackPreview();
-                }
-              }}
+              onRangeChange={handleRangeChange}
               onCropChange={handleCropChange}
+              onPanStart={handlePanStart}
               onToggleAutoTrack={handleToggleAutoTrack}
               onAnalyzeTrack={runFaceTrackPreview}
               onManualFocusClick={handleManualFocusClick}
@@ -3580,13 +3721,13 @@
               {project}
               {clipCropMode}
               {clipPanX}
-              bind:clipStart
-              bind:clipEnd
+              {clipStart}
+              {clipEnd}
               {autoTrackFace}
-              bind:trackKeyframes
+              {trackKeyframes}
               {trackEngineUsed}
               {trackingBusy}
-              bind:manualFocusCount
+              {manualFocusCount}
               {visionStatus}
               {visionSubjectMode}
               {visionModelTier}
@@ -3598,6 +3739,8 @@
               {confirmDeleteVisionModel}
               {deletingVisionModel}
               onCropChange={handleCropChange}
+              onPanStart={handlePanStart}
+              onRangeChange={handleRangeChange}
               onScheduleRetrackPreview={scheduleRetrackPreview}
               onToggleAutoTrack={handleToggleAutoTrack}
               onResetManualFocus={handleResetManualFocus}
@@ -3606,9 +3749,9 @@
               onDownloadVisionPack={handleStudioDownloadVisionPack}
               onDeleteVisionModel={handleStudioDeleteVisionModel}
             />
-          {:else if leftToolTab === 'subtitles'}
+          {:else if leftToolTab === 'subtitles' || leftToolTab === 'audio_brand'}
             <StudioProDrawer
-              mode="subtitles"
+              mode={leftToolTab === 'subtitles' ? 'subtitles' : 'audio_brand_export'}
               cropMode={clipCropMode}
               bind:burnSubtitles
               bind:karaokeSubtitles
@@ -3645,7 +3788,7 @@
               onPickWatermark={pickWatermarkFile}
             />
 
-            {#if subtitleEditorOpen}
+            {#if leftToolTab === 'subtitles' && subtitleEditorOpen}
               <div class="sub-editor-wrap">
                 <SubtitleEditorDrawer
                   srtContent={seo?.srt_subtitles ?? ''}
@@ -3657,44 +3800,6 @@
                 />
               </div>
             {/if}
-          {:else if leftToolTab === 'audio_brand'}
-            <StudioProDrawer
-              mode="audio_brand_export"
-              cropMode={clipCropMode}
-              bind:burnSubtitles
-              bind:karaokeSubtitles
-              bind:subtitleStyle
-              bind:subtitleFont
-              bind:subtitlePosition
-              bind:subtitleFontSize
-              bind:subtitleMaxWords
-              bind:hookBannerText
-              bind:hookBannerSec
-              bind:outroCtaText
-              wordCount={wordTimestamps.length}
-              hasSrt={Boolean(seo?.srt_subtitles.trim())}
-              bind:removeSilence
-              bind:silenceThresholdDb
-              bind:silenceMinSec
-              bind:voiceEnhance
-              bind:bgmPath
-              bind:bgmVolume
-              bind:targetLufs
-              bind:showProgressBar
-              bind:watermarkPath
-              bind:watermarkOpacity
-              bind:watermarkPosition
-              bind:splitFaceZoom
-              bind:splitFaceX
-              bind:splitFaceY
-              bind:outputFps
-              bind:hwEncoder
-              {encoderCaps}
-              {subtitleEditorOpen}
-              onToggleSubtitleEditor={() => (subtitleEditorOpen = !subtitleEditorOpen)}
-              onPickBgm={pickBgmFile}
-              onPickWatermark={pickWatermarkFile}
-            />
           {:else}
             <StudioChaptersTab
               {project}

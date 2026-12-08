@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { api, buildBrowserPreviewState, isTauriRuntime } from './lib/api';
+  import { APP_VERSION, api, buildBrowserPreviewState, isTauriRuntime } from './lib/api';
   import BrandMark from './lib/components/BrandMark.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
   import TimezoneQuickSelect from './lib/components/TimezoneQuickSelect.svelte';
@@ -410,7 +410,7 @@
         {#if !sidebarCollapsed}
           <div class="brand-text">
             <div class="brand-name">KanalCast</div>
-            <div class="brand-sub mono">v{status?.version ?? '0.3.5'}</div>
+            <div class="brand-sub mono">v{status?.version ?? APP_VERSION}</div>
           </div>
         {/if}
       </div>

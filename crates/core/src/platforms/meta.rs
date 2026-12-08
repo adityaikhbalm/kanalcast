@@ -278,6 +278,11 @@ impl MetaClient {
                 "META_PAGE_ID is not configured.".into(),
             ));
         }
+        if self.page_id.trim().is_empty() {
+            return Err(KanalCastError::Config(
+                "META_PAGE_ID is not configured. Open Settings -> Accounts and auto-detect or enter your Facebook Page ID.".into(),
+            ));
+        }
         let page_id = validate_numeric_id(&self.page_id, "META_PAGE_ID")?;
         let http_resp = self
             .http
@@ -560,7 +565,7 @@ impl MetaClient {
             })?;
         let media_id = validate_numeric_id(media_id_raw, "IG media ID")?.to_string();
 
-        let perm_resp: serde_json::Value = self
+        let perm_resp: serde_json::Value = match self
             .http
             .get(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/{media_id}"
@@ -568,10 +573,11 @@ impl MetaClient {
             .bearer_auth(&token)
             .query(&[("fields", "permalink")])
             .send()
-            .await?
-            .json()
             .await
-            .unwrap_or_default();
+        {
+            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+            _ => serde_json::Value::Null,
+        };
 
         let permalink = perm_resp["permalink"]
             .as_str()
@@ -630,6 +636,11 @@ impl MetaClient {
                     "Facebook native schedule must be between 10 minutes and {max_days} days in the future."
                 )));
             }
+        }
+        if self.page_id.trim().is_empty() {
+            return Err(KanalCastError::Config(
+                "META_PAGE_ID is not configured. Open Settings -> Accounts and auto-detect or enter your Facebook Page ID.".into(),
+            ));
         }
         let page_id = validate_numeric_id(&self.page_id, "META_PAGE_ID")?;
         let user_token = self.access_token()?;
@@ -912,7 +923,7 @@ impl MetaClient {
                 .and_then(crate::platforms::parse_platform_timestamp)
                 .unwrap_or_else(Utc::now);
 
-            let mut insights: serde_json::Value = self
+            let mut insights: serde_json::Value = match self
                 .http
                 .get(format!(
                     "https://graph.facebook.com/{META_GRAPH_VERSION}/{id}/insights"
@@ -920,10 +931,11 @@ impl MetaClient {
                 .bearer_auth(&token)
                 .query(&[("metric", "views,reach,saved,likes,comments,shares")])
                 .send()
-                .await?
-                .json()
                 .await
-                .unwrap_or_default();
+            {
+                Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+                _ => serde_json::Value::Null,
+            };
 
             if insights["error"].is_object()
                 || insights["data"]
@@ -931,7 +943,7 @@ impl MetaClient {
                     .map(|a| a.is_empty())
                     .unwrap_or(true)
             {
-                insights = self
+                insights = match self
                     .http
                     .get(format!(
                         "https://graph.facebook.com/{META_GRAPH_VERSION}/{id}/insights"
@@ -939,10 +951,13 @@ impl MetaClient {
                     .bearer_auth(&token)
                     .query(&[("metric", "reach,likes,comments,shares")])
                     .send()
-                    .await?
-                    .json()
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        resp.json().await.unwrap_or_default()
+                    }
+                    _ => serde_json::Value::Null,
+                };
             }
 
             let mut views = 0u64;
@@ -1049,6 +1064,11 @@ impl MetaClient {
         if self.page_id.is_empty() {
             return Ok(Vec::new());
         }
+        if self.page_id.trim().is_empty() {
+            return Err(KanalCastError::Config(
+                "META_PAGE_ID is not configured. Open Settings -> Accounts and auto-detect or enter your Facebook Page ID.".into(),
+            ));
+        }
         let page_id = validate_numeric_id(&self.page_id, "META_PAGE_ID")?;
         let user_token = self.access_token()?;
         let page_token = self.resolve_page_token(&user_token).await?;
@@ -1103,7 +1123,7 @@ impl MetaClient {
 
             // Query standard Page Video metrics separately from Reels-only metrics so Graph API
             // does not reject the entire request with (#100) invalid insights metric.
-            let mut insights: serde_json::Value = self
+            let mut insights: serde_json::Value = match self
                 .http
                 .get(format!(
                     "https://graph.facebook.com/{META_GRAPH_VERSION}/{id}/video_insights"
@@ -1114,10 +1134,11 @@ impl MetaClient {
                     "total_video_views,total_video_reactions_by_type_total,post_video_social_actions",
                 )])
                 .send()
-                .await?
-                .json()
                 .await
-                .unwrap_or_default();
+            {
+                Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+                _ => serde_json::Value::Null,
+            };
 
             if insights["error"].is_object() || insights["data"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
                 insights = self

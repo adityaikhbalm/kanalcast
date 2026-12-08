@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
+pub const CURRENT_SCHEMA_VERSION: i32 = 3;
 
 fn normalize_path_key(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
@@ -84,7 +84,51 @@ impl Database {
     /// Flushes WAL frames into the primary SQLite file before exporting a backup archive.
     pub fn checkpoint_for_backup(&self) -> Result<()> {
         let conn = self.lock_conn()?;
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    /// Creates a consistent, point-in-time SQLite snapshot at `dest` using the SQLite Online Backup API
+    /// while holding the database mutex so concurrent WAL writers never corrupt the exported file.
+    pub fn export_snapshot_to_file(&self, dest: &Path) -> Result<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            let _ = std::fs::remove_file(dest);
+        }
+        let conn = self.lock_conn()?;
+        let mut dst = Connection::open(dest)?;
+        let backup = rusqlite::backup::Backup::new(&conn, &mut dst)?;
+        backup.run_to_completion(128, Duration::from_millis(5), None)?;
+        drop(backup);
+        dst.pragma_update(None, "journal_mode", "DELETE")?;
+        Ok(())
+    }
+
+    /// Safely restores a validated SQLite backup file into this live open WAL connection via the
+    /// SQLite Online Backup API (preventing Windows file-lock sharing violations and Unix unlinked-inode
+    /// split-brain), then re-runs schema migrations so older backups upgrade cleanly.
+    pub fn restore_from_file(&self, src: &Path) -> Result<()> {
+        let src_conn = Connection::open_with_flags(
+            src,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let quick_check: String =
+            src_conn.pragma_query_value(None, "quick_check", |row| row.get(0))?;
+        if !quick_check.eq_ignore_ascii_case("ok") {
+            return Err(KanalCastError::Validation(format!(
+                "Backup database failed SQLite integrity check: {quick_check}"
+            )));
+        }
+
+        {
+            let mut dst_conn = self.lock_conn()?;
+            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
+            backup.run_to_completion(128, Duration::from_millis(5), None)?;
+        }
+        drop(src_conn);
+        self.migrate(None)?;
         Ok(())
     }
 
@@ -158,6 +202,7 @@ impl Database {
                 platform TEXT NOT NULL,
                 status TEXT NOT NULL,
                 scheduled_for TEXT NOT NULL,
+                idempotency_key TEXT,
                 data_json TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -168,6 +213,9 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_jobs_platform_status_time
                 ON scheduled_jobs (platform, status, updated_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_jobs_idempotency
+                ON scheduled_jobs (idempotency_key);
 
             CREATE TABLE IF NOT EXISTS job_attempts (
                 id TEXT PRIMARY KEY,
@@ -247,6 +295,18 @@ impl Database {
                 "studio_workspaces",
                 "profile_id",
                 "ALTER TABLE studio_workspaces ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+            )?;
+        }
+        if current_ver < 3 {
+            Self::ensure_column_exists(
+                &conn,
+                "scheduled_jobs",
+                "idempotency_key",
+                "ALTER TABLE scheduled_jobs ADD COLUMN idempotency_key TEXT",
+            )?;
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_jobs_idempotency ON scheduled_jobs (idempotency_key)",
+                [],
             )?;
             conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
@@ -446,11 +506,12 @@ impl Database {
         let json = serde_json::to_string(job)?;
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO scheduled_jobs (id, project_id, platform, status, scheduled_for, data_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "INSERT INTO scheduled_jobs (id, project_id, platform, status, scheduled_for, idempotency_key, data_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
              ON CONFLICT(id) DO UPDATE SET
                status = excluded.status,
                scheduled_for = excluded.scheduled_for,
+               idempotency_key = COALESCE(excluded.idempotency_key, scheduled_jobs.idempotency_key),
                data_json = excluded.data_json,
                updated_at = excluded.updated_at",
             params![
@@ -459,6 +520,7 @@ impl Database {
                 job.platform.as_str(),
                 job.status.as_str(),
                 job.scheduled_for.to_rfc3339(),
+                job.idempotency_key,
                 json,
                 job.created_at.to_rfc3339(),
                 job.updated_at.to_rfc3339()
@@ -479,11 +541,12 @@ impl Database {
         let tx = conn.unchecked_transaction()?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO scheduled_jobs (id, project_id, platform, status, scheduled_for, data_json, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                "INSERT INTO scheduled_jobs (id, project_id, platform, status, scheduled_for, idempotency_key, data_json, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                  ON CONFLICT(id) DO UPDATE SET
                    status = excluded.status,
                    scheduled_for = excluded.scheduled_for,
+                   idempotency_key = COALESCE(excluded.idempotency_key, scheduled_jobs.idempotency_key),
                    data_json = excluded.data_json,
                    updated_at = excluded.updated_at",
             )?;
@@ -494,6 +557,7 @@ impl Database {
                     job.platform.as_str(),
                     job.status.as_str(),
                     job.scheduled_for.to_rfc3339(),
+                    job.idempotency_key,
                     json,
                     job.created_at.to_rfc3339(),
                     job.updated_at.to_rfc3339()
@@ -502,6 +566,30 @@ impl Database {
         }
         tx.commit()?;
         Ok(serialized.len())
+    }
+
+    /// Finds an active (non-cancelled, non-failed) job matching `idempotency_key` so duplicate
+    /// double-clicks or retries return the existing job instead of publishing twice.
+    pub fn find_active_job_by_idempotency_key(&self, key: &str) -> Result<Option<ScheduledJob>> {
+        let clean = key.trim();
+        if clean.is_empty() {
+            return Ok(None);
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT data_json FROM scheduled_jobs
+             WHERE idempotency_key = ?1
+               AND status NOT IN ('cancelled', 'failed')
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![clean])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            Ok(Some(serde_json::from_str(&json)?))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn get_job(&self, id: &str) -> Result<Option<ScheduledJob>> {
@@ -1012,5 +1100,75 @@ mod tests {
         assert_eq!(all[0].name, "Ep 1 Final");
         let found = db.find_project_by_source(&p1).unwrap().unwrap();
         assert_eq!(found.id, "id-2");
+    }
+
+    #[test]
+    fn idempotency_key_lookup_and_live_sqlite_backup_restore() {
+        let dir = std::env::temp_dir().join(format!("kanalcast-db-bkp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("src.db");
+        let snap_path = dir.join("snap.db");
+        let dst_path = dir.join("dst.db");
+
+        let src_db = Database::open(&src_path).unwrap();
+        let now = Utc::now();
+        let job = ScheduledJob {
+            id: "job-idem-1".into(),
+            project_id: None,
+            profile_id: "default".into(),
+            platform: Platform::Youtube,
+            status: JobStatus::ScheduledQueue,
+            scheduled_for: now,
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Youtube(YoutubeOptions {
+                title: "Backup Test".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "27".into(),
+                default_language: "id".into(),
+                privacy_status: "private".into(),
+                made_for_kids: false,
+                contains_synthetic_media: false,
+                thumbnail_path: None,
+                caption_srt_path: None,
+                playlist_id: None,
+                publish_at: None,
+                is_short: false,
+                related_video_id: None,
+                first_comment: None,
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            error_category: None,
+            idempotency_key: Some("k-unique-123".into()),
+            attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        src_db.upsert_job(&job).unwrap();
+        let found = src_db
+            .find_active_job_by_idempotency_key("k-unique-123")
+            .unwrap()
+            .expect("active job should match idempotency_key");
+        assert_eq!(found.id, "job-idem-1");
+
+        // Snapshot live WAL DB and restore into another live Database connection.
+        src_db.export_snapshot_to_file(&snap_path).unwrap();
+        let dst_db = Database::open(&dst_path).unwrap();
+        dst_db.restore_from_file(&snap_path).unwrap();
+        let restored = dst_db.get_job("job-idem-1").unwrap().expect("job restored");
+        assert_eq!(restored.idempotency_key.as_deref(), Some("k-unique-123"));
+
+        // Corrupted SQLite file must fail restore cleanly.
+        let bad_path = dir.join("corrupt.db");
+        std::fs::write(&bad_path, b"not a valid sqlite database").unwrap();
+        assert!(dst_db.restore_from_file(&bad_path).is_err());
+
+        drop(src_db);
+        drop(dst_db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

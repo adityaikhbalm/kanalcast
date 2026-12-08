@@ -207,6 +207,13 @@
     if (oauthLocalBusy !== null && isTauriRuntime()) {
       void api.oauthCancelLocalhost();
     }
+    if (manualSession !== null) {
+      manualSession = null;
+      manualCodeInput = '';
+      if (isTauriRuntime()) {
+        void api.oauthCancelManual();
+      }
+    }
     unlistenWhisper?.();
     unlistenVision?.();
     unlistenFfmpeg?.();
@@ -217,6 +224,7 @@
     vaultRevealed = false;
     vaultRevealedSavedValue = null;
     secretValue = '';
+    backupPassphrase = '';
     inlineSecrets = {};
     if (copiedGhTimer) clearTimeout(copiedGhTimer);
     if (copiedUriTimer) clearTimeout(copiedUriTimer);
@@ -480,13 +488,11 @@
         whisperModeManuallyChosen = false;
       }
       if (secretsToSave.length > 0) {
-        const nextInline = { ...inlineSecrets };
         for (const [k, val] of secretsToSave) {
           await api.saveSecret(k, val);
-          nextInline[k] = '';
+          inlineSecrets = { ...inlineSecrets, [k]: '' };
           if (k === secretKey) secretValue = '';
         }
-        inlineSecrets = nextInline;
       }
       await onRefresh();
       msg = {
@@ -954,6 +960,7 @@
       msg = { kind: 'err', text: String(e) };
     } finally {
       installingFfmpeg = false;
+      ffmpegProgress = null;
     }
   }
 
@@ -999,6 +1006,7 @@
       msg = { kind: 'err', text: String(e) };
     } finally {
       backingUp = false;
+      backupPassphrase = '';
     }
   }
 
@@ -1013,12 +1021,17 @@
     msg = null;
     try {
       await api.importWorkspaceBackup(src, backupPassphrase.trim() || null);
+      draft = null;
+      lastSyncedConfig = null;
+      lastSyncedJson = '';
+      inlineSecrets = {};
       await onRefresh();
       msg = { kind: 'ok', text: i18n.t.settings.backupImportOk };
     } catch (e) {
       msg = { kind: 'err', text: String(e) };
     } finally {
       restoringBackup = false;
+      backupPassphrase = '';
     }
   }
 

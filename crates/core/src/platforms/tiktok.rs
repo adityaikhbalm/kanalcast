@@ -117,13 +117,15 @@ impl TiktokClient {
     }
 
     pub async fn refresh_access_token(&self) -> Result<String> {
-        let refresh = SecretStore::get(SecretKey::TiktokRefreshToken).ok_or_else(|| {
-            KanalCastError::Auth {
+        let refresh = tokio::task::spawn_blocking(|| SecretStore::get(SecretKey::TiktokRefreshToken))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| KanalCastError::Auth {
                 platform: "tiktok".into(),
                 message: "Missing TIKTOK_REFRESH_TOKEN. Run `kanalcast auth tiktok` first.".into(),
-            }
-        })?;
-        let resp: serde_json::Value = self
+            })?;
+        let http_resp = self
             .http
             .post("https://open.tiktokapis.com/v2/oauth/token/")
             .form(&[
@@ -133,14 +135,37 @@ impl TiktokClient {
                 ("refresh_token", refresh.as_str()),
             ])
             .send()
-            .await?
-            .json()
             .await?;
+        let status = http_resp.status();
+        let body_text = http_resp.text().await?;
+        let resp: serde_json::Value = serde_json::from_str(&body_text).unwrap_or_default();
+        if !status.is_success() {
+            return Err(KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok refresh failed ({status}): {}",
+                    if resp.is_object() {
+                        extract_safe_json_error(&resp)
+                    } else {
+                        error_snippet(&body_text, 240)
+                    }
+                ),
+            });
+        }
 
-        // Persist rotated refresh_token if TikTok issues a new one.
+        // Persist rotated refresh_token off async workers if TikTok issues a new one.
         if let Some(rotated) = resp["refresh_token"].as_str() {
             if !rotated.is_empty() && rotated != refresh {
-                let _ = SecretStore::set(SecretKey::TiktokRefreshToken, rotated);
+                if SecretStore::prefer_env_overrides() {
+                    tracing::warn!(
+                        "TikTok rotated its refresh_token while running in CI/env-override mode; update the TIKTOK_REFRESH_TOKEN secret if subsequent runs fail."
+                    );
+                }
+                let rotated_owned = rotated.to_string();
+                let _ = tokio::task::spawn_blocking(move || {
+                    SecretStore::set(SecretKey::TiktokRefreshToken, &rotated_owned)
+                })
+                .await;
             }
         }
 

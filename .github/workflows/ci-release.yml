@@ -38,6 +38,9 @@ jobs:
       - name: Cache Cargo
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
+      - name: Verify FFmpeg availability
+        run: ffmpeg -version | head -n 1
+
       - name: Run Rust clippy lints
         run: cargo clippy --locked -p kanalcast-core -p kanalcast-cli --all-targets -- -D warnings
 
@@ -85,7 +88,6 @@ jobs:
     if: >-
       !startsWith(github.ref, 'refs/tags/v')
       && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
-      && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -119,6 +121,11 @@ jobs:
 
       - name: Verify full Windows workspace (including Tauri v2 desktop crate)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run Windows core & desktop library unit tests
+        run: |
+          cargo test --locked -p kanalcast-core
+          cargo test --locked -p kanalcast-desktop --lib
 
   build-windows:
     name: Build Windows Desktop Installer (Tauri v2) & CLI
@@ -200,15 +207,43 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
         run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          else
-            VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-            echo "tag=v${VER}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          cargo_ver = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
+          root_pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          desk_pkg = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          api_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ver = api_m.group(1) if api_m else ""
+
+          versions = {
+              "Cargo.toml": cargo_ver,
+              "package.json": root_pkg,
+              "apps/desktop/package.json": desk_pkg,
+              "tauri.conf.json": tauri_ver,
+              "api.ts": api_ver,
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"ERROR: Version manifest mismatch across repo: {versions}")
+
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if ref.startswith("refs/tags/v"):
+              expected = f"v{cargo_ver}"
+              if ref_name != expected:
+                  raise SystemExit(f"ERROR: Git tag {ref_name!r} does not match manifest version {expected!r}")
+              tag = ref_name
+          else:
+              tag = f"v{cargo_ver}-build.{os.environ['GITHUB_RUN_NUMBER']}"
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+          print(f"Validated release tag: {tag}")
+          PY
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -296,5 +331,6 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' }}
           generate_release_notes: true
           files: dist-release/*

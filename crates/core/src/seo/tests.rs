@@ -82,6 +82,12 @@
             extract_json_object("Here is the JSON:\n```json\n{\"primary_title\":\"Halo\"}\n```"),
             "{\"primary_title\":\"Halo\"}"
         );
+        assert_eq!(
+            extract_json_object(
+                "Result: {\"a\":{\"b\":\"{braces}\"}} trailing {note: ignored}"
+            ),
+            "{\"a\":{\"b\":\"{braces}\"}}"
+        );
     }
 
     #[test]

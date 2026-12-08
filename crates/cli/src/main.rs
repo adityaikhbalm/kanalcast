@@ -1,14 +1,14 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
-use kanalcast_core::analytics::build_algorithm_report;
+use kanalcast_core::application::{CoreServices, LocalCorePorts};
 use kanalcast_core::config::{db_path, AppConfig, SecretKey, SecretStore};
 use kanalcast_core::db::Database;
 use kanalcast_core::http::validate_https_redirect_uri;
 use kanalcast_core::media::{validate_for_platform, MediaEngine};
 use kanalcast_core::models::{
-    ClipPreset, FacebookOptions, InstagramOptions, Platform, PlatformPayload, ThreadsOptions,
-    TiktokOptions, VerticalCropMode, YoutubeOptions,
+    ClipPreset, FacebookOptions, InstagramOptions, Platform, PlatformPayload, PreflightStatus,
+    ThreadsOptions, TiktokOptions, VerticalCropMode, YoutubeOptions,
 };
 use kanalcast_core::platforms::meta::MetaClient;
 use kanalcast_core::platforms::threads::{split_thread_posts, ThreadsClient};
@@ -19,7 +19,9 @@ use kanalcast_core::platforms::{
     generate_pkce, generate_pkce_hex, peek_cli_oauth_state, save_cli_oauth_state,
     wait_for_oauth_code,
 };
+use kanalcast_core::preflight::run_publishing_preflight;
 use kanalcast_core::scheduler::{
+    cancel_job, recover_stuck_publishing_jobs, resolve_needs_review_job, retry_job,
     run_due_queue_with_options, schedule_job, sync_all_analytics_with_options, ScheduleRequest,
 };
 use kanalcast_core::seo::{
@@ -29,6 +31,7 @@ use kanalcast_core::seo::{
 use kanalcast_core::storage::R2Client;
 use kanalcast_core::whisper::{download_offline_bundle, whisper_status};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
@@ -189,6 +192,43 @@ enum Commands {
         remote: bool,
     },
 
+    /// Retry a failed, draft, cancelled, or queued job immediately
+    Retry { job_id: String },
+
+    /// Cancel a queued or failed job (and clean up staged R2 media)
+    Cancel { job_id: String },
+
+    /// Resolve a NeedsReview job as either already published or failed/retryable
+    ResolveReview {
+        job_id: String,
+        /// Mark as confirmed live on platform instead of unlocking for retry
+        #[arg(long)]
+        mark_published: bool,
+        /// Optional release URL when marking as published
+        #[arg(long)]
+        release_url: Option<String>,
+    },
+
+    /// Run Smart Preflight checks on a draft publish request without uploading
+    Preflight {
+        #[arg(long)]
+        platform: String,
+        #[arg(long)]
+        video: Option<PathBuf>,
+        #[arg(long)]
+        title: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        tags: String,
+        #[arg(long)]
+        at: Option<String>,
+        #[arg(long)]
+        text_only: bool,
+        #[arg(long)]
+        force_queue: bool,
+    },
+
     /// Sync and analyze performance metrics across all connected platforms
     Analytics {
         #[command(subcommand)]
@@ -275,7 +315,17 @@ async fn main() -> Result<()> {
                 value.unwrap_or_default()
             };
             SecretStore::set(sk, &secret_val)?;
-            println!("Saved secret '{}' securely in OS/user credential store.", sk.env_name());
+            if secret_val.is_empty() {
+                println!(
+                    "Cleared secret '{}' from OS/user credential store.",
+                    sk.env_name()
+                );
+            } else {
+                println!(
+                    "Saved secret '{}' securely in OS/user credential store.",
+                    sk.env_name()
+                );
+            }
         }
 
         Commands::Auth {
@@ -288,10 +338,19 @@ async fn main() -> Result<()> {
                 let yt = YoutubeClient::from_config(&cfg)?;
                 let redir = redirect_uri
                     .unwrap_or_else(|| "http://127.0.0.1:8765/callback/youtube".to_string());
-                let port = url::Url::parse(&redir)
-                    .ok()
-                    .and_then(|u| u.port())
-                    .unwrap_or(8765);
+                let parsed_redir = url::Url::parse(&redir).map_err(|e| {
+                    anyhow::anyhow!("Invalid YouTube --redirect-uri '{redir}': {e}")
+                })?;
+                let host = parsed_redir.host_str().unwrap_or("");
+                if parsed_redir.scheme() != "http"
+                    || (host != "127.0.0.1" && host != "localhost")
+                    || parsed_redir.path() != "/callback/youtube"
+                {
+                    anyhow::bail!(
+                        "YouTube local OAuth --redirect-uri must be http://127.0.0.1:<port>/callback/youtube or http://localhost:<port>/callback/youtube."
+                    );
+                }
+                let port = parsed_redir.port().unwrap_or(8765);
                 let (pkce_ver, challenge, state) = generate_pkce();
                 let auth_url = yt.build_auth_url(&redir, &state, &challenge);
                 println!("Open this URL in your browser to authorize YouTube:\n\n{auth_url}\n");
@@ -528,9 +587,9 @@ async fn main() -> Result<()> {
         },
 
         Commands::Import { path, json } => {
-            let project = import_project(&path, &cfg)?;
-            let db = Database::open(&db_path()?)?;
-            db.upsert_project(&project)?;
+            let db = Arc::new(Database::open(&db_path()?)?);
+            let services = CoreServices::new(LocalCorePorts::new(db));
+            let project = services.import_and_save_project(&path)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&project)?);
             } else {
@@ -852,7 +911,14 @@ async fn main() -> Result<()> {
             let db = if remote {
                 None
             } else {
-                Some(Database::open(&db_path()?)?)
+                let opened = Database::open(&db_path()?)?;
+                let recovered = recover_stuck_publishing_jobs(&opened);
+                if recovered > 0 {
+                    eprintln!(
+                        "[WARN] Moved {recovered} interrupted Publishing job(s) to NeedsReview."
+                    );
+                }
+                Some(opened)
             };
             let summary =
                 run_due_queue_with_options(db.as_ref(), &cfg, remote, require_encryption).await?;
@@ -888,6 +954,138 @@ async fn main() -> Result<()> {
             }
         }
 
+        Commands::Retry { job_id } => {
+            let db = Database::open(&db_path()?)?;
+            let job = retry_job(&db, &cfg, &job_id).await?;
+            println!("{}", serde_json::to_string_pretty(&job)?);
+        }
+
+        Commands::Cancel { job_id } => {
+            let db = Database::open(&db_path()?)?;
+            let job = cancel_job(&db, &cfg, &job_id).await?;
+            println!("{}", serde_json::to_string_pretty(&job)?);
+        }
+
+        Commands::ResolveReview {
+            job_id,
+            mark_published,
+            release_url,
+        } => {
+            let db = Database::open(&db_path()?)?;
+            let job =
+                resolve_needs_review_job(&db, &cfg, &job_id, mark_published, release_url).await?;
+            println!("{}", serde_json::to_string_pretty(&job)?);
+        }
+
+        Commands::Preflight {
+            platform,
+            video,
+            title,
+            description,
+            tags,
+            at,
+            text_only,
+            force_queue,
+        } => {
+            let plat: Platform = platform.parse().map_err(|e: String| anyhow::anyhow!(e))?;
+            let media = MediaEngine::from_config(&cfg);
+            let attach_threads_video =
+                matches!(plat, Platform::Threads) && !text_only && video.is_some();
+            let probe = video.as_ref().and_then(|vp| media.probe(vp).ok());
+            let scheduled_for = match at {
+                Some(ref raw) => DateTime::parse_from_rfc3339(raw)?.with_timezone(&Utc),
+                None => Utc::now(),
+            };
+            let tag_list: Vec<String> = tags
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let payload = match plat {
+                Platform::Youtube => PlatformPayload::Youtube(YoutubeOptions {
+                    title,
+                    description,
+                    tags: tag_list,
+                    category_id: cfg.youtube_default_category_id.clone(),
+                    default_language: cfg.default_language.clone(),
+                    privacy_status: if cfg.youtube_audit_locked_private {
+                        "private".into()
+                    } else {
+                        "public".into()
+                    },
+                    made_for_kids: false,
+                    contains_synthetic_media: false,
+                    thumbnail_path: None,
+                    caption_srt_path: None,
+                    playlist_id: None,
+                    publish_at: None,
+                    is_short: probe
+                        .as_ref()
+                        .map(|p| p.height >= p.width && p.duration_sec <= 180.0)
+                        .unwrap_or(false),
+                    related_video_id: None,
+                    first_comment: None,
+                }),
+                Platform::Instagram => PlatformPayload::Instagram(InstagramOptions {
+                    caption: if description.is_empty() { title } else { description },
+                    share_to_feed: true,
+                    cover_url: None,
+                    thumb_offset_ms: Some(1500),
+                    is_trial_reel: false,
+                    is_ai_generated: false,
+                    first_comment: None,
+                }),
+                Platform::Tiktok => PlatformPayload::Tiktok(TiktokOptions {
+                    caption: if description.is_empty() { title } else { description },
+                    post_mode: cfg.tiktok_post_mode.clone(),
+                    privacy_level: "PUBLIC_TO_EVERYONE".into(),
+                    disable_duet: false,
+                    disable_comment: false,
+                    disable_stitch: false,
+                    is_aigc: false,
+                    cover_timestamp_ms: Some(1500),
+                }),
+                Platform::Facebook => PlatformPayload::Facebook(FacebookOptions {
+                    title,
+                    description,
+                    as_reel: probe
+                        .as_ref()
+                        .map(|p| p.is_vertical() && p.duration_sec <= 90.0)
+                        .unwrap_or(false),
+                    scheduled_publish_time: None,
+                    first_comment: None,
+                }),
+                Platform::Threads => {
+                    let raw = if description.is_empty() { title } else { description };
+                    let (root, extra_posts) = split_thread_posts(&raw);
+                    PlatformPayload::Threads(ThreadsOptions {
+                        text: root,
+                        attach_video: attach_threads_video,
+                        topic_tag: None,
+                        reply_control: "everyone".into(),
+                        extra_posts,
+                        is_made_with_ai: false,
+                    })
+                }
+            };
+            let db = Database::open(&db_path()?)?;
+            let req = ScheduleRequest {
+                project_id: None,
+                local_video_path: video
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                scheduled_for,
+                payload,
+                force_queue,
+            };
+            let report = run_publishing_preflight(&req, &cfg, &db, None, probe.as_ref());
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            if report.overall_status == PreflightStatus::Blocked {
+                std::process::exit(1);
+            }
+        }
+
         Commands::Analytics { action } => match action {
             AnalyticsAction::Sync {
                 push_r2,
@@ -903,18 +1101,29 @@ async fn main() -> Result<()> {
                     sync_all_analytics_with_options(db.as_ref(), &cfg, push_r2, require_encryption)
                         .await?;
                 println!("{}", serde_json::to_string_pretty(&summary)?);
+                let any_succeeded = summary.per_platform.iter().any(|(_, _, err)| err.is_none());
+                let configured_errors = summary
+                    .per_platform
+                    .iter()
+                    .filter(|(_, _, err)| {
+                        err.as_deref()
+                            .map(|e| !e.contains("not configured") && !e.contains("Missing"))
+                            .unwrap_or(false)
+                    })
+                    .count();
+                if !any_succeeded && configured_errors > 0 {
+                    std::process::exit(1);
+                }
             }
             AnalyticsAction::Report { pull_r2, json } => {
-                let db = Database::open(&db_path()?)?;
+                let db = Arc::new(Database::open(&db_path()?)?);
                 if pull_r2 {
-                    if let Ok(r2) = R2Client::from_config(&cfg) {
-                        for snap in r2.pull_analytics().await? {
-                            db.upsert_metric(&snap)?;
-                        }
-                    }
+                    let r2 = R2Client::from_config(&cfg)?;
+                    let pulled = r2.pull_analytics().await?;
+                    db.upsert_metrics_batch(&pulled)?;
                 }
-                let snaps = db.latest_metrics(None)?;
-                let report = build_algorithm_report(&snaps, &cfg.timezone);
+                let services = CoreServices::new(LocalCorePorts::new(db));
+                let report = services.build_algorithm_report()?;
                 if json {
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 } else {
@@ -944,4 +1153,68 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_queue_management_and_preflight_subcommands() {
+        let cli = Cli::try_parse_from([
+            "kanalcast",
+            "run-queue",
+            "--remote",
+            "--require-encryption",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::RunQueue {
+                remote: true,
+                require_encryption: true
+            }
+        ));
+
+        let pre = Cli::try_parse_from([
+            "kanalcast",
+            "preflight",
+            "--platform",
+            "threads",
+            "--title",
+            "Hello",
+            "--text-only",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pre.command,
+            Commands::Preflight {
+                text_only: true,
+                ..
+            }
+        ));
+
+        let retry = Cli::try_parse_from(["kanalcast", "retry", "job-123"]).unwrap();
+        assert!(matches!(retry.command, Commands::Retry { job_id } if job_id == "job-123"));
+
+        let cancel = Cli::try_parse_from(["kanalcast", "cancel", "job-123"]).unwrap();
+        assert!(matches!(cancel.command, Commands::Cancel { job_id } if job_id == "job-123"));
+
+        let resolve = Cli::try_parse_from([
+            "kanalcast",
+            "resolve-review",
+            "job-123",
+            "--mark-published",
+            "--release-url",
+            "https://youtu.be/abc",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve.command,
+            Commands::ResolveReview {
+                mark_published: true,
+                ..
+            }
+        ));
+    }
 }

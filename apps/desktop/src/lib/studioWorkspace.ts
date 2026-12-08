@@ -31,7 +31,19 @@ export function parseWorkspaceSnapshot(raw: string): StudioWorkspaceSnapshot | n
     if (!parsed || typeof parsed !== 'object') return null;
     if (!parsed.project || typeof parsed.project !== 'object') return null;
     if (typeof parsed.project.id !== 'string' || !parsed.project.id.trim()) return null;
-    return parsed as StudioWorkspaceSnapshot;
+    const project = {
+      ...parsed.project,
+      chapters: Array.isArray(parsed.project.chapters) ? parsed.project.chapters : [],
+      recommended_clips: Array.isArray(parsed.project.recommended_clips)
+        ? parsed.project.recommended_clips
+        : [],
+      narration_text:
+        typeof parsed.project.narration_text === 'string' ? parsed.project.narration_text : '',
+    };
+    return {
+      ...parsed,
+      project,
+    } as StudioWorkspaceSnapshot;
   } catch {
     return null;
   }

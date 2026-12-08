@@ -6,6 +6,7 @@ use kanalcast_core::models::{
     ChapterMarker, ClipPreset, ExcludedMontageHint, ExcludedRange, FaceTrackResult, MontagePlan,
     ProjectImport, SeoPackage, TitleScore, TranscriptResult, WordTimestamp,
 };
+use kanalcast_core::process_guard::BackgroundConcurrency;
 use kanalcast_core::seo::{
     detect_ai_highlight_montages_with_exclusions, detect_ai_viral_clips_with_exclusions,
     detect_chapters_from_srt, enhance_seo_with_llm, fetch_available_models, generate_seo_package,
@@ -110,6 +111,7 @@ pub async fn transcribe_video_srt_cmd(video_path: String) -> Result<String, Stri
     })
     .await
     .map_err(map_err)??;
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     transcribe_video_to_srt(&vp, &cfg).await.map_err(map_err)
 }
 
@@ -132,12 +134,15 @@ pub async fn transcribe_video_detailed_cmd(
     })
     .await
     .map_err(map_err)??;
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let result = transcribe_video_detailed(&vp, &cfg).await.map_err(map_err)?;
 
     if let Some(sp) = save_p {
         let srt_copy = result.srt.clone();
         let words_copy = result.words.clone();
         tokio::task::spawn_blocking(move || {
+            validate_local_ipc_path(&sp, "subtitle output", true)?;
+            validate_allowed_extension(&sp, &["srt", "vtt"], "subtitle")?;
             if let Some(parent) = sp.parent() {
                 std::fs::create_dir_all(parent).map_err(map_err)?;
             }
@@ -286,6 +291,7 @@ pub async fn analyze_face_track_cmd(
     subject_mode: Option<String>,
     model_tier: Option<String>,
 ) -> Result<FaceTrackResult, String> {
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let vp = PathBuf::from(video_path.trim());
     tokio::task::spawn_blocking(move || {
         validate_local_ipc_path(&vp, "video", true)?;

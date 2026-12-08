@@ -147,6 +147,42 @@ import { onDestroy } from 'svelte';
           <input type="checkbox" bind:checked={showOverlay} />
           <span>{i18n.t.studio.safeZoneToggle}</span>
         </label>
+        {#if showOverlay}
+          <div class="sz-preset-row" role="group" aria-label={i18n.t.studio.safeZonePresetLabel}>
+            <button
+              type="button"
+              class="sz-pill {safeZonePreset === 'all' ? 'active' : ''}"
+              aria-pressed={safeZonePreset === 'all'}
+              onclick={() => (safeZonePreset = 'all')}
+            >
+              {i18n.t.studio.safeZoneAll}
+            </button>
+            <button
+              type="button"
+              class="sz-pill {safeZonePreset === 'shorts' ? 'active' : ''}"
+              aria-pressed={safeZonePreset === 'shorts'}
+              onclick={() => (safeZonePreset = 'shorts')}
+            >
+              {i18n.t.studio.safeZoneShorts}
+            </button>
+            <button
+              type="button"
+              class="sz-pill {safeZonePreset === 'tiktok' ? 'active' : ''}"
+              aria-pressed={safeZonePreset === 'tiktok'}
+              onclick={() => (safeZonePreset = 'tiktok')}
+            >
+              {i18n.t.studio.safeZoneTiktok}
+            </button>
+            <button
+              type="button"
+              class="sz-pill {safeZonePreset === 'reels' ? 'active' : ''}"
+              aria-pressed={safeZonePreset === 'reels'}
+              onclick={() => (safeZonePreset = 'reels')}
+            >
+              {i18n.t.studio.safeZoneReels}
+            </button>
+          </div>
+        {/if}
         {#if renderedClip && onUseForPublish}
           <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
             <Icon name="send" size={13} />
@@ -316,6 +352,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'all' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'all'}
             onclick={() => (safeZonePreset = 'all')}
           >
             {i18n.t.studio.safeZoneAll}
@@ -323,6 +360,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'shorts' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'shorts'}
             onclick={() => (safeZonePreset = 'shorts')}
           >
             {i18n.t.studio.safeZoneShorts}
@@ -330,6 +368,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'tiktok' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'tiktok'}
             onclick={() => (safeZonePreset = 'tiktok')}
           >
             {i18n.t.studio.safeZoneTiktok}
@@ -337,6 +376,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'reels' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'reels'}
             onclick={() => (safeZonePreset = 'reels')}
           >
             {i18n.t.studio.safeZoneReels}

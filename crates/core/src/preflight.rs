@@ -91,14 +91,15 @@ pub fn run_publishing_preflight_with_statuses(
         check_oauth_credentials(platform, req.scheduled_for, statuses, now),
         // 3. Local media files & R2 staging readiness.
         check_media_and_r2(req, statuses, now),
-        // 4. 24-hour rolling API publishing quota check.
-        check_daily_quota(platform, db, now),
+        // 4. 24-hour rolling API publishing quota check (evaluated relative to scheduled_for).
+        check_daily_quota(platform, db, req.scheduled_for, now),
     ];
 
     // 5. Video technical compliance (when probed).
     if let Some(p) = probe {
         let is_short = matches!(&req.payload, PlatformPayload::Youtube(yt) if yt.is_short);
-        checks.push(check_video_specs(platform, p, is_short));
+        let fb_as_reel = matches!(&req.payload, PlatformPayload::Facebook(fb) if fb.as_reel);
+        checks.push(check_video_specs(platform, p, is_short, fb_as_reel));
     }
 
     // 6. Optional subtitle reading speed (CPS) check.
@@ -120,16 +121,18 @@ pub fn run_publishing_preflight_with_statuses(
 fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
     match payload {
         PlatformPayload::Youtube(yt) => {
-            let title_len = yt.title.trim().chars().count();
+            let trimmed_title = yt.title.trim();
+            let base_title_len = trimmed_title.chars().count();
+            let title_len = if yt.is_short && !trimmed_title.to_ascii_lowercase().contains("#shorts")
+            {
+                base_title_len + " #Shorts".len()
+            } else {
+                base_title_len
+            };
             let desc_len = yt.description.chars().count();
-            let tags_len: usize = yt
-                .tags
-                .iter()
-                .map(|t| t.trim().chars().count())
-                .sum::<usize>()
-                + yt.tags.len().saturating_sub(1);
+            let tags_len = crate::seo::youtube_tags_char_count(&yt.tags);
 
-            if title_len == 0 {
+            if base_title_len == 0 {
                 return PreflightCheckItem {
                     id: "copy_limits".into(),
                     status: PreflightStatus::Blocked,
@@ -143,7 +146,7 @@ fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
                     id: "copy_limits".into(),
                     status: PreflightStatus::Blocked,
                     title: format!("YouTube title exceeds 100 chars ({title_len}/100)"),
-                    detail: "Shorten the title to 100 characters or fewer so YouTube Data API accepts it.".into(),
+                    detail: "Shorten the title to 100 characters or fewer (including #Shorts suffix when enabled) so YouTube Data API accepts it.".into(),
                     action: None,
                 };
             }
@@ -213,12 +216,12 @@ fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
         }
         PlatformPayload::Tiktok(tt) => {
             let len = tt.caption.chars().count();
-            if len > 2200 {
+            if len > 2000 {
                 return PreflightCheckItem {
                     id: "copy_limits".into(),
                     status: PreflightStatus::Blocked,
-                    title: format!("TikTok caption exceeds 2200 chars ({len}/2200)"),
-                    detail: "Shorten caption to <= 2200 characters for TikTok Content Posting API.".into(),
+                    title: format!("TikTok caption exceeds 2000 chars ({len}/2000)"),
+                    detail: "Shorten caption to <= 2000 characters for TikTok Content Posting API.".into(),
                     action: None,
                 };
             }
@@ -226,7 +229,7 @@ fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
                 id: "copy_limits".into(),
                 status: PreflightStatus::Ready,
                 title: "TikTok caption limits OK".into(),
-                detail: format!("Caption {len}/2200 chars."),
+                detail: format!("Caption {len}/2000 chars."),
                 action: None,
             }
         }
@@ -317,12 +320,20 @@ fn check_oauth_credentials(
         };
     };
 
-    if !st.has_token {
+    if !st.has_token || !st.configured {
         return PreflightCheckItem {
             id: "oauth_credentials".into(),
             status: PreflightStatus::Blocked,
-            title: format!("{} OAuth token missing", platform.display_name()),
-            detail: "Authorize this account in Settings -> Accounts so publishing can succeed.".into(),
+            title: if !st.has_token {
+                format!("{} OAuth token missing", platform.display_name())
+            } else {
+                format!("{} account configuration incomplete", platform.display_name())
+            },
+            detail: if !st.details.trim().is_empty() {
+                st.details.clone()
+            } else {
+                "Connect OAuth credentials and required account IDs in Settings -> Accounts before publishing.".into()
+            },
             action: Some("open_settings_accounts".into()),
         };
     }
@@ -430,6 +441,37 @@ fn check_media_and_r2(
         .map(|s| s.configured)
         .unwrap_or(false);
 
+    // Threads API always requires a public/presigned HTTPS video_url (via Cloudflare R2), even for immediate posts.
+    if matches!(&req.payload, PlatformPayload::Threads(th) if th.attach_video) && !r2_ready {
+        return PreflightCheckItem {
+            id: "media_and_r2".into(),
+            status: PreflightStatus::Blocked,
+            title: "Threads video posts require Cloudflare R2".into(),
+            detail: "Meta Threads API requires an HTTPS video_url. Configure Cloudflare R2 in Settings -> Advanced & Automation or publish text-only.".into(),
+            action: Some("open_settings_storage".into()),
+        };
+    }
+
+    // Facebook native scheduled_publish_time enforces [10 minutes .. 29 days (Reels) / 180 days (Page Video)].
+    if let PlatformPayload::Facebook(fb) = &req.payload {
+        if req.scheduled_for > now + Duration::minutes(2) && !req.force_queue {
+            let max_days = if fb.as_reel { 29 } else { 180 };
+            if req.scheduled_for < now + Duration::minutes(10)
+                || req.scheduled_for > now + Duration::days(max_days)
+            {
+                return PreflightCheckItem {
+                    id: "media_and_r2".into(),
+                    status: PreflightStatus::Blocked,
+                    title: format!("Facebook schedule outside 10m..{max_days}d window"),
+                    detail: format!(
+                        "Facebook native scheduling requires a slot between 10 minutes and {max_days} days in the future (or publish immediately)."
+                    ),
+                    action: None,
+                };
+            }
+        }
+    }
+
     if is_future_queue && needs_video && !r2_ready {
         return PreflightCheckItem {
             id: "media_and_r2".into(),
@@ -460,9 +502,15 @@ fn check_media_and_r2(
 fn check_daily_quota(
     platform: Platform,
     db: &Database,
+    scheduled_for: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> PreflightCheckItem {
-    let since = now - Duration::hours(24);
+    let reference = if scheduled_for > now {
+        scheduled_for
+    } else {
+        now
+    };
+    let since = reference - Duration::hours(24);
     let count = db.count_recent_published_jobs(platform, since).unwrap_or(0);
     let (warn_at, cap) = daily_quota_limits(platform);
     if count >= cap {
@@ -499,8 +547,15 @@ fn check_video_specs(
     platform: Platform,
     probe: &VideoProbe,
     is_short: bool,
+    fb_as_reel: bool,
 ) -> PreflightCheckItem {
-    let issues = validate_for_platform_with_short(probe, platform, is_short);
+    let mut issues = validate_for_platform_with_short(probe, platform, is_short);
+    if platform == Platform::Facebook && fb_as_reel && probe.duration_sec > 90.0 {
+        issues.push(format!(
+            "Facebook Reels max duration is 90s (video is {:.1}s). Disable 'Publish as Reel' or trim the clip.",
+            probe.duration_sec
+        ));
+    }
     if issues.is_empty() {
         return PreflightCheckItem {
             id: "video_specs".into(),
@@ -517,6 +572,7 @@ fn check_video_specs(
     let is_hard_block = probe.duration_sec <= 0.0
         || (platform == Platform::Youtube && is_short && probe.duration_sec > 180.0)
         || (platform == Platform::Instagram && (probe.duration_sec < 3.0 || probe.duration_sec > 90.0))
+        || (platform == Platform::Facebook && fb_as_reel && probe.duration_sec > 90.0)
         || (platform == Platform::Threads && probe.duration_sec > 300.0);
 
     PreflightCheckItem {
@@ -796,5 +852,108 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.id == "subtitle_cps" && c.status == PreflightStatus::NeedsAttention));
+    }
+
+    #[test]
+    fn preflight_blocks_unconfigured_account_immediate_threads_video_and_fb_window() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let vid = temp_video_file();
+
+        // 1. Missing META_PAGE_ID (configured=false, has_token=true) must block.
+        let fb_req = ScheduleRequest {
+            project_id: None,
+            local_video_path: vid.to_string_lossy().into_owned(),
+            scheduled_for: now + Duration::minutes(5),
+            payload: PlatformPayload::Facebook(crate::models::FacebookOptions {
+                title: "FB Video".into(),
+                description: "Desc".into(),
+                as_reel: true,
+                scheduled_publish_time: None,
+                first_comment: None,
+            }),
+            force_queue: false,
+        };
+        let mut partial_fb = dummy_status("facebook", true, None);
+        partial_fb.configured = false;
+        let rep = run_publishing_preflight_with_statuses(
+            &fb_req,
+            &AppConfig::default(),
+            &db,
+            &[partial_fb],
+            None,
+            None,
+            now,
+        );
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.id == "oauth_credentials" && c.status == PreflightStatus::Blocked));
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.id == "media_and_r2" && c.status == PreflightStatus::Blocked));
+
+        // 2. Immediate Threads video without R2 must block.
+        let th_req = ScheduleRequest {
+            project_id: None,
+            local_video_path: vid.to_string_lossy().into_owned(),
+            scheduled_for: now,
+            payload: PlatformPayload::Threads(ThreadsOptions {
+                text: String::new(),
+                attach_video: true,
+                topic_tag: None,
+                reply_control: "everyone".into(),
+                extra_posts: vec![],
+                is_made_with_ai: false,
+            }),
+            force_queue: false,
+        };
+        let rep_th = run_publishing_preflight_with_statuses(
+            &th_req,
+            &AppConfig::default(),
+            &db,
+            &[dummy_status("threads", true, None)],
+            None,
+            None,
+            now,
+        );
+        assert!(rep_th
+            .checks
+            .iter()
+            .any(|c| c.id == "media_and_r2" && c.status == PreflightStatus::Blocked));
+
+        // 3. TikTok caption > 2000 chars must block.
+        let tt_req = ScheduleRequest {
+            project_id: None,
+            local_video_path: vid.to_string_lossy().into_owned(),
+            scheduled_for: now,
+            payload: PlatformPayload::Tiktok(crate::models::TiktokOptions {
+                caption: "a".repeat(2005),
+                post_mode: "UPLOAD".into(),
+                privacy_level: "PUBLIC_TO_EVERYONE".into(),
+                disable_duet: false,
+                disable_comment: false,
+                disable_stitch: false,
+                is_aigc: false,
+                cover_timestamp_ms: None,
+            }),
+            force_queue: false,
+        };
+        let rep_tt = run_publishing_preflight_with_statuses(
+            &tt_req,
+            &AppConfig::default(),
+            &db,
+            &[dummy_status("tiktok", true, None)],
+            None,
+            None,
+            now,
+        );
+        assert!(rep_tt
+            .checks
+            .iter()
+            .any(|c| c.id == "copy_limits" && c.status == PreflightStatus::Blocked));
+
+        let _ = std::fs::remove_file(&vid);
     }
 }

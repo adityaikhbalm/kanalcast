@@ -15,20 +15,57 @@
 
   let layoutMode = $state<'mobile' | 'desktop'>('mobile');
   let feedTheme = $state<'dark' | 'light'>('dark');
+  let closeBtn = $state<HTMLButtonElement | null>(null);
 
   let displayTitle = $derived(title.trim() || i18n.t.studio.ytTitlePlaceholder);
   let durText = $derived(formatDuration(durationSec || 612));
+
+  $effect(() => {
+    if (open && closeBtn) {
+      closeBtn.focus();
+    }
+  });
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (open && e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    }
+  }}
+/>
+
 {#if open}
-  <div class="yt-modal-backdrop" role="dialog" aria-modal="true" aria-label={i18n.t.studio.ytFeedModalTitle}>
+  <div
+    class="yt-modal-backdrop"
+    role="dialog"
+    aria-modal="true"
+    aria-label={i18n.t.studio.ytFeedModalTitle}
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) onClose();
+    }}
+    onkeydown={(e) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        onClose();
+      }
+    }}
+  >
     <div class="yt-modal-card panel">
       <div class="yt-modal-head">
         <div>
           <h3 class="section-title">{i18n.t.studio.ytFeedModalTitle}</h3>
           <p class="yt-modal-sub">{i18n.t.studio.ytFeedTruncateNote}</p>
         </div>
-        <button type="button" class="btn btn-sm btn-ghost" onclick={onClose} aria-label="Close">
+        <button
+          bind:this={closeBtn}
+          type="button"
+          class="btn btn-sm btn-ghost"
+          onclick={onClose}
+          aria-label="Close"
+        >
           <Icon name="close" size={15} />
         </button>
       </div>
@@ -38,6 +75,7 @@
           <button
             type="button"
             class="seg-btn {layoutMode === 'mobile' ? 'active' : ''}"
+            aria-pressed={layoutMode === 'mobile'}
             onclick={() => (layoutMode = 'mobile')}
           >
             {i18n.t.studio.ytFeedMobileBtn}
@@ -45,6 +83,7 @@
           <button
             type="button"
             class="seg-btn {layoutMode === 'desktop' ? 'active' : ''}"
+            aria-pressed={layoutMode === 'desktop'}
             onclick={() => (layoutMode = 'desktop')}
           >
             {i18n.t.studio.ytFeedDesktopBtn}
@@ -55,6 +94,7 @@
           <button
             type="button"
             class="seg-btn {feedTheme === 'dark' ? 'active' : ''}"
+            aria-pressed={feedTheme === 'dark'}
             onclick={() => (feedTheme = 'dark')}
           >
             {i18n.t.studio.ytFeedDarkBtn}
@@ -62,6 +102,7 @@
           <button
             type="button"
             class="seg-btn {feedTheme === 'light' ? 'active' : ''}"
+            aria-pressed={feedTheme === 'light'}
             onclick={() => (feedTheme = 'light')}
           >
             {i18n.t.studio.ytFeedLightBtn}

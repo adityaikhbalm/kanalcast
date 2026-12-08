@@ -180,4 +180,25 @@ describe('studioWorkspace helpers', () => {
     assert.equal(parsed?.montage_transition, 'crossfade');
     assert.equal(parsed?.montage_segments?.length, 2);
   });
+
+  it('normalizes missing project arrays and narration_text in older snapshots', () => {
+    const raw = JSON.stringify({
+      schema_version: 1,
+      project: {
+        id: 'legacy-1',
+        name: 'Legacy Project',
+        root_dir: 'D:\\Videos',
+        master_video_path: null,
+        share_video_path: null,
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      th_is_made_with_ai: true,
+    });
+    const parsed = parseWorkspaceSnapshot(raw);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.project.chapters, []);
+    assert.deepEqual(parsed.project.recommended_clips, []);
+    assert.equal(parsed.project.narration_text, '');
+    assert.equal(parsed.th_is_made_with_ai, true);
+  });
 });

@@ -149,7 +149,8 @@ where
     {
         let _permit = BackgroundConcurrency::global().acquire_network_io().await;
         let bin_dir = managed_ffmpeg_dir()?;
-        let part_zip = bin_dir.join("ffmpeg-essentials.zip.part");
+        let part_zip = bin_dir.join(format!("ffmpeg-essentials-{}.zip.part", uuid::Uuid::new_v4()));
+        const MAX_FFMPEG_DOWNLOAD_BYTES: u64 = 300 * 1024 * 1024;
 
         on_progress(FfmpegDownloadProgress {
             stage: format!("Connecting to FFmpeg {FFMPEG_WINDOWS_VERSION} release..."),
@@ -176,9 +177,16 @@ where
         let mut last_pct: u8 = 0;
 
         while let Some(chunk) = resp.chunk().await? {
+            downloaded = downloaded.saturating_add(chunk.len() as u64);
+            if downloaded > MAX_FFMPEG_DOWNLOAD_BYTES {
+                drop(file);
+                let _ = tokio::fs::remove_file(&part_zip).await;
+                return Err(KanalCastError::Media(
+                    "FFmpeg download exceeded 300 MB safety limit.".into(),
+                ));
+            }
             file.write_all(&chunk).await?;
             hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
             let pct = downloaded
                 .saturating_mul(85)
                 .checked_div(total_bytes)

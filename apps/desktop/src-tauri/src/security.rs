@@ -1,15 +1,23 @@
 use kanalcast_core::config::data_dir;
+use kanalcast_core::http::sanitize_error_text;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub fn map_err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+    sanitize_error_text(&e.to_string(), 600)
 }
 
 pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let anchored: PathBuf = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
     let mut existing: Option<PathBuf> = None;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = path;
+    let mut cursor: &Path = anchored.as_path();
     loop {
         if cursor.exists() {
             if let Ok(canon) = std::fs::canonicalize(cursor) {
@@ -29,7 +37,7 @@ pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
         }
         cursor = parent;
     }
-    let mut out = existing.unwrap_or_else(|| path.to_path_buf());
+    let mut out = existing.unwrap_or(anchored);
     for part in tail.into_iter().rev() {
         out.push(part);
     }
@@ -67,7 +75,8 @@ fn cached_normalized_data_dir() -> Option<&'static Path> {
 
 pub fn is_inside_data_dir(path: &Path) -> bool {
     let Some(norm_dir) = cached_normalized_data_dir() else {
-        return false;
+        // Fail closed if KanalCast config directory cannot be resolved.
+        return true;
     };
     let norm_target = normalize_path_for_compare(path);
     norm_target.starts_with(norm_dir)
@@ -75,7 +84,7 @@ pub fn is_inside_data_dir(path: &Path) -> bool {
 
 fn is_canonical_inside_data_dir(canon: &Path) -> bool {
     let Some(norm_dir) = cached_normalized_data_dir() else {
-        return false;
+        return true;
     };
     normalize_canonical_for_compare(canon).starts_with(norm_dir)
 }
@@ -96,12 +105,52 @@ fn has_ntfs_ads_colon(trimmed: &str) -> bool {
     false
 }
 
+fn is_windows_reserved_device_name(path: &Path) -> bool {
+    for comp in path.components() {
+        let std::path::Component::Normal(part) = comp else {
+            continue;
+        };
+        let raw = part.to_string_lossy();
+        let trimmed = raw.trim_end_matches([' ', '.']);
+        let stem = trimmed.split('.').next().unwrap_or(trimmed);
+        let upper = stem.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_unc_or_device_path(trimmed: &str, path: &Path) -> bool {
     let normalized = trimmed.replace('/', "\\");
     if normalized.starts_with(r"\\") {
         return true;
     }
-    if has_ntfs_ads_colon(trimmed) {
+    if has_ntfs_ads_colon(trimmed) || is_windows_reserved_device_name(path) {
         return true;
     }
     #[cfg(windows)]
@@ -193,10 +242,19 @@ pub fn validate_binary_name(bin: &str, expected_stem: &str) -> Result<(), String
             "Binary filename must be exactly '{expected_stem}' or '{expected_exe}' (got '{file_name}')."
         ));
     }
-    if (trimmed.contains('\\') || trimmed.contains('/')) && !path.is_file() {
-        return Err(format!(
-            "Configured {expected_stem} binary path does not point to an existing file."
-        ));
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlinks are not allowed for '{expected_stem}' binary path."
+                ));
+            }
+        }
+        if !path.is_file() {
+            return Err(format!(
+                "Configured {expected_stem} binary path does not point to an existing file."
+            ));
+        }
     }
     Ok(())
 }

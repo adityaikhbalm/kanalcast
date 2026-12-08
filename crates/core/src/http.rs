@@ -60,7 +60,7 @@ pub fn api_client() -> reqwest::Client {
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(60))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+                .expect("failed to build hardened API HTTP client")
         })
         .clone()
 }
@@ -78,7 +78,7 @@ pub fn upload_client() -> reqwest::Client {
                 .read_timeout(Duration::from_secs(120))
                 .timeout(Duration::from_secs(1800))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+                .expect("failed to build hardened upload HTTP client")
         })
         .clone()
 }
@@ -117,7 +117,7 @@ pub fn download_client() -> reqwest::Client {
                 .connect_timeout(Duration::from_secs(15))
                 .timeout(Duration::from_secs(1800))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
+                .expect("failed to build hardened download HTTP client")
         })
         .clone()
 }
@@ -244,18 +244,20 @@ fn is_forbidden_non_public_ip(ip: IpAddr) -> bool {
                 return is_forbidden_non_public_ip(IpAddr::V4(mapped));
             }
             let segs = v6.segments();
-            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b;
-            let is_6to4 = segs[0] == 0x2002;
+            // Default-deny IPv6: permit ONLY global unicast (`2000::/3`), excluding
+            // special-purpose sub-blocks (Teredo, benchmarking, ORCHID, documentation, 6to4).
+            let is_global_unicast = (segs[0] & 0xe000) == 0x2000;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_benchmarking = segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000;
+            let is_orchid = segs[0] == 0x2001 && (segs[1] & 0xfff0) == 0x0010;
             let is_docs = segs[0] == 0x2001 && segs[1] == 0x0db8;
-            v6.is_unspecified()
-                || v6.is_multicast()
-                || is_ula
-                || is_link_local
-                || is_nat64
-                || is_6to4
+            let is_6to4 = segs[0] == 0x2002;
+            !is_global_unicast
+                || is_teredo
+                || is_benchmarking
+                || is_orchid
                 || is_docs
+                || is_6to4
         }
     }
 }
@@ -475,7 +477,7 @@ fn secret_query_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier|key|code)=[^&\s"'<>,]+"#,
+            r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier|token|secret|password|key|code)=[^&\s"'<>,]+"#,
         )
         .unwrap()
     })
@@ -485,7 +487,7 @@ fn auth_header_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b(Bearer|OAuth|x-api-key|x-goog-api-key)(?:\s+|[:=]\s*)[A-Za-z0-9._\-~+/=,*]{8,}|\b(AWS4-HMAC-SHA256)\s+[^\r\n"']+"#,
+            r#"(?i)\b(Bearer|Basic|OAuth|x-api-key|x-goog-api-key)(?:\s+|[:=]\s*)[A-Za-z0-9._\-~+/=,*]{8,}|\b(AWS4-HMAC-SHA256)\s+[^\r\n"']+"#,
         )
         .unwrap()
     })
@@ -495,7 +497,7 @@ fn json_secret_field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|app_secret|secret_access_key|fb_exchange_token|code_verifier)"\s*:\s*")[^"]+(")"#,
+            r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|app_secret|secret_access_key|fb_exchange_token|code_verifier|password|webhook_url)"\s*:\s*")[^"]+(")"#,
         )
         .unwrap()
     })
@@ -504,19 +506,30 @@ fn json_secret_field_re() -> &'static Regex {
 fn provider_key_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|EAA[A-Za-z0-9]{16,}|(?:TH|IG)[A-Za-z0-9_\-]{16,}|ya29\.[A-Za-z0-9._\-]{12,}|1//0[A-Za-z0-9._\-]{12,}|act\.[A-Za-z0-9._\-]{12,}|rft\.[A-Za-z0-9._\-]{12,})"#)
+        Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|AKIA[0-9A-Z]{16}|EAA[A-Za-z0-9]{16,}|(?:TH|IG)[A-Za-z0-9_\-]{16,}|ya29\.[A-Za-z0-9._\-]{12,}|1//0[A-Za-z0-9._\-]{12,}|act\.[A-Za-z0-9._\-]{12,}|rft\.[A-Za-z0-9._\-]{12,})"#)
             .unwrap()
     })
 }
 
+fn webhook_secret_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)(https?://(?:discord\.com|discordapp\.com)/api/webhooks/)\S+|(https?://hooks\.slack\.com/services/)\S+|(https?://api\.telegram\.org/)bot[0-9]+:[A-Za-z0-9_\-]+"#,
+        )
+        .unwrap()
+    })
+}
+
 /// Redacts sensitive query params, R2 SigV4 signatures, auth headers, JSON secret fields,
-/// and echoed provider key prefixes before storing in SQLite, showing in UI toasts, or printing to CI logs.
+/// webhook URLs, and echoed provider key prefixes before storing in SQLite, showing in UI toasts, or printing to CI logs.
 pub fn sanitize_error_text(body: &str, max_chars: usize) -> String {
-    let step1 = secret_query_re().replace_all(body.trim(), "$1=[redacted]");
-    let step2 = auth_header_re().replace_all(&step1, "$1$2 [redacted]");
-    let step3 = json_secret_field_re().replace_all(&step2, "${1}[redacted]${2}");
-    let step4 = provider_key_prefix_re().replace_all(&step3, "[redacted-key]");
-    step4.chars().take(max_chars).collect()
+    let step1 = webhook_secret_path_re().replace_all(body.trim(), "$1$2$3[redacted-webhook]");
+    let step2 = secret_query_re().replace_all(&step1, "$1=[redacted]");
+    let step3 = auth_header_re().replace_all(&step2, "$1$2 [redacted]");
+    let step4 = json_secret_field_re().replace_all(&step3, "${1}[redacted]${2}");
+    let step5 = provider_key_prefix_re().replace_all(&step4, "[redacted-key]");
+    step5.chars().take(max_chars).collect()
 }
 
 /// Builds a compact, redacted preview snippet from an HTTP error response body.
@@ -740,5 +753,31 @@ mod tests {
         assert!(!clean.contains("AKIA12345678"));
         assert!(!clean.contains("AAQ1234567890abcdefXYZ"));
         assert!(!clean.contains("AAW9876543210fedcbaQRS"));
+    }
+
+    #[test]
+    fn ipv6_ssrf_allowlist_blocks_non_global_ranges() {
+        let parse = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(is_forbidden_non_public_ip(parse("fec0::1")));
+        assert!(is_forbidden_non_public_ip(parse("100::1")));
+        assert!(is_forbidden_non_public_ip(parse("64:ff9b:1::1")));
+        assert!(is_forbidden_non_public_ip(parse("2001:0::1")));
+        assert!(is_forbidden_non_public_ip(parse("2002:7f00:0001::1")));
+        assert!(is_forbidden_non_public_ip(parse("2001:db8::1")));
+        assert!(!is_forbidden_non_public_ip(parse("2606:4700:4700::1111")));
+    }
+
+    #[test]
+    fn sanitize_error_text_redacts_webhooks_basic_auth_and_akia() {
+        let raw = "POST https://discord.com/api/webhooks/123456/secretToken99 failed; \
+                   https://hooks.slack.com/services/T1/B2/SECRET3; \
+                   https://api.telegram.org/bot12345:AAbbCCddEE/sendMessage?chat_id=1; \
+                   Authorization: Basic dXNlcjpwYXNzMTIzNDU2; AKIAIOSFODNN7EXAMPLE";
+        let clean = sanitize_error_text(raw, 600);
+        assert!(!clean.contains("secretToken99"));
+        assert!(!clean.contains("SECRET3"));
+        assert!(!clean.contains("AAbbCCddEE"));
+        assert!(!clean.contains("dXNlcjpwYXNzMTIzNDU2"));
+        assert!(!clean.contains("AKIAIOSFODNN7EXAMPLE"));
     }
 }

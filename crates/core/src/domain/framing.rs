@@ -57,7 +57,7 @@ pub fn compute_montage_duration_sec(segments: &[MontageSegment], crossfade: bool
         .map(|s| (s.end_sec - s.start_sec).max(0.0))
         .sum();
     if crossfade && segments.len() > 1 {
-        let overlap = (segments.len() - 1) as f64 * 0.35;
+        let overlap = (segments.len() - 1) as f64 * 0.20;
         (total - overlap).max(0.5)
     } else {
         total
@@ -103,6 +103,6 @@ mod tests {
             },
         ];
         assert!((compute_montage_duration_sec(&segs, false) - 10.0).abs() < 1e-6);
-        assert!((compute_montage_duration_sec(&segs, true) - 9.65).abs() < 1e-6);
+        assert!((compute_montage_duration_sec(&segs, true) - 9.80).abs() < 1e-6);
     }
 }

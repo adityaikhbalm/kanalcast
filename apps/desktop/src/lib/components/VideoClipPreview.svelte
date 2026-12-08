@@ -28,7 +28,8 @@
     showFramingControls?: boolean;
     manualFocusCount?: number;
     onRangeChange: (start: number, end: number) => void;
-    onCropChange: (mode: VerticalCropMode, offset: number) => void;
+    onCropChange: (mode: VerticalCropMode, offset: number, recordHistory?: boolean) => void;
+    onPanStart?: () => void;
     onToggleAutoTrack?: (enabled: boolean) => void;
     onAnalyzeTrack?: () => void;
     onManualFocusClick?: (clipRelSec: number, centerXNorm: number) => void;
@@ -57,6 +58,7 @@
     manualFocusCount = 0,
     onRangeChange,
     onCropChange,
+    onPanStart,
     onToggleAutoTrack,
     onAnalyzeTrack,
     onManualFocusClick,
@@ -358,14 +360,15 @@
   }
 
   function setStartHere() {
-    const nextStart = Math.round(currentTime * 10) / 10;
-    const nextEnd = Math.max(nextStart + 5, endSec);
-    onRangeChange(nextStart, Math.min(nextEnd, safeDuration));
+    const maxStart = Math.max(0, safeDuration - 1);
+    const nextStart = Math.round(Math.max(0, Math.min(currentTime, maxStart)) * 10) / 10;
+    const nextEnd = Math.round(Math.min(safeDuration, Math.max(endSec, nextStart + 1)) * 10) / 10;
+    onRangeChange(nextStart, nextEnd);
   }
 
   function setEndHere() {
-    const nextEnd = Math.round(currentTime * 10) / 10;
-    if (nextEnd > startSec + 3) {
+    const nextEnd = Math.round(Math.min(safeDuration, currentTime) * 10) / 10;
+    if (nextEnd >= startSec + 1) {
       onRangeChange(startSec, nextEnd);
     }
   }
@@ -373,6 +376,7 @@
   function handleTimelineClick(e: MouseEvent) {
     const el = e.currentTarget as HTMLButtonElement;
     const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
     const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
     seekTo(ratio * safeDuration);
   }
@@ -625,7 +629,9 @@
               step="0.05"
               disabled={cropMode !== 'crop' || autoTrackFace}
               value={cropXOffset}
-              oninput={(e) => onCropChange(cropMode, parseFloat(e.currentTarget.value))}
+              onpointerdown={() => onPanStart?.()}
+              onkeydown={() => onPanStart?.()}
+              oninput={(e) => onCropChange(cropMode, parseFloat(e.currentTarget.value), false)}
             />
           </div>
         </div>

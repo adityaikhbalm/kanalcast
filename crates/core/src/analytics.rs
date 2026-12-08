@@ -20,23 +20,27 @@ pub fn build_algorithm_report(
 }
 
 /// Converts Meta's `online_followers` 24-hour array (keyed in Pacific Time `America/Los_Angeles`)
-/// into the user's configured local timezone (`tz`).
-pub fn shift_pacific_hours_to_tz(pacific_hours: &[u64], tz: Tz) -> Vec<u64> {
+/// into the user's configured local timezone (`tz`) at the specified reference instant.
+pub fn shift_pacific_hours_to_tz_at(
+    pacific_hours: &[u64],
+    tz: Tz,
+    at_utc: DateTime<Utc>,
+) -> Vec<u64> {
     if pacific_hours.len() != 24 {
         return Vec::new();
     }
-    let now_utc = Utc::now();
-    let pacific_offset = now_utc
+    let pacific_offset = at_utc
         .with_timezone(&chrono_tz::America::Los_Angeles)
         .offset()
         .fix()
         .local_minus_utc();
-    let local_offset = now_utc
+    let local_offset = at_utc
         .with_timezone(&tz)
         .offset()
         .fix()
         .local_minus_utc();
-    let delta_hours = ((local_offset - pacific_offset) / 3600).rem_euclid(24) as usize;
+    let delta_hours = (((local_offset - pacific_offset) as f64 / 3600.0).round() as i32)
+        .rem_euclid(24) as usize;
 
     let mut shifted = vec![0u64; 24];
     for (pacific_hr, &count) in pacific_hours.iter().enumerate() {
@@ -44,6 +48,12 @@ pub fn shift_pacific_hours_to_tz(pacific_hours: &[u64], tz: Tz) -> Vec<u64> {
         shifted[local_hr] = count;
     }
     shifted
+}
+
+/// Converts Meta's `online_followers` 24-hour array (keyed in Pacific Time `America/Los_Angeles`)
+/// into the user's configured local timezone (`tz`) using the current instant.
+pub fn shift_pacific_hours_to_tz(pacific_hours: &[u64], tz: Tz) -> Vec<u64> {
+    shift_pacific_hours_to_tz_at(pacific_hours, tz, Utc::now())
 }
 
 fn avg_view_ratio_pct(
@@ -76,9 +86,10 @@ pub fn build_algorithm_report_with_realtime(
     yt_trending_pulse: Option<&YoutubeTrendingPulse>,
 ) -> AlgorithmReport {
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::Asia::Jakarta);
+    let ig_ref_ts = ig_online_updated_at.unwrap_or_else(Utc::now);
     let ig_online_local = ig_online_followers_pacific
         .filter(|v| v.len() == 24 && v.iter().any(|&c| c > 0))
-        .map(|v| shift_pacific_hours_to_tz(&v, tz));
+        .map(|v| shift_pacific_hours_to_tz_at(&v, tz, ig_ref_ts));
 
     let mut summaries = Vec::new();
     let mut diagnostics = Vec::new();

@@ -31,6 +31,7 @@ pub struct R2Client {
     access_key_id: String,
     secret_access_key: String,
     encryption_key: Option<[u8; 32]>,
+    require_encryption: bool,
 }
 
 impl Drop for R2Client {
@@ -77,6 +78,7 @@ impl R2Client {
             access_key_id,
             secret_access_key,
             encryption_key,
+            require_encryption,
         })
     }
 
@@ -167,8 +169,27 @@ impl R2Client {
     }
 
     pub async fn put_bytes(&self, key: &str, bytes: Vec<u8>, content_type: &str) -> Result<()> {
+        let _ = self.put_bytes_if_match(key, bytes, content_type, None).await?;
+        Ok(())
+    }
+
+    /// Uploads bytes to R2 with an optional `If-Match` ETag precondition.
+    /// Returns `Ok(false)` on HTTP 412 Precondition Failed so callers can re-pull and merge.
+    pub async fn put_bytes_if_match(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        if_match: Option<&str>,
+    ) -> Result<bool> {
         let payload_hash = sha256_hex(&bytes);
-        let headers = self.sign_headers("PUT", key, &payload_hash, Some(content_type))?;
+        let mut headers = self.sign_headers("PUT", key, &payload_hash, Some(content_type))?;
+        if let Some(etag) = if_match.map(str::trim).filter(|e| !e.is_empty()) {
+            headers.insert(
+                reqwest::header::IF_MATCH,
+                HeaderValue::from_str(etag).map_err(|e| KanalCastError::Storage(e.to_string()))?,
+            );
+        }
         let resp = self
             .http
             .put(self.object_url(key))
@@ -177,6 +198,9 @@ impl R2Client {
             .send()
             .await?;
 
+        if resp.status().as_u16() == 412 {
+            return Ok(false);
+        }
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
@@ -185,7 +209,7 @@ impl R2Client {
                 error_snippet(&body, 300)
             )));
         }
-        Ok(())
+        Ok(true)
     }
 
     pub async fn upload_media_file(&self, local_path: &Path, key: &str) -> Result<()> {
@@ -227,6 +251,10 @@ impl R2Client {
     }
 
     pub async fn get_bytes(&self, key: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self.get_bytes_with_etag(key).await?.map(|(b, _)| b))
+    }
+
+    pub async fn get_bytes_with_etag(&self, key: &str) -> Result<Option<(Vec<u8>, Option<String>)>> {
         let payload_hash = sha256_hex(&[]);
         let headers = self.sign_headers("GET", key, &payload_hash, None)?;
         let resp = self
@@ -247,7 +275,12 @@ impl R2Client {
                 error_snippet(&body, 300)
             )));
         }
-        Ok(Some(resp.bytes().await?.to_vec()))
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        Ok(Some((resp.bytes().await?.to_vec(), etag)))
     }
 
     /// Streams an object directly from the private R2 bucket to a local file via SigV4 authenticated GET.
@@ -302,18 +335,36 @@ impl R2Client {
     /// Uploads the private scheduled job queue to R2 (AES-256-GCM encrypted when `KANALCAST_QUEUE_KEY` is set)
     /// so GitHub Actions cron can publish from a public repo without leaking titles or URLs into git.
     pub async fn push_queue(&self, jobs: &[ScheduledJob]) -> Result<()> {
+        let _ = self.push_queue_if_match(jobs, None).await?;
+        Ok(())
+    }
+
+    pub async fn push_queue_if_match(
+        &self,
+        jobs: &[ScheduledJob],
+        if_match: Option<&str>,
+    ) -> Result<bool> {
         let plain = serde_json::to_vec(jobs)?;
         let payload = self.seal_blob(QUEUE_OBJECT_KEY, &plain)?;
-        self.put_bytes(QUEUE_OBJECT_KEY, payload, "application/octet-stream")
-            .await
+        self.put_bytes_if_match(
+            QUEUE_OBJECT_KEY,
+            payload,
+            "application/octet-stream",
+            if_match,
+        )
+        .await
     }
 
     pub async fn pull_queue(&self) -> Result<Vec<ScheduledJob>> {
-        let Some(blob) = self.get_bytes(QUEUE_OBJECT_KEY).await? else {
-            return Ok(Vec::new());
+        Ok(self.pull_queue_with_etag().await?.0)
+    }
+
+    pub async fn pull_queue_with_etag(&self) -> Result<(Vec<ScheduledJob>, Option<String>)> {
+        let Some((blob, etag)) = self.get_bytes_with_etag(QUEUE_OBJECT_KEY).await? else {
+            return Ok((Vec::new(), None));
         };
         let plain = self.open_blob(QUEUE_OBJECT_KEY, &blob)?;
-        Ok(serde_json::from_slice(&plain)?)
+        Ok((serde_json::from_slice(&plain)?, etag))
     }
 
     pub async fn push_analytics(&self, snaps: &[VideoMetricSnapshot]) -> Result<()> {
@@ -348,6 +399,12 @@ impl R2Client {
             })?;
             open_aes256_gcm_with_aad(key, object_key.as_bytes(), blob)
         } else if blob.starts_with(b"KCENC1") {
+            if self.require_encryption {
+                return Err(KanalCastError::Crypto(
+                    "Refusing legacy KCENC1 R2 blob (missing AAD) while --require-encryption is enabled; re-sync queue with KCENC2."
+                        .into(),
+                ));
+            }
             let key = self.encryption_key.as_ref().ok_or_else(|| {
                 KanalCastError::Crypto(
                     "Remote R2 blob is encrypted; set KANALCAST_QUEUE_KEY to decrypt.".into(),
@@ -454,15 +511,17 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
 }
 
 pub fn parse_hex_key(hex_str: &str) -> Result<[u8; 32]> {
-    let raw = hex::decode(hex_str.trim())
+    let mut raw = hex::decode(hex_str.trim())
         .map_err(|e| KanalCastError::Crypto(format!("Invalid hex queue key: {e}")))?;
     if raw.len() != 32 {
+        raw.zeroize();
         return Err(KanalCastError::Crypto(
             "KANALCAST_QUEUE_KEY must be 64 hex characters (32 bytes).".into(),
         ));
     }
     let mut key = [0u8; 32];
     key.copy_from_slice(&raw);
+    raw.zeroize();
     Ok(key)
 }
 
@@ -556,6 +615,7 @@ mod tests {
             access_key_id: "AKIAEXAMPLE".into(),
             secret_access_key: "secret-example-key".into(),
             encryption_key: None,
+            require_encryption: false,
         }
     }
 

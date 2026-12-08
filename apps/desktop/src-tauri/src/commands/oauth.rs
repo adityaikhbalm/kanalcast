@@ -311,37 +311,39 @@ pub async fn oauth_complete_manual_cmd(
         );
     }
 
-    let pending = {
-        let guard = manual_state
-            .0
-            .lock()
-            .map_err(|_| "Manual OAuth state lock poisoned".to_string())?;
-        guard.clone()
-    };
-
-    let pend = pending
-        .as_ref()
-        .filter(|p| p.provider == prov)
-        .ok_or_else(|| {
-            "No active OAuth Step 1 session found for this provider. Click Step 1 first.".to_string()
-        })?;
-    if Utc::now() > pend.expires_at {
-        if let Ok(mut guard) = manual_state.0.lock() {
-            *guard = None;
-        }
-        return Err("OAuth Step 1 session expired (>10 minutes). Click Step 1 again.".to_string());
-    }
-
     let got_state = extract_oauth_state(&code_or_url).ok_or_else(|| {
         "Missing OAuth 'state' parameter. Click 'Copy Full URL' on the callback page (including ?code=...&state=...) and paste the full URL here."
             .to_string()
     })?;
-    if pend.state.is_empty() || !constant_time_eq(&got_state, &pend.state) {
-        return Err(
-            "OAuth state mismatch (possible CSRF or stale login link). Start Step 1 again."
-                .to_string(),
-        );
-    }
+
+    let pend = {
+        let mut guard = manual_state
+            .0
+            .lock()
+            .map_err(|_| "Manual OAuth state lock poisoned".to_string())?;
+        let Some(current) = guard.as_ref().filter(|p| p.provider == prov) else {
+            return Err(
+                "No active OAuth Step 1 session found for this provider. Click Step 1 first."
+                    .to_string(),
+            );
+        };
+        if Utc::now() > current.expires_at {
+            *guard = None;
+            return Err(
+                "OAuth Step 1 session expired (>10 minutes). Click Step 1 again.".to_string(),
+            );
+        }
+        if current.state.is_empty() || !constant_time_eq(&got_state, &current.state) {
+            return Err(
+                "OAuth state mismatch (possible CSRF or stale login link). Start Step 1 again."
+                    .to_string(),
+            );
+        }
+        // Atomically consume pending OAuth state on CSRF match so concurrent replays fail closed.
+        guard
+            .take()
+            .ok_or_else(|| "OAuth Step 1 session already consumed.".to_string())?
+    };
 
     let redir = pend.redirect_uri.clone();
     let _ = redirect_uri;

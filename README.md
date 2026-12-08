@@ -67,10 +67,10 @@ kanalcast/
 KanalCast is engineered to run safely on your own machine and remain **100% safe as a public repository**:
 
 - **Zero Central Server & Zero Telemetry**: Communicates directly from your device (or your own GitHub Actions runner) to official platform APIs.
-- **OS Credential Vault + Windows DPAPI**: Secrets live exclusively in **Windows Credential Manager** (`keyring`) with a Windows DPAPI-encrypted fallback (`KCDPAPI1`), never inside git or workspace backups.
-- **Private Cloudflare R2 (`KCENC2`) & Encrypted Backups (`KCBKP1`)**: Optional remote schedules and analytics snapshots live in your own **100% private** R2 bucket encrypted with AES-256-GCM bound to the object key via AAD (`KCENC2`), and local workspace `.zip` backups support optional AES-256-GCM passphrase encryption (`KCBKP1`, PBKDF2-HMAC-SHA256).
+- **OS Credential Vault + Local Fallbacks**: Secrets live in your OS Credential Manager (`keyring`), with a Windows DPAPI-encrypted fallback (`KCDPAPI1`) on Windows and a `0600`-permission local vault (`secrets.local.json`) fallback for headless Linux/macOS CLI environments; never inside git or workspace backups.
+- **Private Cloudflare R2 (`KCENC2`) & Encrypted Backups (`KCBKP2`)**: Optional remote schedules and analytics snapshots live in your own **100% private** R2 bucket encrypted with AES-256-GCM bound to the object key via AAD (`KCENC2`), and local workspace `.zip` backups support optional AES-256-GCM passphrase encryption (`KCBKP2`, 600k PBKDF2-HMAC-SHA256 + AAD, backward-compatible with `KCBKP1`).
 - **Cryptographic Integrity**: Desktop auto-updates verify **Ed25519** signatures before installation (`latest.json` + `.sig`), release binaries ship with `SHA256SUMS.txt`, and the 1-click FFmpeg installer, offline `whisper.cpp` binaries, GGML models, and ONNX Vision model packs are verified against pinned **SHA-256** checksums.
-- **Hardened Networking & CI/CD**: Automatic redirects disabled on API/upload clients, SSRF/private-IP blocking on custom endpoints via Safe DNS resolution, explicit HTTPS host allowlist for failure alert webhooks, strict Tauri CSP and `https://*` URL opener allowlist, sanitized OAuth/API error messages, and 40-char SHA-pinned GitHub Actions with `cargo --locked`.
+- **Hardened Networking & CI/CD**: Automatic redirects disabled on API/upload clients, SSRF/private-IP blocking on custom endpoints via Safe DNS resolution, explicit HTTPS host allowlist for failure alert webhooks, strict Tauri CSP and explicit HTTPS domain allowlist in the desktop opener (`capabilities/default.json`), sanitized OAuth/API error messages, and 40-char SHA-pinned GitHub Actions with `cargo --locked`.
 
 ## Quick Start
 
@@ -84,20 +84,21 @@ Visit the [Releases](https://github.com/adityaikhbalm/kanalcast/releases) page t
 ### Build Locally (Optional)
 
 ```bash
-# Run Rust clippy & unit tests (locked dependencies)
-cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked -p kanalcast-core -p kanalcast-cli
-
-# Run CLI
-cargo run --locked -p kanalcast-cli -- status
-
-# Run frontend type-check, unit tests, and build
+# 1. Install frontend dependencies, type-check, test, and build UI bundle first
+#    (required before workspace Rust checks because Tauri embeds `apps/desktop/dist`)
 pnpm install --frozen-lockfile
 pnpm check:ui
 pnpm test:ui
 pnpm build:ui
 
-# Run Desktop GUI in dev mode
+# 2. Run Rust clippy & unit tests (locked dependencies)
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked -p kanalcast-core -p kanalcast-cli
+
+# 3. Run CLI
+cargo run --locked -p kanalcast-cli -- status
+
+# 4. Run Desktop GUI in dev mode
 pnpm tauri:dev
 ```
 

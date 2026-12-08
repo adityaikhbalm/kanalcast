@@ -7,12 +7,14 @@ use crate::http::{
 };
 use crate::media::MediaEngine;
 use crate::models::{TranscriptResult, WhisperOfflineModelInfo, WhisperStatus, WordTimestamp};
+use crate::process_guard::{BackgroundConcurrency, ChildKillGuard};
 use crate::seo::is_localhost_url;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
@@ -274,7 +276,8 @@ where
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let part_path = dest.with_extension("part");
+    let part_path = dest.with_extension(format!("{}.part", Uuid::new_v4()));
+    const MAX_WHISPER_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
     let mut resp = client.get(url).send().await?;
     let status = resp.status();
     if !status.is_success() {
@@ -285,15 +288,27 @@ where
     }
 
     let total_bytes = resp.content_length().unwrap_or(0);
+    if total_bytes > MAX_WHISPER_DOWNLOAD_BYTES {
+        return Err(KanalCastError::Media(format!(
+            "Download '{stage}' exceeds 1 GiB safety limit."
+        )));
+    }
     let mut file = tokio::fs::File::create(&part_path).await?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
     let mut last_reported_pct: u8 = 255;
 
     while let Some(chunk) = resp.chunk().await? {
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        if downloaded > MAX_WHISPER_DOWNLOAD_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err(KanalCastError::Media(format!(
+                "Download '{stage}' exceeded 1 GiB safety limit."
+            )));
+        }
         file.write_all(&chunk).await?;
         hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
         let pct = downloaded
             .saturating_mul(100)
             .checked_div(total_bytes)
@@ -405,6 +420,7 @@ pub async fn download_offline_bundle<F>(
 where
     F: FnMut(WhisperDownloadProgress),
 {
+    let _permit = BackgroundConcurrency::global().acquire_network_io().await;
     let spec = find_offline_model(model_id).ok_or_else(|| {
         KanalCastError::Config(format!(
             "Unknown offline Whisper model '{model_id}'. Supported: large-v3-turbo-q5_0, small-q5_1, base."
@@ -508,6 +524,10 @@ pub fn save_words_sidecar(srt_path: &Path, words: &[WordTimestamp]) -> Result<()
 
 pub fn load_words_sidecar(srt_path: &Path) -> Option<Vec<WordTimestamp>> {
     let sidecar = words_sidecar_path(srt_path);
+    let sym = std::fs::symlink_metadata(&sidecar).ok()?;
+    if sym.file_type().is_symlink() {
+        return None;
+    }
     let meta = std::fs::metadata(&sidecar).ok()?;
     if !meta.is_file() || meta.len() > 5 * 1024 * 1024 {
         return None;
@@ -776,7 +796,7 @@ async fn transcribe_video_offline_detailed(
         .map(|n| (n.get() / 2).clamp(2, 8))
         .unwrap_or(4);
 
-    let output = tokio::task::spawn_blocking(move || {
+    let (success, stderr_tail) = tokio::task::spawn_blocking(move || -> Result<(bool, String)> {
         let mut cmd = Command::new(&cli_clone);
         cmd.arg("-m")
             .arg(&model_clone)
@@ -790,7 +810,9 @@ async fn transcribe_video_offline_detailed(
             .arg("-oj")
             .arg("-ojf")
             .arg("-of")
-            .arg(&prefix_run);
+            .arg(&prefix_run)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
         if let Some(parent) = cli_clone.parent() {
             cmd.current_dir(parent);
         }
@@ -798,17 +820,31 @@ async fn transcribe_video_offline_detailed(
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        cmd.output()
+        let mut child = ChildKillGuard::new(
+            cmd.spawn()
+                .map_err(|e| KanalCastError::Media(format!("Failed to launch whisper-cli: {e}")))?,
+        );
+        let mut tail: VecDeque<String> = VecDeque::with_capacity(24);
+        if let Some(stderr) = child.as_mut().and_then(|c| c.stderr.take()) {
+            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                if tail.len() >= 24 {
+                    tail.pop_front();
+                }
+                tail.push_back(line);
+            }
+        }
+        let status = child
+            .wait()
+            .map_err(|e| KanalCastError::Media(format!("Failed waiting for whisper-cli: {e}")))?;
+        Ok((status.success(), tail.into_iter().collect::<Vec<_>>().join("\n")))
     })
     .await
-    .map_err(|e| KanalCastError::Media(format!("Offline Whisper task failed: {e}")))?
-    .map_err(|e| KanalCastError::Media(format!("Failed to launch whisper-cli: {e}")))?;
+    .map_err(|e| KanalCastError::Media(format!("Offline Whisper task failed: {e}")))??;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    if !success {
         return Err(KanalCastError::Media(format!(
             "Offline Whisper failed: {}",
-            stderr.chars().take(400).collect::<String>()
+            stderr_tail.chars().take(400).collect::<String>()
         )));
     }
 

@@ -348,7 +348,7 @@ pub fn format_utterances_for_llm(
             }
         }
         if !out.is_empty() {
-            if out.len() + lines[idx].len() + 1 > max_chars {
+            if out.chars().count() + lines[idx].chars().count() + 1 > max_chars {
                 break;
             }
             out.push('\n');
@@ -425,10 +425,12 @@ pub(super) fn refine_segment_with_pauses(
     let raw_start = utterances[start_idx].start_sec;
     let raw_end = utterances[end_idx].end_sec;
 
-    let lead_sil = silence_spans
+    let lead_idx = silence_spans.partition_point(|&(_, se)| se < raw_start - 0.30);
+    let lead_sil = silence_spans[lead_idx..]
         .iter()
         .copied()
-        .filter(|&(ss, se)| se >= raw_start - 0.30 && ss <= raw_start + 0.08 && se >= ss)
+        .take_while(|&(ss, _)| ss <= raw_start + 0.08)
+        .filter(|&(ss, se)| se >= raw_start - 0.30 && se >= ss)
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut refined_start = match lead_sil {
         Some((ss, se)) => (se - 0.10).max(ss + 0.02),
@@ -440,10 +442,12 @@ pub(super) fn refine_segment_with_pauses(
         refined_start = refined_start.max((prev_end + 0.03).min(raw_start));
     }
 
-    let tail_sil = silence_spans
+    let tail_idx = silence_spans.partition_point(|&(ss, _)| ss < raw_end - 0.08);
+    let tail_sil = silence_spans[tail_idx..]
         .iter()
         .copied()
-        .filter(|&(ss, se)| ss >= raw_end - 0.08 && ss <= raw_end + 0.35 && se >= ss)
+        .take_while(|&(ss, _)| ss <= raw_end + 0.35)
+        .filter(|&(ss, se)| se >= ss)
         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut refined_end = match tail_sil {
         Some((ss, se)) => (ss + 0.14).min(se - 0.02),

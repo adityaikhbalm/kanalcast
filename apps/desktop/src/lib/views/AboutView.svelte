@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { openExternalUrl } from '../api';
+  import { APP_VERSION, openExternalUrl } from '../api';
   import BrandMark from '../components/BrandMark.svelte';
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
@@ -31,7 +31,7 @@
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   let autoUpdateEnabled = $derived(status?.config.auto_update_enabled !== false);
-  let installedVersion = $derived(status?.version ?? '0.4.0');
+  let installedVersion = $derived(status?.version ?? APP_VERSION);
 
   let ffmpegSummary = $derived.by(() => {
     const raw = status?.ffmpeg_version;
