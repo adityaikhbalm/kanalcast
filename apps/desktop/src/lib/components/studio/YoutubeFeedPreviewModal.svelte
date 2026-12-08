@@ -16,13 +16,46 @@
   let layoutMode = $state<'mobile' | 'desktop'>('mobile');
   let feedTheme = $state<'dark' | 'light'>('dark');
   let closeBtn = $state<HTMLButtonElement | null>(null);
+  let cardEl = $state<HTMLDivElement | null>(null);
+  let previouslyFocused: HTMLElement | null = null;
 
   let displayTitle = $derived(title.trim() || i18n.t.studio.ytTitlePlaceholder);
   let durText = $derived(formatDuration(durationSec || 612));
 
+  function handleDialogKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    if (e.key === 'Tab' && cardEl) {
+      const focusables = Array.from(
+        cardEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
   $effect(() => {
-    if (open && closeBtn) {
-      closeBtn.focus();
+    if (open) {
+      previouslyFocused = document.activeElement as HTMLElement | null;
+      if (closeBtn) closeBtn.focus();
+      return () => {
+        previouslyFocused?.focus();
+        previouslyFocused = null;
+      };
     }
   });
 </script>
@@ -46,14 +79,9 @@
     onclick={(e) => {
       if (e.target === e.currentTarget) onClose();
     }}
-    onkeydown={(e) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
-    }}
+    onkeydown={handleDialogKeydown}
   >
-    <div class="yt-modal-card panel">
+    <div bind:this={cardEl} class="yt-modal-card panel">
       <div class="yt-modal-head">
         <div>
           <h3 class="section-title">{i18n.t.studio.ytFeedModalTitle}</h3>
@@ -64,7 +92,7 @@
           type="button"
           class="btn btn-sm btn-ghost"
           onclick={onClose}
-          aria-label="Close"
+          aria-label={i18n.t.chrome.closeBtn}
         >
           <Icon name="close" size={15} />
         </button>
@@ -115,11 +143,11 @@
           <div class="yt-mobile-shell">
             <div class="yt-thumb-box">
               {#if thumbUrl}
-                <img src={thumbUrl} alt="Thumbnail preview" class="yt-thumb-img" />
+                <img src={thumbUrl} alt={i18n.t.studio.thumbPreviewAlt} class="yt-thumb-img" />
               {:else}
                 <div class="yt-thumb-empty">
                   <Icon name="film" size={26} />
-                  <span>16:9 Thumbnail</span>
+                  <span>{i18n.t.studio.thumb16x9Label}</span>
                 </div>
               {/if}
               <span class="yt-dur mono">{durText}</span>
@@ -139,7 +167,7 @@
             <div class="yt-desktop-card active-card">
               <div class="yt-thumb-box rounded">
                 {#if thumbUrl}
-                  <img src={thumbUrl} alt="Thumbnail preview" class="yt-thumb-img" />
+                  <img src={thumbUrl} alt={i18n.t.studio.thumbPreviewAlt} class="yt-thumb-img" />
                 {:else}
                   <div class="yt-thumb-empty">
                     <Icon name="film" size={24} />

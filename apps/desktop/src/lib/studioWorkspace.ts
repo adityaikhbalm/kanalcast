@@ -25,9 +25,14 @@ export function sanitizeProjectFileBaseName(name: string): string {
   return (cleaned || 'kanalcast_project').slice(0, 64);
 }
 
-export function parseWorkspaceSnapshot(raw: string): StudioWorkspaceSnapshot | null {
+export function parseWorkspaceSnapshot(
+  raw: string | Record<string, unknown> | StudioWorkspaceSnapshot | null | undefined,
+): StudioWorkspaceSnapshot | null {
   try {
-    const parsed = JSON.parse(raw) as Partial<StudioWorkspaceSnapshot> | null;
+    if (!raw) return null;
+    const parsed = (
+      typeof raw === 'string' ? JSON.parse(raw) : raw
+    ) as Partial<StudioWorkspaceSnapshot> | null;
     if (!parsed || typeof parsed !== 'object') return null;
     if (!parsed.project || typeof parsed.project !== 'object') return null;
     if (typeof parsed.project.id !== 'string' || !parsed.project.id.trim()) return null;

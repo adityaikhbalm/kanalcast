@@ -1,16 +1,24 @@
-use crate::config::{data_dir, AppConfig};
+use crate::config::{atomic_rename_with_retry, data_dir, AppConfig};
 use crate::error::{KanalCastError, Result};
 use crate::http::download_client;
 use crate::models::{VisionDownloadProgress, VisionModelInfo, VisionStatus};
+use crate::path_safety::TempFileGuard;
 use crate::process_guard::BackgroundConcurrency;
 use sha2::{Digest, Sha256};
+#[cfg(feature = "vision-onnx")]
 use std::borrow::Cow;
+#[cfg(feature = "vision-onnx")]
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+#[cfg(feature = "vision-onnx")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "vision-onnx")]
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
+use std::time::Duration;
+#[cfg(feature = "vision-onnx")]
+use std::time::{Instant, SystemTime};
 use tokio::io::AsyncWriteExt;
+#[cfg(feature = "vision-onnx")]
 use tract_onnx::prelude::*;
 use uuid::Uuid;
 
@@ -256,6 +264,7 @@ where
         tokio::fs::create_dir_all(parent).await?;
     }
     let part_path = dest.with_extension(format!("onnx.{}.part", Uuid::new_v4()));
+    let mut part_guard = TempFileGuard::new(part_path.clone());
     let max_bytes: u64 = ((spec.size_mb as u64).max(16) * 2).max(256) * 1_048_576;
     let mut resp = client.get(spec.url).send().await?;
     let status = resp.status();
@@ -284,7 +293,6 @@ where
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > max_bytes {
             drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(KanalCastError::Media(format!(
                 "Vision model '{}' download exceeded safety limit.",
                 spec.id
@@ -309,20 +317,22 @@ where
         }
     }
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
 
     let actual_hex = hex::encode(hasher.finalize());
     if !actual_hex.eq_ignore_ascii_case(spec.sha256) {
-        let _ = std::fs::remove_file(&part_path);
         return Err(KanalCastError::Media(format!(
             "SHA-256 verification failed for {}: expected {}, got {actual_hex}",
             spec.id, spec.sha256
         )));
     }
-    if dest.exists() {
-        let _ = std::fs::remove_file(dest);
-    }
-    std::fs::rename(&part_path, dest)?;
+    let part_clone = part_path.clone();
+    let dest_clone = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || atomic_rename_with_retry(&part_clone, &dest_clone))
+        .await
+        .map_err(|e| KanalCastError::Media(format!("Vision model rename worker failed: {e}")))??;
+    part_guard.disarm();
     Ok(())
 }
 
@@ -346,11 +356,14 @@ where
     }
     let client = download_client();
     download_onnx_with_progress(&client, spec, &dest, on_progress).await?;
-    if let Ok(mut cache) = model_cache().lock() {
-        cache.retain(|(k, _)| k.id != spec.id);
-    }
-    if let Ok(mut failed) = failed_model_cache().lock() {
-        failed.remove(spec.id);
+    #[cfg(feature = "vision-onnx")]
+    {
+        if let Ok(mut cache) = model_cache().lock() {
+            cache.retain(|entry| entry.key.id != spec.id);
+        }
+        if let Ok(mut failed) = failed_model_cache().lock() {
+            failed.remove(spec.id);
+        }
     }
     Ok(dest)
 }
@@ -374,24 +387,59 @@ where
 }
 
 pub fn clear_vision_cache() {
-    if let Ok(mut cache) = model_cache().lock() {
-        cache.clear();
+    #[cfg(feature = "vision-onnx")]
+    {
+        if let Ok(mut cache) = model_cache().lock() {
+            cache.clear();
+        }
+        if let Ok(mut failed) = failed_model_cache().lock() {
+            failed.clear();
+        }
     }
-    if let Ok(mut failed) = failed_model_cache().lock() {
-        failed.clear();
+}
+
+/// Evicts compiled ONNX plans that have not been used within `max_idle` so idle sessions
+/// release 100-480 MB of native RSS when the user switches away or minimizes the window.
+pub fn evict_idle_vision_models(max_idle: Duration) -> usize {
+    #[cfg(feature = "vision-onnx")]
+    {
+        let now = Instant::now();
+        if let Ok(mut cache) = model_cache().lock() {
+            let before = cache.len();
+            cache.retain(|entry| now.saturating_duration_since(entry.last_used) < max_idle);
+            return before.saturating_sub(cache.len());
+        }
     }
+    #[cfg(not(feature = "vision-onnx"))]
+    let _ = max_idle;
+    0
 }
 
 pub fn delete_vision_model(model_id: &str) -> Result<bool> {
     let spec = find_vision_model(model_id).ok_or_else(|| {
         KanalCastError::Config(format!("Unknown vision ONNX model '{model_id}'."))
     })?;
-    let dest = vision_models_dir()?.join(spec.filename);
-    if let Ok(mut cache) = model_cache().lock() {
-        cache.retain(|(k, _)| k.id != spec.id);
+    let dir = vision_models_dir()?;
+    let dest = dir.join(spec.filename);
+    #[cfg(feature = "vision-onnx")]
+    {
+        if let Ok(mut cache) = model_cache().lock() {
+            cache.retain(|entry| entry.key.id != spec.id);
+        }
+        if let Ok(mut failed) = failed_model_cache().lock() {
+            failed.remove(spec.id);
+        }
     }
-    if let Ok(mut failed) = failed_model_cache().lock() {
-        failed.remove(spec.id);
+    let stem = spec.filename.strip_suffix(".onnx").unwrap_or(spec.filename);
+    let part_prefix = format!("{stem}.onnx.");
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for ent in rd.flatten() {
+            let fname = ent.file_name();
+            let s = fname.to_string_lossy();
+            if s.starts_with(&part_prefix) && s.ends_with(".part") {
+                let _ = std::fs::remove_file(ent.path());
+            }
+        }
     }
     if dest.exists() {
         std::fs::remove_file(&dest)?;
@@ -400,8 +448,10 @@ pub fn delete_vision_model(model_id: &str) -> Result<bool> {
     Ok(false)
 }
 
+#[cfg(feature = "vision-onnx")]
 pub type RunnablePlan = Arc<TypedRunnableModel>;
 
+#[cfg(feature = "vision-onnx")]
 #[derive(Clone, PartialEq, Eq)]
 struct VisionCacheKey {
     id: String,
@@ -409,18 +459,29 @@ struct VisionCacheKey {
     modified: Option<SystemTime>,
 }
 
-const MAX_CACHED_VISION_MODELS: usize = 3;
+#[cfg(feature = "vision-onnx")]
+struct CachedVisionEntry {
+    key: VisionCacheKey,
+    plan: RunnablePlan,
+    last_used: Instant,
+}
 
-fn model_cache() -> &'static Mutex<VecDeque<(VisionCacheKey, RunnablePlan)>> {
-    static CACHE: OnceLock<Mutex<VecDeque<(VisionCacheKey, RunnablePlan)>>> = OnceLock::new();
+#[cfg(feature = "vision-onnx")]
+const MAX_CACHED_VISION_MODELS: usize = 2;
+
+#[cfg(feature = "vision-onnx")]
+fn model_cache() -> &'static Mutex<VecDeque<CachedVisionEntry>> {
+    static CACHE: OnceLock<Mutex<VecDeque<CachedVisionEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_CACHED_VISION_MODELS)))
 }
 
+#[cfg(feature = "vision-onnx")]
 fn failed_model_cache() -> &'static Mutex<HashSet<String>> {
     static FAILED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     FAILED.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+#[cfg(feature = "vision-onnx")]
 pub fn load_onnx_plan(path: &Path, input_w: usize, input_h: usize) -> Result<RunnablePlan> {
     let mut model = onnx()
         .with_ignore_value_info(true)
@@ -441,6 +502,7 @@ pub fn load_onnx_plan(path: &Path, input_w: usize, input_h: usize) -> Result<Run
         .map_err(|e| KanalCastError::Media(format!("ONNX runnable compile error: {e}")))
 }
 
+#[cfg(feature = "vision-onnx")]
 fn get_cached_plan(spec: &VisionModelSpec, path: &Path) -> Result<RunnablePlan> {
     let meta = std::fs::metadata(path).ok();
     let cache_key = VisionCacheKey {
@@ -448,10 +510,12 @@ fn get_cached_plan(spec: &VisionModelSpec, path: &Path) -> Result<RunnablePlan> 
         size_bytes: meta.as_ref().map(|m| m.len()).unwrap_or(0),
         modified: meta.and_then(|m| m.modified().ok()),
     };
+    let now = Instant::now();
     if let Ok(mut guard) = model_cache().lock() {
-        if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
-            if let Some(entry) = guard.remove(pos) {
-                let plan = Arc::clone(&entry.1);
+        if let Some(pos) = guard.iter().position(|e| e.key == cache_key) {
+            if let Some(mut entry) = guard.remove(pos) {
+                entry.last_used = now;
+                let plan = Arc::clone(&entry.plan);
                 guard.push_back(entry);
                 return Ok(plan);
             }
@@ -459,15 +523,20 @@ fn get_cached_plan(spec: &VisionModelSpec, path: &Path) -> Result<RunnablePlan> 
     }
     let compiled = load_onnx_plan(path, spec.input_w, spec.input_h)?;
     if let Ok(mut guard) = model_cache().lock() {
-        guard.retain(|(k, _)| k.id != spec.id);
+        guard.retain(|e| e.key.id != spec.id);
         while guard.len() >= MAX_CACHED_VISION_MODELS {
             guard.pop_front();
         }
-        guard.push_back((cache_key, Arc::clone(&compiled)));
+        guard.push_back(CachedVisionEntry {
+            key: cache_key,
+            plan: Arc::clone(&compiled),
+            last_used: now,
+        });
     }
     Ok(compiled)
 }
 
+#[cfg(feature = "vision-onnx")]
 fn tvalue_borrow_f32(tv: &TValue) -> Result<Cow<'_, [f32]>> {
     let view = tv
         .to_plain_array_view::<f32>()
@@ -522,21 +591,30 @@ pub struct VisionDetection {
     pub mouth_y_norm: Option<f32>,
 }
 
-/// Bilinear resize of source RGB24 image into NCHW float32 tensor with top-left letterbox padding.
-pub fn preprocess_letterbox_nchw(
+/// Bilinear resize of source RGB24 image into a pre-allocated NCHW float32 buffer with top-left
+/// letterbox padding (zero per-frame heap allocations).
+pub fn preprocess_letterbox_nchw_into(
     rgb: &[u8],
     src_dims: (usize, usize),
     dst_dims: (usize, usize),
     swap_rb: bool,
     normalize_0_1: bool,
     pad_value: f32,
-) -> (Vec<f32>, f32, usize, usize) {
+    out: &mut [f32],
+) -> (f32, usize, usize) {
     let (src_w, src_h) = src_dims;
     let (dst_w, dst_h) = dst_dims;
-    let plane = dst_w * dst_h;
-    let mut out = vec![pad_value; 3 * plane];
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return (out, 1.0, dst_w, dst_h);
+    out.fill(pad_value);
+    let required_rgb = src_w.saturating_mul(src_h).saturating_mul(3);
+    let required_out = dst_w.saturating_mul(dst_h).saturating_mul(3);
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || rgb.len() < required_rgb
+        || out.len() < required_out
+    {
+        return (1.0, dst_w, dst_h);
     }
 
     let r_w = (dst_w as f32) / (src_w as f32);
@@ -555,6 +633,30 @@ pub fn preprocess_letterbox_nchw(
         new_h,
         swap_rb,
         inv_scale,
+        &mut out[..required_out],
+    );
+    (scale, new_w, new_h)
+}
+
+/// Bilinear resize of source RGB24 image into NCHW float32 tensor with top-left letterbox padding.
+pub fn preprocess_letterbox_nchw(
+    rgb: &[u8],
+    src_dims: (usize, usize),
+    dst_dims: (usize, usize),
+    swap_rb: bool,
+    normalize_0_1: bool,
+    pad_value: f32,
+) -> (Vec<f32>, f32, usize, usize) {
+    let (dst_w, dst_h) = dst_dims;
+    let plane = dst_w.saturating_mul(dst_h);
+    let mut out = vec![pad_value; plane.saturating_mul(3)];
+    let (scale, new_w, new_h) = preprocess_letterbox_nchw_into(
+        rgb,
+        src_dims,
+        dst_dims,
+        swap_rb,
+        normalize_0_1,
+        pad_value,
         &mut out,
     );
     (out, scale, new_w, new_h)
@@ -570,8 +672,9 @@ pub fn preprocess_stretch_nchw(
     swap_rb: bool,
     normalize_0_1: bool,
 ) -> Vec<f32> {
-    let mut out = vec![0.0_f32; 3 * dst_w * dst_h];
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+    let required_rgb = src_w.saturating_mul(src_h).saturating_mul(3);
+    let mut out = vec![0.0_f32; 3 * dst_w.saturating_mul(dst_h)];
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || rgb.len() < required_rgb {
         return out;
     }
     let inv_scale = if normalize_0_1 { 1.0 / 255.0 } else { 1.0 };
@@ -972,21 +1075,31 @@ pub fn decode_anime_head_yolo_output(
     decode_anime_head_yolo_letterbox(data, shape, (input_w, input_h), 1.0, conf_thresh)
 }
 
+#[cfg(feature = "vision-onnx")]
+struct ModelScratch {
+    state: Box<dyn tract_onnx::tract_core::runtime::State>,
+    input_tensor: Arc<Tensor>,
+}
+
+#[cfg(feature = "vision-onnx")]
 struct ResolvedVisionModel {
     spec: &'static VisionModelSpec,
-    plan: RunnablePlan,
     yolox_grid: Option<Vec<(f32, f32, f32)>>,
+    scratch: Mutex<ModelScratch>,
     failed: AtomicBool,
 }
 
 /// Pre-resolved ONNX detector session constructed once per clip analysis so per-frame inference
-/// never repeats directory lookups, filesystem stats, mutex locks, or YOLOX grid allocation.
+/// never repeats directory lookups, filesystem stats, `SimpleState` allocation, or input buffer churn.
 pub struct VisionSession {
+    #[cfg(feature = "vision-onnx")]
     models: Vec<ResolvedVisionModel>,
+    #[cfg(feature = "vision-onnx")]
     is_auto_mode: bool,
 }
 
 impl VisionSession {
+    #[cfg(feature = "vision-onnx")]
     pub fn load(subject_mode: &str, model_tier: &str) -> Result<Self> {
         let dir = vision_models_dir()?;
         let ids = required_model_ids(subject_mode, model_tier);
@@ -1007,6 +1120,23 @@ impl VisionSession {
             }
             match get_cached_plan(spec, &path) {
                 Ok(plan) => {
+                    let state = match tract_onnx::tract_core::runtime::Runnable::spawn(&plan) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            eprintln!("Vision model '{}' state init skipped: {e}", spec.id);
+                            if let Ok(mut failed) = failed_model_cache().lock() {
+                                failed.insert(spec.id.to_string());
+                            }
+                            continue;
+                        }
+                    };
+                    let input_tensor = match Tensor::zero::<f32>(&[1, 3, spec.input_h, spec.input_w]) {
+                        Ok(t) => Arc::new(t),
+                        Err(e) => {
+                            eprintln!("Vision model '{}' scratch tensor skipped: {e}", spec.id);
+                            continue;
+                        }
+                    };
                     let yolox_grid = if spec.kind == VisionModelKind::YoloX {
                         Some(build_yolox_grid(spec.input_w, spec.input_h))
                     } else {
@@ -1014,8 +1144,11 @@ impl VisionSession {
                     };
                     models.push(ResolvedVisionModel {
                         spec,
-                        plan,
                         yolox_grid,
+                        scratch: Mutex::new(ModelScratch {
+                            state,
+                            input_tensor,
+                        }),
                         failed: AtomicBool::new(false),
                     });
                 }
@@ -1034,10 +1167,23 @@ impl VisionSession {
         })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.models.is_empty()
+    #[cfg(not(feature = "vision-onnx"))]
+    pub fn load(_subject_mode: &str, _model_tier: &str) -> Result<Self> {
+        Ok(Self {})
     }
 
+    pub fn is_empty(&self) -> bool {
+        #[cfg(feature = "vision-onnx")]
+        {
+            self.models.is_empty()
+        }
+        #[cfg(not(feature = "vision-onnx"))]
+        {
+            true
+        }
+    }
+
+    #[cfg(feature = "vision-onnx")]
     pub fn infer_on_rgb_frame(
         &self,
         rgb: &[u8],
@@ -1058,8 +1204,6 @@ impl VisionSession {
                         && model.spec.kind == VisionModelKind::YuNet
                         && dets.iter().any(|d| d.score >= 0.75);
                     all_dets.extend(dets);
-                    // In `auto` mode, YuNet runs first (~2 ms). If a clear human face is already
-                    // locked with >=0.75 confidence, skip the much heavier YOLOX/AnimeHead passes.
                     if high_conf_human_face {
                         break;
                     }
@@ -1076,14 +1220,19 @@ impl VisionSession {
 
         (all_dets, active_ids)
     }
+
+    #[cfg(not(feature = "vision-onnx"))]
+    pub fn infer_on_rgb_frame(
+        &self,
+        _rgb: &[u8],
+        _src_w: usize,
+        _src_h: usize,
+    ) -> (Vec<VisionDetection>, Vec<&'static str>) {
+        (Vec::new(), Vec::new())
+    }
 }
 
-fn nchw_vec_to_tensor(data: Vec<f32>, input_h: usize, input_w: usize, label: &str) -> Result<Tensor> {
-    let arr = tract_ndarray::Array4::from_shape_vec((1, 3, input_h, input_w), data)
-        .map_err(|e| KanalCastError::Media(format!("{label} tensor err: {e}")))?;
-    Ok(Tensor::from(arr))
-}
-
+#[cfg(feature = "vision-onnx")]
 fn run_resolved_model_on_rgb(
     model: &ResolvedVisionModel,
     rgb: &[u8],
@@ -1092,21 +1241,47 @@ fn run_resolved_model_on_rgb(
 ) -> Result<Vec<VisionDetection>> {
     let spec = model.spec;
     let mut dets = Vec::new();
+    let mut scratch = model
+        .scratch
+        .lock()
+        .map_err(|_| KanalCastError::Media("Vision model scratch lock poisoned.".into()))?;
+
+    let (swap_rb, normalize_0_1, pad_value, label) = match spec.kind {
+        VisionModelKind::YuNet => (true, false, 0.0, "YuNet"),
+        VisionModelKind::YoloX => (true, false, 114.0, "YOLOX"),
+        VisionModelKind::AnimeHeadYolo => (false, true, 114.0 / 255.0, "AnimeHead"),
+    };
+
+    // Mutate the pre-allocated `[1, 3, H, W]` input tensor in place so per-frame preprocessing
+    // performs zero heap allocations.
+    let scale = {
+        let tensor_mut = Arc::make_mut(&mut scratch.input_tensor);
+        let mut plain = tensor_mut
+            .try_as_plain_ram_mut()
+            .map_err(|e| KanalCastError::Media(format!("{label} scratch plain err: {e}")))?;
+        let slice = plain
+            .as_slice_mut::<f32>()
+            .map_err(|e| KanalCastError::Media(format!("{label} scratch slice err: {e}")))?;
+        let (sc, _, _) = preprocess_letterbox_nchw_into(
+            rgb,
+            (src_w, src_h),
+            (spec.input_w, spec.input_h),
+            swap_rb,
+            normalize_0_1,
+            pad_value,
+            slice,
+        );
+        sc
+    };
+
+    let input_val: TValue = TValue::from_const(Arc::clone(&scratch.input_tensor));
+    let outputs = scratch
+        .state
+        .run(tvec!(input_val))
+        .map_err(|e| KanalCastError::Media(format!("{label} run err: {e}")))?;
+
     match spec.kind {
         VisionModelKind::YuNet => {
-            let (data, scale, _, _) = preprocess_letterbox_nchw(
-                rgb,
-                (src_w, src_h),
-                (spec.input_w, spec.input_h),
-                true,
-                false,
-                0.0,
-            );
-            let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "YuNet")?;
-            let outputs = model
-                .plan
-                .run(tvec!(tensor.into()))
-                .map_err(|e| KanalCastError::Media(format!("YuNet run err: {e}")))?;
             let mut borrowed_blobs: Vec<Cow<'_, [f32]>> = Vec::with_capacity(outputs.len());
             for tv in &outputs {
                 borrowed_blobs.push(tvalue_borrow_f32(tv)?);
@@ -1126,19 +1301,6 @@ fn run_resolved_model_on_rgb(
             ));
         }
         VisionModelKind::YoloX => {
-            let (data, scale, _, _) = preprocess_letterbox_nchw(
-                rgb,
-                (src_w, src_h),
-                (spec.input_w, spec.input_h),
-                true,
-                false,
-                114.0,
-            );
-            let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "YOLOX")?;
-            let outputs = model
-                .plan
-                .run(tvec!(tensor.into()))
-                .map_err(|e| KanalCastError::Media(format!("YOLOX run err: {e}")))?;
             if let Some(first) = outputs.first() {
                 let sl = tvalue_borrow_f32(first)?;
                 if let Some(ref grid) = model.yolox_grid {
@@ -1163,19 +1325,6 @@ fn run_resolved_model_on_rgb(
             }
         }
         VisionModelKind::AnimeHeadYolo => {
-            let (data, scale, _, _) = preprocess_letterbox_nchw(
-                rgb,
-                (src_w, src_h),
-                (spec.input_w, spec.input_h),
-                false,
-                true,
-                114.0 / 255.0,
-            );
-            let tensor = nchw_vec_to_tensor(data, spec.input_h, spec.input_w, "AnimeHead")?;
-            let outputs = model
-                .plan
-                .run(tvec!(tensor.into()))
-                .map_err(|e| KanalCastError::Media(format!("AnimeHead run err: {e}")))?;
             if let Some(first) = outputs.first() {
                 let sl = tvalue_borrow_f32(first)?;
                 dets.extend(decode_anime_head_yolo_letterbox(

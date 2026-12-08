@@ -10,7 +10,8 @@ use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const CURRENT_SCHEMA_VERSION: i32 = 4;
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
 
 fn normalize_path_key(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
@@ -49,14 +50,20 @@ impl Database {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        Self::apply_connection_pragmas(&conn)?;
         let db = Self {
             conn: Mutex::new(conn),
         };
         db.migrate(Some(path))?;
         Ok(db)
+    }
+
+    fn apply_connection_pragmas(conn: &Connection) -> Result<()> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
+        Ok(())
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -126,27 +133,47 @@ impl Database {
             let mut dst_conn = self.lock_conn()?;
             let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)?;
             backup.run_to_completion(128, Duration::from_millis(5), None)?;
+            drop(backup);
+            // Re-enable WAL, NORMAL sync, foreign keys, and WAL size cap because restoring a
+            // DELETE-mode snapshot resets page 1's journal mode; keep mutex held through migration.
+            Self::apply_connection_pragmas(&dst_conn)?;
+            let _ = dst_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            Self::migrate_locked(&dst_conn, None)?;
         }
         drop(src_conn);
-        self.migrate(None)?;
         Ok(())
     }
 
-    fn backup_before_migration(db_path: &Path, from_version: i32) {
+    fn backup_before_migration(conn: &Connection, db_path: &Path, from_version: i32) -> Result<()> {
         let Ok(meta) = std::fs::metadata(db_path) else {
-            return;
+            return Ok(());
         };
         if meta.len() == 0 {
-            return;
+            return Ok(());
         }
         let stem = db_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("kanalcast.db");
         let bak_path = db_path.with_file_name(format!("{stem}.v{from_version}.bak"));
-        if !bak_path.exists() {
-            let _ = std::fs::copy(db_path, &bak_path);
+        if bak_path.exists() {
+            return Ok(());
         }
+        let tmp_path = db_path.with_file_name(format!(
+            "{stem}.v{from_version}.{}.bak.tmp",
+            uuid::Uuid::new_v4()
+        ));
+        let mut tmp_guard = crate::path_safety::TempFileGuard::new(tmp_path.clone());
+        {
+            let mut dst = Connection::open(&tmp_path)?;
+            let backup = rusqlite::backup::Backup::new(conn, &mut dst)?;
+            backup.run_to_completion(128, Duration::from_millis(5), None)?;
+            drop(backup);
+            dst.pragma_update(None, "journal_mode", "DELETE")?;
+        }
+        std::fs::rename(&tmp_path, &bak_path)?;
+        tmp_guard.disarm();
+        Ok(())
     }
 
     fn ensure_column_exists(
@@ -174,12 +201,19 @@ impl Database {
 
     fn migrate(&self, db_path: Option<&Path>) -> Result<()> {
         let conn = self.lock_conn()?;
+        Self::migrate_locked(&conn, db_path)
+    }
+
+    fn migrate_locked(conn: &Connection, db_path: Option<&Path>) -> Result<()> {
         let current_ver: i32 =
             conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if current_ver < CURRENT_SCHEMA_VERSION {
+        if current_ver >= CURRENT_SCHEMA_VERSION {
+            return Ok(());
+        }
+        if current_ver > 0 {
             if let Some(p) = db_path {
-                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-                Self::backup_before_migration(p, current_ver);
+                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+                Self::backup_before_migration(conn, p, current_ver)?;
             }
         }
 
@@ -232,6 +266,9 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_job_attempts_job
                 ON job_attempts (job_id, attempted_at DESC);
 
+            CREATE INDEX IF NOT EXISTS idx_job_attempts_time
+                ON job_attempts (attempted_at DESC);
+
             CREATE TABLE IF NOT EXISTS video_metrics (
                 id TEXT PRIMARY KEY,
                 platform TEXT NOT NULL,
@@ -270,28 +307,28 @@ impl Database {
                 ON studio_workspaces (updated_at DESC);
             "#,
         )?;
-        Self::ensure_projects_source_key(&conn)?;
+        Self::ensure_projects_source_key(conn)?;
         if current_ver < 2 {
             Self::ensure_column_exists(
-                &conn,
+                conn,
                 "projects",
                 "profile_id",
                 "ALTER TABLE projects ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
             )?;
             Self::ensure_column_exists(
-                &conn,
+                conn,
                 "scheduled_jobs",
                 "profile_id",
                 "ALTER TABLE scheduled_jobs ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
             )?;
             Self::ensure_column_exists(
-                &conn,
+                conn,
                 "content_templates",
                 "profile_id",
                 "ALTER TABLE content_templates ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
             )?;
             Self::ensure_column_exists(
-                &conn,
+                conn,
                 "studio_workspaces",
                 "profile_id",
                 "ALTER TABLE studio_workspaces ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
@@ -299,7 +336,7 @@ impl Database {
         }
         if current_ver < 3 {
             Self::ensure_column_exists(
-                &conn,
+                conn,
                 "scheduled_jobs",
                 "idempotency_key",
                 "ALTER TABLE scheduled_jobs ADD COLUMN idempotency_key TEXT",
@@ -308,8 +345,14 @@ impl Database {
                 "CREATE INDEX IF NOT EXISTS idx_jobs_idempotency ON scheduled_jobs (idempotency_key)",
                 [],
             )?;
-            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         }
+        if current_ver < 4 {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_attempts_time ON job_attempts (attempted_at DESC)",
+                [],
+            )?;
+        }
+        conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -416,6 +459,10 @@ impl Database {
         let conn = self.lock_conn()?;
         let tx = conn.unchecked_transaction()?;
         tx.execute(
+            "DELETE FROM studio_workspaces WHERE project_id IN (SELECT id FROM projects WHERE source_key = ?1 AND id != ?2)",
+            params![target_key, project.id],
+        )?;
+        tx.execute(
             "DELETE FROM projects WHERE source_key = ?1 AND id != ?2",
             params![target_key, project.id],
         )?;
@@ -441,6 +488,18 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_project(&self, id: &str) -> Result<Option<ProjectImport>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT data_json FROM projects WHERE id = ?1")?;
+        let mut rows = stmt.query(params![id])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            Ok(Some(serde_json::from_str(&json)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn list_projects(&self) -> Result<Vec<ProjectImport>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT data_json FROM projects ORDER BY created_at DESC")?;
@@ -448,6 +507,24 @@ impl Database {
         let mut out = Vec::new();
         for row in rows {
             out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Lightweight recent project list for UI drawers/pills: caps row count and strips heavy
+    /// `narration_text` transcripts so V8 heap stays bounded across hundreds of projects.
+    pub fn list_projects_summary(&self, limit: usize) -> Result<Vec<ProjectImport>> {
+        let conn = self.lock_conn()?;
+        let cap = limit.clamp(1, 500) as i64;
+        let mut stmt =
+            conn.prepare("SELECT data_json FROM projects ORDER BY created_at DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![cap], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let mut proj: ProjectImport = serde_json::from_str(&row?)?;
+            proj.narration_text.clear();
+            proj.narration_text.shrink_to_fit();
+            out.push(proj);
         }
         Ok(out)
     }
@@ -606,21 +683,56 @@ impl Database {
 
     pub fn delete_job(&self, id: &str) -> Result<bool> {
         let conn = self.lock_conn()?;
-        let deleted = conn.execute("DELETE FROM scheduled_jobs WHERE id = ?1", params![id])?;
+        let tx = conn.unchecked_transaction()?;
+        let deleted = tx.execute("DELETE FROM scheduled_jobs WHERE id = ?1", params![id])?;
+        tx.execute("DELETE FROM job_attempts WHERE job_id = ?1", params![id])?;
+        tx.commit()?;
         Ok(deleted > 0)
     }
 
     pub fn list_jobs(&self, status: Option<JobStatus>) -> Result<Vec<ScheduledJob>> {
+        self.list_jobs_limited(status, 0)
+    }
+
+    /// Lists scheduled jobs, optionally capped to `limit` newest/upcoming rows when `limit > 0`.
+    pub fn list_jobs_limited(
+        &self,
+        status: Option<JobStatus>,
+        limit: usize,
+    ) -> Result<Vec<ScheduledJob>> {
         let conn = self.lock_conn()?;
         let mut out = Vec::new();
         if let Some(st) = status {
+            if limit > 0 {
+                let cap = limit.min(2000) as i64;
+                let mut stmt = conn.prepare(
+                    "SELECT data_json FROM scheduled_jobs WHERE status = ?1 ORDER BY scheduled_for DESC LIMIT ?2",
+                )?;
+                let rows =
+                    stmt.query_map(params![st.as_str(), cap], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+                out.reverse();
+            } else {
+                let mut stmt = conn.prepare(
+                    "SELECT data_json FROM scheduled_jobs WHERE status = ?1 ORDER BY scheduled_for ASC",
+                )?;
+                let rows = stmt.query_map(params![st.as_str()], |row| row.get::<_, String>(0))?;
+                for r in rows {
+                    out.push(serde_json::from_str(&r?)?);
+                }
+            }
+        } else if limit > 0 {
+            let cap = limit.min(2000) as i64;
             let mut stmt = conn.prepare(
-                "SELECT data_json FROM scheduled_jobs WHERE status = ?1 ORDER BY scheduled_for ASC",
+                "SELECT data_json FROM scheduled_jobs ORDER BY scheduled_for DESC LIMIT ?1",
             )?;
-            let rows = stmt.query_map(params![st.as_str()], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![cap], |row| row.get::<_, String>(0))?;
             for r in rows {
                 out.push(serde_json::from_str(&r?)?);
             }
+            out.reverse();
         } else {
             let mut stmt =
                 conn.prepare("SELECT data_json FROM scheduled_jobs ORDER BY scheduled_for ASC")?;
@@ -630,6 +742,32 @@ impl Database {
             }
         }
         Ok(out)
+    }
+
+    /// Prunes excess historical `job_attempts` (retaining the latest `max_attempts`) and
+    /// duplicate `video_metrics` snapshots older than 90 days (keeping the latest snapshot per post).
+    pub fn prune_old_history(&self, max_attempts: usize) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let cap = max_attempts.clamp(200, 10_000) as i64;
+        let cutoff = (Utc::now() - chrono::Duration::days(90)).to_rfc3339();
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM job_attempts WHERE id NOT IN (
+                SELECT id FROM job_attempts ORDER BY attempted_at DESC LIMIT ?1
+            )",
+            params![cap],
+        )?;
+        tx.execute(
+            "DELETE FROM video_metrics WHERE captured_at < ?1 AND id NOT IN (
+                SELECT id FROM (
+                    SELECT id, ROW_NUMBER() OVER (PARTITION BY platform, remote_post_id ORDER BY captured_at DESC) AS rn
+                    FROM video_metrics
+                ) WHERE rn = 1
+            )",
+            params![cutoff],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn list_due_queue_jobs(&self, now: DateTime<Utc>) -> Result<Vec<ScheduledJob>> {
@@ -1161,6 +1299,18 @@ mod tests {
         dst_db.restore_from_file(&snap_path).unwrap();
         let restored = dst_db.get_job("job-idem-1").unwrap().expect("job restored");
         assert_eq!(restored.idempotency_key.as_deref(), Some("k-unique-123"));
+        // Verify WAL mode and journal_size_limit remain enforced after live restore.
+        {
+            let conn = dst_db.lock_conn().unwrap();
+            let mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "wal");
+            let jlimit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .unwrap();
+            assert!(jlimit > 0);
+        }
 
         // Corrupted SQLite file must fail restore cleanly.
         let bad_path = dir.join("corrupt.db");
@@ -1170,5 +1320,82 @@ mod tests {
         drop(src_db);
         drop(dst_db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_job_cleans_attempts_and_project_summary_omits_narration() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let job = ScheduledJob {
+            id: "job-att-1".into(),
+            project_id: None,
+            profile_id: "default".into(),
+            platform: Platform::Youtube,
+            status: JobStatus::Failed,
+            scheduled_for: now,
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Youtube(YoutubeOptions {
+                title: "Clean Attempts".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "27".into(),
+                default_language: "id".into(),
+                privacy_status: "private".into(),
+                made_for_kids: false,
+                contains_synthetic_media: false,
+                thumbnail_path: None,
+                caption_srt_path: None,
+                playlist_id: None,
+                publish_at: None,
+                is_short: false,
+                related_video_id: None,
+                first_comment: None,
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: Some("boom".into()),
+            error_category: Some(PublishErrorCategory::Unknown),
+            idempotency_key: None,
+            attempts: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        db.upsert_job(&job).unwrap();
+        db.record_job_attempt(&JobAttemptRecord {
+            id: "att-1".into(),
+            job_id: "job-att-1".into(),
+            profile_id: "default".into(),
+            attempt_no: 1,
+            attempted_at: now,
+            http_status: Some(500),
+            error_category: Some(PublishErrorCategory::Unknown),
+            message: "boom".into(),
+            outcome: "failed".into(),
+        })
+        .unwrap();
+        assert_eq!(db.list_job_attempts("job-att-1").unwrap().len(), 1);
+        db.delete_job("job-att-1").unwrap();
+        assert_eq!(db.list_job_attempts("job-att-1").unwrap().len(), 0);
+
+        let proj = ProjectImport {
+            id: "proj-sum-1".into(),
+            name: "Summary Test".into(),
+            root_dir: "D:\\Videos".into(),
+            master_video_path: Some("D:\\Videos\\m.mp4".into()),
+            share_video_path: None,
+            narration_text: "A very long narration body...".repeat(100),
+            chapters: vec![],
+            recommended_clips: vec![],
+            probe: None,
+            created_at: now,
+        };
+        db.upsert_project(&proj).unwrap();
+        let summary = db.list_projects_summary(10).unwrap();
+        assert_eq!(summary.len(), 1);
+        assert!(summary[0].narration_text.is_empty());
+        let full = db.get_project("proj-sum-1").unwrap().unwrap();
+        assert!(!full.narration_text.is_empty());
     }
 }

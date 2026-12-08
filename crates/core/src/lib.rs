@@ -11,6 +11,7 @@ pub mod ffmpeg_setup;
 pub mod http;
 pub mod media;
 pub mod models;
+pub mod path_safety;
 pub mod platforms;
 pub mod ports;
 pub mod preflight;

@@ -7,9 +7,6 @@
     formatDuration,
     isTauriRuntime,
     mediaUrlFromPath,
-    onClipRenderProgress,
-    onVisionDownloadProgress,
-    onWhisperDownloadProgress,
     openExternalUrl,
     pickAudioFile,
     pickImage,
@@ -41,6 +38,7 @@
     buildStudioDirtyFingerprint,
     createManualClipPreset,
     createManualMontagePlan,
+    hashStudioFingerprint,
     mergeVariationClips,
     mergeVariationMontages,
     mutateMontageSegments,
@@ -94,7 +92,6 @@
     VisionStatus,
     WhisperDownloadProgress,
     WhisperStatus,
-    WordTimestamp,
   } from '../types';
 
   interface Props {
@@ -107,6 +104,7 @@
     trendIdeaIsShort: boolean;
     trendIdeaSeq: number;
     onJobCreated: () => Promise<void>;
+    onIdleStateChange?: (canUnmount: boolean) => void;
     onOpenAiSettings: () => void;
     onOpenSettings?: (subTab: 'accounts' | 'advanced') => void;
   }
@@ -121,6 +119,7 @@
     trendIdeaIsShort,
     trendIdeaSeq,
     onJobCreated,
+    onIdleStateChange,
     onOpenAiSettings,
     onOpenSettings,
   }: Props = $props();
@@ -152,8 +151,8 @@
   let scheduleLocal = $state('');
   let appliedSlotNotice = $state<string | null>(null);
   let pendingSlotForHydration = $state(false);
-  let lastAppliedSeq = $state(0);
-  let lastAppliedTrendSeq = $state(0);
+  let lastAppliedSeq = 0;
+  let lastAppliedTrendSeq = 0;
   let manualFocusCount = $state(0);
   let detectingChaptersBusy = $state(false);
   let saveIndicator = $state<'idle' | 'saving' | 'saved'>('idle');
@@ -166,16 +165,15 @@
   let scriptFileName = $state<string | null>(null);
   let dismissedWhisperPrompt = $state(false);
   let downloadingWhisper = $state(false);
-  let whisperProgress = $state<WhisperDownloadProgress | null>(null);
-  let unlistenWhisper: (() => void) | null = null;
-  let renderProgress = $state<RenderProgressEvent | null>(null);
-  let unlistenRender: (() => void) | null = null;
-  let encoderCaps = $state<EncoderCapabilities | null>(null);
-  let wordTimestamps = $state.raw<WordTimestamp[]>([]);
+  let whisperProgress = $state.raw<WhisperDownloadProgress | null>(null);
+  let renderProgress = $state.raw<RenderProgressEvent | null>(null);
+  let encoderCaps = $state.raw<EncoderCapabilities | null>(null);
+  let wordCount = $state(0);
   let audioPeaks = $state.raw<AudioPeak[]>([]);
   let subtitleEditorOpen = $state(false);
   let studioMounted = true;
   let cancelBatchRenderRequested = false;
+  let complianceSeq = 0;
 
   $effect(() => {
     if (suggestedScheduleLocal && suggestedScheduleSeq > lastAppliedSeq) {
@@ -214,15 +212,14 @@
   let trackKeyframes = $state.raw<FaceTrackKeyframe[]>([]);
   let trackEngineUsed = $state<string | null>(null);
   let trackingBusy = $state(false);
-  let visionStatus = $state<VisionStatus | null>(null);
+  let visionStatus = $state.raw<VisionStatus | null>(null);
   let visionSubjectMode = $state('auto');
   let visionModelTier = $state('light');
   let autoWhisperOnImport = $state(true);
   let downloadingVision = $state(false);
   let deletingVisionModel = $state<string | null>(null);
   let confirmDeleteVisionModel = $state<string | null>(null);
-  let visionProgress = $state<VisionDownloadProgress | null>(null);
-  let unlistenVision: (() => void) | null = null;
+  let visionProgress = $state.raw<VisionDownloadProgress | null>(null);
   let manageVisionModels = $state(false);
   let retrackTimer: ReturnType<typeof setTimeout> | null = null;
   let syncedCfgVisionKey = '';
@@ -271,7 +268,7 @@
   let splitFaceY = $state(0);
   let outputFps = $state(30);
   let hwEncoder = $state('auto');
-  let renderedClip = $state<ClipResult | null>(null);
+  let renderedClip = $state.raw<ClipResult | null>(null);
   let renderedClips = $state.raw<ClipResult[]>([]);
 
   // Composer editable fields
@@ -511,7 +508,7 @@
   let activeSchedPreset = $state<'plus2h' | 'tomorrow19' | 'weekend19' | null>(null);
 
   let titleAudit = $state<TitleScore | null>(null);
-  let videoWarnings = $state<string[]>([]);
+  let videoWarnings = $state.raw<string[]>([]);
   let specsCheckedClean = $state(false);
   let busyMessage = $state<string | null>(null);
   let toast = $state<{ kind: 'ok' | 'err'; text: string; showAiLink?: boolean } | null>(null);
@@ -577,27 +574,34 @@
     if (!isActive) {
       videoPreviewRef?.pause();
       verticalPreviewRef?.pause();
+      subtitleEditorOpen = false;
     }
   });
 
-  function buildWorkspacePayload(
-    includeWordTimestamps = false,
-  ): Omit<StudioWorkspaceSnapshot, 'saved_at'> | null {
+  $effect(() => {
+    const canUnmount =
+      busyAction === null &&
+      !downloadingWhisper &&
+      !downloadingVision &&
+      !trackingBusy &&
+      !detectingChaptersBusy &&
+      saveIndicator !== 'saving';
+    onIdleStateChange?.(canUnmount);
+  });
+
+  function buildWorkspacePayload(): Omit<StudioWorkspaceSnapshot, 'saved_at'> | null {
     if (!project) return null;
     return {
       schema_version: 1,
       project_path_input: projectPathInput,
       project,
       seo,
-      // Omit multi-MB word_timestamps from hot autosaves; .words.json lives on disk
-      // and is lazily rehydrated when opening a workspace. Include them only on explicit
-      // .kanalcast project file export.
-      word_timestamps: includeWordTimestamps ? wordTimestamps : [],
+      word_count: wordCount,
       audio_peaks: audioPeaks,
       narration_source: narrationSource,
       script_file_name: scriptFileName,
       ai_enhanced: aiEnhanced,
-      rendered_clips: renderedClips,
+      rendered_clips: renderedClips.slice(0, 60),
       active_clip_path: renderedClip?.output_path ?? null,
       selected_preset_id: selectedPresetId,
       publish_media_overrides: publishMediaOverrides,
@@ -672,26 +676,133 @@
     };
   }
 
-  $effect(() => {
-    const payload = buildWorkspacePayload(false);
-    if (!payload || hydratingWorkspace || !isTauriRuntime()) return;
-
+  async function flushPendingAutosave(): Promise<void> {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+    if (!isTauriRuntime() || hydratingWorkspace) return;
+    const payload = buildWorkspacePayload();
+    if (!payload) return;
+    const serialized = buildStudioDirtyFingerprint(payload);
+    const digest = hashStudioFingerprint(serialized);
+    if (digest === lastSavedFingerprint) return;
     const projectId = payload.project.id;
+    saveIndicator = 'saving';
+    try {
+      await api.saveStudioWorkspace(projectId, appendSavedAtToJson(serialized));
+      if (project?.id === projectId) {
+        lastSavedFingerprint = digest;
+        saveIndicator = 'saved';
+        recentProjects = [
+          { ...payload.project, narration_text: '' },
+          ...recentProjects.filter((rp) => rp.id !== payload.project.id),
+        ];
+      }
+    } catch {
+      if (project?.id === projectId) saveIndicator = 'idle';
+    }
+  }
+
+  $effect(() => {
+    if (!project || hydratingWorkspace || !isTauriRuntime()) return;
+    // Track substantive workspace fields (excluding pure tab flips) without allocating the full
+    // 80-field payload on every keystroke; payload is built lazily inside the 1800ms timer.
+    void [
+      project,
+      seo,
+      wordCount,
+      narrationSource,
+      scriptFileName,
+      aiEnhanced,
+      renderedClips,
+      renderedClip,
+      selectedPresetId,
+      publishMediaOverrides,
+      scheduleLocal,
+      clipBuilderMode,
+      montagePlans,
+      selectedMontageId,
+      montageSegments,
+      montageTransition,
+      clipStart,
+      clipEnd,
+      clipCropMode,
+      clipPanX,
+      autoTrackFace,
+      trackKeyframes,
+      burnSubtitles,
+      karaokeSubtitles,
+      subtitleStyle,
+      subtitleFont,
+      subtitlePosition,
+      subtitleFontSize,
+      subtitleMaxWords,
+      hookBannerText,
+      hookBannerSec,
+      outroCtaText,
+      removeSilence,
+      silenceThresholdDb,
+      silenceMinSec,
+      voiceEnhance,
+      bgmPath,
+      bgmVolume,
+      targetLufs,
+      showProgressBar,
+      watermarkPath,
+      watermarkOpacity,
+      watermarkPosition,
+      splitFaceZoom,
+      splitFaceX,
+      splitFaceY,
+      outputFps,
+      hwEncoder,
+      ytTitle,
+      ytDescription,
+      ytTagsText,
+      ytPlaylistId,
+      ytThumbPath,
+      ytSrtPath,
+      ytFirstComment,
+      ytPrivacy,
+      shortsTitle,
+      shortsDescription,
+      shortsTagsText,
+      shortsRelatedVideoId,
+      shortsFirstComment,
+      igCaption,
+      igFirstComment,
+      ttCaption,
+      fbTitle,
+      fbCaption,
+      fbAsReel,
+      fbFirstComment,
+      thText,
+      thAttachVideo,
+      thTopicTag,
+      thReplyControl,
+      thIsMadeWithAi,
+    ];
+
+    const projectId = project.id;
     autoSaveTimer = setTimeout(() => {
       autoSaveTimer = null;
       if (project?.id !== projectId) return;
-      const fp = buildStudioDirtyFingerprint(payload);
-      if (fp === lastSavedFingerprint) return;
+      const payload = buildWorkspacePayload();
+      if (!payload || payload.project.id !== projectId) return;
+      const serialized = buildStudioDirtyFingerprint(payload);
+      const digest = hashStudioFingerprint(serialized);
+      if (digest === lastSavedFingerprint) return;
       saveIndicator = 'saving';
-      const fullJson = appendSavedAtToJson(fp);
+      const fullJson = appendSavedAtToJson(serialized);
       void api
         .saveStudioWorkspace(projectId, fullJson)
         .then(() => {
           if (project?.id !== projectId) return;
-          lastSavedFingerprint = fp;
+          lastSavedFingerprint = digest;
           saveIndicator = 'saved';
           recentProjects = [
-            payload.project,
+            { ...payload.project, narration_text: '' },
             ...recentProjects.filter((rp) => rp.id !== payload.project.id),
           ];
         })
@@ -909,7 +1020,7 @@
       project = snap.project;
       projectPathInput = snap.project_path_input ?? snap.project.root_dir;
       seo = snap.seo ?? null;
-      wordTimestamps = snap.word_timestamps ?? [];
+      wordCount = snap.word_count ?? snap.word_timestamps?.length ?? 0;
       audioPeaks = snap.audio_peaks ?? [];
       narrationSource = snap.narration_source ?? 'none';
       scriptFileName = snap.script_file_name ?? null;
@@ -1017,21 +1128,23 @@
       clipRangeVersion += 1;
       dismissedWhisperPrompt = narrationSource !== 'none';
 
-      const freshPayload = buildWorkspacePayload(false);
-      lastSavedFingerprint = freshPayload ? buildStudioDirtyFingerprint(freshPayload) : '';
+      const freshPayload = buildWorkspacePayload();
+      lastSavedFingerprint = freshPayload
+        ? hashStudioFingerprint(buildStudioDirtyFingerprint(freshPayload))
+        : '';
       saveIndicator = 'saved';
     } finally {
       hydratingWorkspace = false;
     }
     void runTitleLint();
     const snapMediaSrc = snap.project.master_video_path ?? snap.project.share_video_path;
-    if (wordTimestamps.length === 0 && snapMediaSrc && isTauriRuntime()) {
+    if (wordCount === 0 && snapMediaSrc && isTauriRuntime()) {
       const snapProjectId = snap.project.id;
       void api
         .readLocalSrtIfExists(snap.project.root_dir, snapMediaSrc)
         .then((localSrt) => {
-          if (localSrt && localSrt.words.length > 0 && project?.id === snapProjectId) {
-            wordTimestamps = localSrt.words;
+          if (localSrt && localSrt.word_count > 0 && project?.id === snapProjectId) {
+            wordCount = localSrt.word_count;
           }
         })
         .catch(() => {});
@@ -1042,32 +1155,6 @@
     void refreshRecentProjects();
     void refreshTemplates();
     void refreshEncoderCapabilities();
-    const wUnsub = await onWhisperDownloadProgress((p) => {
-      whisperProgress = p;
-    });
-    if (!studioMounted) {
-      wUnsub();
-      return;
-    }
-    unlistenWhisper = wUnsub;
-
-    const rUnsub = await onClipRenderProgress((p) => {
-      renderProgress = p;
-    });
-    if (!studioMounted) {
-      rUnsub();
-      return;
-    }
-    unlistenRender = rUnsub;
-
-    const vUnsub = await onVisionDownloadProgress((p) => {
-      visionProgress = p;
-    });
-    if (!studioMounted) {
-      vUnsub();
-      return;
-    }
-    unlistenVision = vUnsub;
 
     if (isTauriRuntime()) {
       try {
@@ -1096,9 +1183,6 @@
 
   onDestroy(() => {
     studioMounted = false;
-    unlistenWhisper?.();
-    unlistenRender?.();
-    unlistenVision?.();
     if (copiedTimer) clearTimeout(copiedTimer);
     if (autoSaveTimer) clearTimeout(autoSaveTimer);
     if (retrackTimer) clearTimeout(retrackTimer);
@@ -1140,7 +1224,7 @@
       montageTransition = 'cut';
       dismissedClipRanges = [];
       dismissedMontages = [];
-      wordTimestamps = [];
+      wordCount = 0;
       audioPeaks = [];
       subtitleEditorOpen = false;
       lastPublishedShortId = null;
@@ -1262,7 +1346,9 @@
     whisperProgress = { stage: 'engine', percent: 0, downloaded_mb: 0, total_mb: 0 };
     toast = null;
     try {
-      await api.downloadWhisperOffline(modelId);
+      await api.downloadWhisperOffline(modelId, (p) => {
+        if (studioMounted) whisperProgress = p;
+      });
       await onJobCreated();
       dismissedWhisperPrompt = true;
       toast = { kind: 'ok', text: i18n.t.settings.whisperDownloadDoneMsg };
@@ -1306,6 +1392,7 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    await flushPendingAutosave();
     busyAction = 'import';
     busyMessage = i18n.t.studio.busyImport;
     toast = null;
@@ -1323,17 +1410,25 @@
     }
 
     const mediaSrc = importedProject?.master_video_path ?? importedProject?.share_video_path;
-    if (importedProject && !importedProject.narration_text.trim() && mediaSrc) {
+    if (
+      importedProject &&
+      project?.id === importedProject.id &&
+      !importedProject.narration_text.trim() &&
+      mediaSrc
+    ) {
+      const importedId = importedProject.id;
       let reusedLocal = false;
       try {
         const localSrt = await api.readLocalSrtIfExists(importedProject.root_dir, mediaSrc);
+        if (!studioMounted || project?.id !== importedId) return;
         if (localSrt && localSrt.srt.trim()) {
           const plain = srtToPlainText(localSrt.srt);
           let updatedProject: ProjectImport = { ...importedProject, narration_text: plain };
           const regenerated = await api.generateSeo(updatedProject);
+          if (!studioMounted || project?.id !== importedId) return;
           regenerated.srt_subtitles = localSrt.srt;
           project = updatedProject;
-          wordTimestamps = localSrt.words;
+          wordCount = localSrt.word_count;
           ytSrtPath = localSrt.path;
           narrationSource = 'whisper_audio';
           dismissedWhisperPrompt = true;
@@ -1345,6 +1440,7 @@
               // Chapter auto-detect is non-fatal when reusing local .SRT
             }
           }
+          if (!studioMounted || project?.id !== importedId) return;
           const baseName = localSrt.path.split(/[\\/]/).pop() ?? localSrt.path;
           toast = {
             kind: 'ok',
@@ -1356,7 +1452,13 @@
         // Non-fatal local .SRT lookup failure; fall through to Auto-Whisper check
       }
 
-      if (!reusedLocal && autoWhisperOnImport && whisperStatus?.ready) {
+      if (
+        !reusedLocal &&
+        studioMounted &&
+        project?.id === importedId &&
+        autoWhisperOnImport &&
+        whisperStatus?.ready
+      ) {
         await runWhisperTranscribe();
       }
     }
@@ -1364,6 +1466,7 @@
 
   async function resumeProject(saved: ProjectImport) {
     if (!isTauriRuntime()) return;
+    await flushPendingAutosave();
     busyAction = 'import';
     busyMessage = i18n.t.studio.busyImport;
     toast = null;
@@ -1377,7 +1480,8 @@
           text: `${i18n.t.studio.projectFileLoadedMsg} '${snap.project.name}' (${snap.project.chapters.length} ${i18n.t.studio.chaptersWord}, ${snap.rendered_clips?.length ?? 0} MP4).`,
         };
       } else {
-        await activateProject(saved, i18n.t.studio.importSuccess);
+        const fullProj = (await api.getProject(saved.id).catch(() => null)) ?? saved;
+        await activateProject(fullProj, i18n.t.studio.importSuccess);
       }
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
@@ -1388,9 +1492,8 @@
   }
 
   async function saveProjectFile() {
-    const exportPayload = buildWorkspacePayload(true);
-    const slimPayload = buildWorkspacePayload(false);
-    if (!exportPayload || !slimPayload) {
+    const payload = buildWorkspacePayload();
+    if (!payload) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
       return;
     }
@@ -1399,14 +1502,13 @@
       return;
     }
     try {
-      const outPath = await saveProjectFileDialog(exportPayload.project.name);
+      const outPath = await saveProjectFileDialog(payload.project.name);
       if (!outPath) return;
-      const exportFp = buildStudioDirtyFingerprint(exportPayload);
-      const exportJson = appendSavedAtToJson(exportFp);
-      const savedPath = await api.saveProjectFile(outPath, exportJson);
-      const slimFp = buildStudioDirtyFingerprint(slimPayload);
-      await api.saveStudioWorkspace(slimPayload.project.id, appendSavedAtToJson(slimFp));
-      lastSavedFingerprint = slimFp;
+      const serialized = buildStudioDirtyFingerprint(payload);
+      const fullJson = appendSavedAtToJson(serialized);
+      const savedPath = await api.saveProjectFile(outPath, fullJson);
+      await api.saveStudioWorkspace(payload.project.id, fullJson);
+      lastSavedFingerprint = hashStudioFingerprint(serialized);
       saveIndicator = 'saved';
       toast = { kind: 'ok', text: `${i18n.t.studio.projectFileSavedMsg} ${savedPath}` };
     } catch (err) {
@@ -1422,10 +1524,11 @@
     try {
       const filePath = await pickProjectFile();
       if (!filePath) return;
+      await flushPendingAutosave();
       const raw = await api.loadProjectFile(filePath);
       const snap = parseWorkspaceSnapshot(raw);
       if (!snap) {
-        toast = { kind: 'err', text: 'Invalid .kanalcast project structure.' };
+        toast = { kind: 'err', text: i18n.t.studio.errInvalidProjectFile };
         return;
       }
       await applyWorkspaceSnapshot(snap);
@@ -1439,13 +1542,80 @@
     }
   }
 
+  function resetStudioWorkspaceState() {
+    if (autoSaveTimer) {
+      clearTimeout(autoSaveTimer);
+      autoSaveTimer = null;
+    }
+    if (retrackTimer) {
+      clearTimeout(retrackTimer);
+      retrackTimer = null;
+    }
+    videoPreviewRef?.pause();
+    verticalPreviewRef?.pause();
+    hydratingWorkspace = true;
+    try {
+      project = null;
+      projectPathInput = '';
+      seo = null;
+      wordCount = 0;
+      audioPeaks = [];
+      narrationSource = 'none';
+      scriptFileName = null;
+      aiEnhanced = false;
+      renderedClip = null;
+      renderedClips = [];
+      selectedPresetId = null;
+      publishMediaOverrides = {};
+      trackKeyframes = [];
+      trackEngineUsed = null;
+      manualFocusCount = 0;
+      montagePlans = [];
+      selectedMontageId = null;
+      montageSegments = [];
+      dismissedClipRanges = [];
+      dismissedMontages = [];
+      subtitleEditorOpen = false;
+      ytTitle = '';
+      ytDescription = '';
+      ytTagsText = '';
+      ytThumbPath = '';
+      ytSrtPath = '';
+      ytPlaylistId = '';
+      ytFirstComment = '';
+      shortsTitle = '';
+      shortsDescription = '';
+      shortsTagsText = '';
+      shortsRelatedVideoId = '';
+      shortsFirstComment = '';
+      lastPublishedShortId = null;
+      igCaption = '';
+      igFirstComment = '';
+      ttCaption = '';
+      fbTitle = '';
+      fbCaption = '';
+      fbFirstComment = '';
+      thText = '';
+      thTopicTag = '';
+      videoWarnings = [];
+      specsCheckedClean = false;
+      preflightReport = null;
+      autoQcReport = null;
+      historyStack = createStudioHistory();
+      lastSavedFingerprint = '';
+      saveIndicator = 'idle';
+    } finally {
+      hydratingWorkspace = false;
+    }
+  }
+
   async function removeRecentProject(id: string) {
     if (!isTauriRuntime()) return;
     try {
       await api.deleteProject(id);
       recentProjects = recentProjects.filter((p) => p.id !== id);
       if (project?.id === id) {
-        project = null;
+        resetStudioWorkspaceState();
       }
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
@@ -1630,6 +1800,7 @@
   ): Promise<ProjectImport> {
     if (!srtText.trim() || !isTauriRuntime()) return targetProject;
     const detected = await api.detectChapters(targetProject, srtText);
+    if (!studioMounted || project?.id !== targetProject.id) return targetProject;
     if (detected.length >= 2) {
       const updated = { ...targetProject, chapters: detected };
       project = updated;
@@ -1746,7 +1917,9 @@
     };
     toast = null;
     try {
-      visionStatus = await api.downloadVisionPack(visionSubjectMode, visionModelTier);
+      visionStatus = await api.downloadVisionPack(visionSubjectMode, visionModelTier, (p) => {
+        if (studioMounted) visionProgress = p;
+      });
       await onJobCreated();
       appliedSlotNotice = null;
       pendingSlotForHydration = false;
@@ -2069,7 +2242,7 @@
         const tr = await api.transcribeVideoDetailed(src, srtPath);
         if (!studioMounted || project?.id !== targetProjectId) return;
         currentSrt = tr.srt;
-        wordTimestamps = tr.words;
+        wordCount = tr.word_count;
         ytSrtPath = srtPath;
         if (seo) {
           seo = { ...seo, srt_subtitles: tr.srt };
@@ -2176,7 +2349,7 @@
         const tr = await api.transcribeVideoDetailed(src, srtPath);
         if (!studioMounted || project?.id !== targetProjectId) return;
         currentSrt = tr.srt;
-        wordTimestamps = tr.words;
+        wordCount = tr.word_count;
         ytSrtPath = srtPath;
         if (seo) {
           seo = { ...seo, srt_subtitles: tr.srt };
@@ -2353,7 +2526,7 @@
       const srtPath = `${project.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
       const tr = await api.transcribeVideoDetailed(src, srtPath);
       if (!studioMounted || project?.id !== targetProjectId) return;
-      wordTimestamps = tr.words;
+      wordCount = tr.word_count;
       if (seo) {
         seo = { ...seo, srt_subtitles: tr.srt };
       }
@@ -2387,7 +2560,7 @@
           // Non-fatal fallback if offline SEO refresh fails
         }
       }
-      const wordNote = tr.words.length > 0 ? ` · ${tr.words.length} word-timestamps` : '';
+      const wordNote = tr.word_count > 0 ? ` · ${tr.word_count} word-timestamps` : '';
       toast = {
         kind: 'ok',
         text: `${i18n.t.studio.whisperSuccess}${wordNote}${extraChapNote} (${srtPath})`,
@@ -2410,7 +2583,7 @@
       project = { ...project, narration_text: srtToPlainText(nextSrt) };
     }
     // Clear stale word-level timings because manual edits invalid old .words.json indices.
-    wordTimestamps = [];
+    wordCount = 0;
     if (isTauriRuntime()) {
       const targetPath =
         ytSrtPath.trim() || `${project?.root_dir || '.'}/kanalcast_exports/subtitles_edited.srt`;
@@ -2563,7 +2736,7 @@
         const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
         const tr = await api.transcribeVideoDetailed(src, srtPath);
         if (!studioMounted || project?.id !== targetProjectId) return;
-        wordTimestamps = tr.words;
+        wordCount = tr.word_count;
         ytSrtPath = srtPath;
         currentSeo = { ...currentSeo, srt_subtitles: tr.srt };
         currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
@@ -2726,7 +2899,11 @@
         ? `${project?.root_dir || '.'}/kanalcast_exports/montage_9x16_${Math.floor(sSec)}_${presetOverride.montage_segments!.length}sc.mp4`
         : `${project?.root_dir || '.'}/kanalcast_exports/clip_9x16_${Math.floor(sSec)}_${Math.floor(eSec)}.mp4`;
       const preset = buildClipPresetPayload(presetOverride, srtPath);
-      const res = await api.renderClip(src, outPath, preset, srtPath);
+      const res = await api.renderClip(src, outPath, preset, srtPath, (p) => {
+        if (studioMounted && (project?.id ?? null) === targetProjectId) {
+          renderProgress = p;
+        }
+      });
       if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
       registerRenderedClip(res);
       previewStageMode = 'clip';
@@ -2796,7 +2973,11 @@
         busyMessage = `${i18n.t.studio.renderingAllClips} (${idx + 1}/${list.length})`;
         const outPath = `${project?.root_dir || '.'}/kanalcast_exports/clip_${idx + 1}_${Math.floor(presetItem.start_sec)}_${Math.floor(presetItem.end_sec)}.mp4`;
         const built = buildClipPresetPayload(presetItem, srtPath);
-        const res = await api.renderClip(src, outPath, built, srtPath);
+        const res = await api.renderClip(src, outPath, built, srtPath, (p) => {
+          if (studioMounted && (project?.id ?? null) === targetProjectId) {
+            renderProgress = p;
+          }
+        });
         if (!studioMounted || (project?.id ?? null) !== targetProjectId) return;
         registerRenderedClip(res);
         okCount += 1;
@@ -2829,23 +3010,39 @@
   }
 
   async function checkCompliance() {
-    if (!activeVideoPath) return;
+    const targetPath = activeVideoPath;
+    if (!targetPath) return;
     if (!isTauriRuntime()) {
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetProjectId = project?.id ?? null;
+    const targetTab = activeTarget;
+    const seq = ++complianceSeq;
     specsCheckedClean = false;
     try {
-      videoWarnings = await api.validateVideo(
-        activeVideoPath,
-        targetToPlatform(activeTarget),
-        activeTarget === 'youtube_shorts',
+      const warnings = await api.validateVideo(
+        targetPath,
+        targetToPlatform(targetTab),
+        targetTab === 'youtube_shorts',
       );
-      if (videoWarnings.length === 0) {
+      if (
+        !studioMounted ||
+        seq !== complianceSeq ||
+        (project?.id ?? null) !== targetProjectId ||
+        activeTarget !== targetTab ||
+        activeVideoPath !== targetPath
+      ) {
+        return;
+      }
+      videoWarnings = warnings;
+      if (warnings.length === 0) {
         specsCheckedClean = true;
       }
     } catch (err) {
-      videoWarnings = [String(err)];
+      if (studioMounted && seq === complianceSeq) {
+        videoWarnings = [String(err)];
+      }
     }
   }
 
@@ -3237,9 +3434,11 @@
       await onJobCreated();
       appliedSlotNotice = null;
       pendingSlotForHydration = false;
+      const localizedStatus =
+        (i18n.t.calendar.statusLabels as Record<string, string>)[job.status] ?? job.status;
       toast = {
         kind: 'ok',
-        text: `${i18n.platformName(activeTarget)}: ${job.status}${job.release_url ? ` (${job.release_url})` : ''}`,
+        text: `${i18n.platformName(activeTarget)}: ${localizedStatus}${job.release_url ? ` (${job.release_url})` : ''}`,
       };
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
@@ -3763,7 +3962,7 @@
               bind:hookBannerText
               bind:hookBannerSec
               bind:outroCtaText
-              wordCount={wordTimestamps.length}
+              {wordCount}
               hasSrt={Boolean(seo?.srt_subtitles.trim())}
               bind:removeSilence
               bind:silenceThresholdDb
@@ -3794,7 +3993,7 @@
                   srtContent={seo?.srt_subtitles ?? ''}
                   {clipStart}
                   {clipEnd}
-                  wordCount={wordTimestamps.length}
+                  {wordCount}
                   onSave={saveEditedSrt}
                   onClose={() => (subtitleEditorOpen = false)}
                 />
@@ -3998,6 +4197,8 @@
 
   .stage-mode-switch {
     display: inline-flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     padding: 3px;
     gap: 4px;
     border-radius: var(--radius-md);

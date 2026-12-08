@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
   import { computeSafeZoneBox } from '../studioReducer';
@@ -144,19 +144,32 @@
     stopRafLoop();
   });
 
-  function releaseVideoDecoder() {
-    if (!videoEl) return;
-    if (!videoEl.paused) {
-      videoEl.pause();
+  function releaseVideoEl(el: HTMLVideoElement | null) {
+    if (!el) return;
+    if (!el.paused) {
+      el.pause();
     }
-    videoEl.removeAttribute('src');
-    videoEl.load();
+    el.removeAttribute('src');
+    el.load();
+  }
+
+  function releaseVideoDecoder() {
+    releaseVideoEl(videoEl);
+  }
+
+  function releaseOnDestroy(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        releaseVideoEl(node);
+      },
+    };
   }
 
   $effect(() => {
     if (!isActive) {
-      if (currentTime > 0) {
-        savedInactiveTime = currentTime;
+      const t = untrack(() => currentTime);
+      if (t > 0) {
+        savedInactiveTime = t;
       }
       stopRafLoop();
       isPlaying = false;
@@ -387,6 +400,7 @@
     {#if videoSrc}
       <video
         bind:this={videoEl}
+        use:releaseOnDestroy
         src={isActive ? videoSrc : undefined}
         preload="metadata"
         controls
@@ -443,7 +457,7 @@
         <div
           class="crop-frame"
           style={`left: ${cropBoxLeftPct.toFixed(2)}%; width: ${cropBoxWidthPct.toFixed(2)}%;`}
-          aria-label="9:16 vertical crop frame"
+          aria-label={i18n.t.studio.cropFrameAria}
         >
           <span class="crop-tag {showSafeZone ? 'below-safe' : ''} mono">
             {autoTrackFace ? (isPlaying ? '9:16 TRACKING LIVE' : '9:16 AUTO-TRACK') : '9:16 CROP'}

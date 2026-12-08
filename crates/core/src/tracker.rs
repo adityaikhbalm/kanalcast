@@ -534,7 +534,8 @@ pub fn analyze_rgb_frames(
     h: usize,
     fps: f64,
 ) -> FaceTrackResult {
-    if frames.is_empty() || w < 8 || h < 8 {
+    let required_rgb = w.saturating_mul(h).saturating_mul(3);
+    if frames.is_empty() || w < 8 || h < 8 || required_rgb == 0 {
         return FaceTrackResult {
             keyframes: vec![FaceTrackKeyframe {
                 time_sec: 0.0,
@@ -558,7 +559,14 @@ pub fn analyze_rgb_frames(
     let half_win = win_w / 2;
 
     for (idx, frame) in frames.iter().enumerate() {
-        let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
+        if frame.len() < required_rgb {
+            continue;
+        }
+        let prev = if idx > 0 && frames[idx - 1].len() >= required_rgb {
+            Some(frames[idx - 1])
+        } else {
+            None
+        };
         let time_sec = (idx as f64) / fps.max(0.5);
         let (kf, has_face, is_cut) =
             analyze_heuristic_frame(frame, prev, w, h, time_sec, win_w, half_win);
@@ -590,6 +598,20 @@ fn analyze_heuristic_frame(
     win_w: usize,
     half_win: usize,
 ) -> (FaceTrackKeyframe, bool, bool) {
+    let required_rgb = w.saturating_mul(h).saturating_mul(3);
+    if w < 8 || h < 8 || frame.len() < required_rgb {
+        return (
+            FaceTrackKeyframe {
+                time_sec,
+                center_x_norm: 0.5,
+                confidence: 0.0,
+                scene_cut: false,
+            },
+            false,
+            false,
+        );
+    }
+    let prev = prev.filter(|p| p.len() >= required_rgb);
     // Quick strided pre-pass for scene lighting, global frame motion floor, and outer-border background colors.
         let mut pre_r = 0.0_f64;
         let mut pre_b = 0.0_f64;

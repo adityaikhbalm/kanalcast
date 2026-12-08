@@ -136,12 +136,27 @@ impl YoutubeClient {
     }
 
     pub async fn refresh_access_token(&self) -> Result<String> {
-        let refresh_token = SecretStore::get(SecretKey::YoutubeRefreshToken).ok_or_else(|| {
-            KanalCastError::Auth {
+        #[derive(Clone)]
+        struct CachedYoutubeToken {
+            token: String,
+            expires_at: std::time::Instant,
+        }
+        static SINGLE_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedYoutubeToken>>> =
+            std::sync::OnceLock::new();
+        let lock = SINGLE_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(None));
+        let mut cache_guard = lock.lock().await;
+        if let Some(ref cached) = *cache_guard {
+            if std::time::Instant::now() < cached.expires_at {
+                return Ok(cached.token.clone());
+            }
+        }
+
+        let refresh_token = SecretStore::get_async(SecretKey::YoutubeRefreshToken)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
                 platform: "youtube".into(),
                 message: "Missing YOUTUBE_REFRESH_TOKEN. Run `kanalcast auth youtube` first.".into(),
-            }
-        })?;
+            })?;
 
         let resp = self
             .http
@@ -156,7 +171,8 @@ impl YoutubeClient {
             .await?;
 
         let status = resp.status();
-        let text = resp.text().await?;
+        let text =
+            crate::http::read_response_text_capped(resp, 2 * 1024 * 1024, "youtube").await?;
         let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
         if !status.is_success() {
             let detail = if body.is_object() {
@@ -170,13 +186,23 @@ impl YoutubeClient {
             });
         }
 
-        body["access_token"]
+        let access = body["access_token"]
             .as_str()
             .map(String::from)
             .ok_or_else(|| KanalCastError::Auth {
                 platform: "youtube".into(),
                 message: "Empty access_token in Google OAuth response".into(),
-            })
+            })?;
+        let ttl_secs = body["expires_in"]
+            .as_u64()
+            .unwrap_or(3600)
+            .saturating_sub(120)
+            .clamp(60, 3500);
+        *cache_guard = Some(CachedYoutubeToken {
+            token: access.clone(),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
+        });
+        Ok(access)
     }
 
     /// Uploads a local MP4 via YouTube's Resumable Upload API (8 MiB chunks) with full metadata,
@@ -358,7 +384,9 @@ impl YoutubeClient {
                 let res = req.send().await;
                 match res {
                     Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt < 3 => {
-                        tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+                        let wait_secs = crate::http::parse_retry_after_secs(r.headers(), 60)
+                            .unwrap_or_else(|| u64::from(attempt) * 2);
+                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                         continue;
                     }
                     Ok(r) => break r,
@@ -527,6 +555,14 @@ impl YoutubeClient {
         lang: &str,
         srt_path: &Path,
     ) -> Result<()> {
+        const MAX_YT_SRT_BYTES: u64 = 16 * 1024 * 1024;
+        let meta = tokio::fs::metadata(srt_path).await?;
+        if meta.len() == 0 || meta.len() > MAX_YT_SRT_BYTES {
+            return Err(KanalCastError::Validation(format!(
+                "YouTube caption file must be non-empty and <= 16 MB (got {} bytes).",
+                meta.len()
+            )));
+        }
         let srt_bytes = tokio::fs::read(srt_path).await?;
         let meta = serde_json::json!({
             "snippet": {

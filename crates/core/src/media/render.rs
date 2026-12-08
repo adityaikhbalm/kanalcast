@@ -224,7 +224,14 @@ impl MediaEngine {
         let mut word_level_synced = false;
 
         let raw_srt_opt = if preset.burn_subtitles {
-            subtitle_srt_path.and_then(|p| std::fs::read_to_string(p).ok())
+            subtitle_srt_path.and_then(|p| {
+                const MAX_SRT_BYTES: u64 = 16 * 1024 * 1024;
+                let meta = std::fs::metadata(p).ok()?;
+                if !meta.is_file() || meta.len() > MAX_SRT_BYTES {
+                    return None;
+                }
+                std::fs::read_to_string(p).ok()
+            })
         } else {
             None
         };

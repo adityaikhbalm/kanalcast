@@ -280,7 +280,10 @@ impl R2Client {
             .get(reqwest::header::ETAG)
             .and_then(|v| v.to_str().ok())
             .map(String::from);
-        Ok(Some((resp.bytes().await?.to_vec(), etag)))
+        const MAX_R2_JSON_BYTES: usize = 32 * 1024 * 1024;
+        let bytes =
+            crate::http::read_response_bytes_capped(resp, MAX_R2_JSON_BYTES, "r2_get").await?;
+        Ok(Some((bytes, etag)))
     }
 
     /// Streams an object directly from the private R2 bucket to a local file via SigV4 authenticated GET.
@@ -296,18 +299,40 @@ impl R2Client {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+            let body = crate::http::read_response_text_capped(resp, 256 * 1024, "r2_get")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::Storage(format!(
                 "R2 GET '{key}' failed ({status}): {}",
                 error_snippet(&body, 300)
             )));
         }
 
-        let mut file = tokio::fs::File::create(dest).await?;
-        while let Some(chunk) = resp.chunk().await? {
-            file.write_all(&chunk).await?;
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
         }
-        file.flush().await?;
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download.bin");
+        let tmp_dest = dest.with_file_name(format!(".{file_name}.{}.part", uuid::Uuid::new_v4()));
+        let mut tmp_guard = crate::path_safety::TempFileGuard::new(tmp_dest.clone());
+        {
+            let mut file = tokio::fs::File::create(&tmp_dest).await?;
+            while let Some(chunk) = resp.chunk().await? {
+                file.write_all(&chunk).await?;
+            }
+            file.flush().await?;
+            file.sync_all().await?;
+        }
+        let tmp_clone = tmp_dest.clone();
+        let dest_clone = dest.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            crate::config::atomic_rename_with_retry(&tmp_clone, &dest_clone)
+        })
+        .await
+        .map_err(|e| KanalCastError::Storage(format!("R2 download rename failed: {e}")))??;
+        tmp_guard.disarm();
         Ok(())
     }
 

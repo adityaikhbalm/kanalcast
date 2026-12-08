@@ -179,6 +179,23 @@ export function buildStudioDirtyFingerprint(
   return JSON.stringify(payload);
 }
 
+/**
+ * Computes a compact 64-bit digest (dual 32-bit FNV-1a + length, ~24 chars) from serialized
+ * workspace JSON so Studio never retains a 2-10 MB JSON string in V8 heap for dirty checks.
+ */
+export function hashStudioFingerprint(serialized: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < serialized.length; i++) {
+    const ch = serialized.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + ((i & 0xff) << 8);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}:${serialized.length}`;
+}
+
 /** Appends `"saved_at"` to an already serialized workspace payload JSON to avoid double serialization. */
 export function appendSavedAtToJson(
   payloadJson: string,

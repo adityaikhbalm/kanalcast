@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-release-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ci-release-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.create_release && 'release' || 'ci' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !(github.event_name == 'workflow_dispatch' && inputs.create_release) }}
 
 jobs:
   test-core-and-ui:
@@ -29,6 +29,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          cargo_ver = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
+          root_pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          desk_pkg = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          api_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ver = api_m.group(1) if api_m else ""
+
+          versions = {
+              "Cargo.toml": cargo_ver,
+              "package.json": root_pkg,
+              "apps/desktop/package.json": desk_pkg,
+              "tauri.conf.json": tauri_ver,
+              "api.ts": api_ver,
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"ERROR: Version manifest mismatch across repo: {versions}")
+
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if ref.startswith("refs/tags/v"):
+              expected = f"v{cargo_ver}"
+              if ref_name != expected:
+                  raise SystemExit(f"ERROR: Git tag {ref_name!r} does not match manifest version {expected!r}")
+          print(f"Verified 5-manifest version sync: {cargo_ver}")
+          PY
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -95,6 +126,37 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          cargo_ver = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
+          root_pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          desk_pkg = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          api_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ver = api_m.group(1) if api_m else ""
+
+          versions = {
+              "Cargo.toml": cargo_ver,
+              "package.json": root_pkg,
+              "apps/desktop/package.json": desk_pkg,
+              "tauri.conf.json": tauri_ver,
+              "api.ts": api_ver,
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"ERROR: Version manifest mismatch across repo: {versions}")
+
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if ref.startswith("refs/tags/v"):
+              expected = f"v{cargo_ver}"
+              if ref_name != expected:
+                  raise SystemExit(f"ERROR: Git tag {ref_name!r} does not match manifest version {expected!r}")
+          print(f"Verified 5-manifest version sync: {cargo_ver}")
+          PY
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -138,8 +200,50 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          cargo_ver = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
+          root_pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          desk_pkg = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          api_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ver = api_m.group(1) if api_m else ""
+
+          versions = {
+              "Cargo.toml": cargo_ver,
+              "package.json": root_pkg,
+              "apps/desktop/package.json": desk_pkg,
+              "tauri.conf.json": tauri_ver,
+              "api.ts": api_ver,
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"ERROR: Version manifest mismatch across repo: {versions}")
+
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if ref.startswith("refs/tags/v"):
+              expected = f"v{cargo_ver}"
+              if ref_name != expected:
+                  raise SystemExit(f"ERROR: Git tag {ref_name!r} does not match manifest version {expected!r}")
+          print(f"Verified 5-manifest version sync: {cargo_ver}")
+          PY
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Verify Tauri signing secret before expensive build (fail fast)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "ERROR: TAURI_SIGNING_PRIVATE_KEY secret is required to build signed Windows updater releases."
+          }
 
       - name: Cache Cargo
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -155,8 +259,16 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Install UI dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install UI dependencies & build dist
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:ui
+
+      - name: Run Windows clippy & core/desktop unit tests before packaging
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked -p kanalcast-core
+          cargo test --locked -p kanalcast-desktop --lib
 
       - name: Build Windows headless CLI
         run: cargo build --locked --release -p kanalcast-cli
@@ -167,14 +279,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
-            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret available; building unsigned bundle."
-            $tmpCfg = Join-Path $env:RUNNER_TEMP "tauri-unsigned.json"
-            '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $tmpCfg -Encoding utf8
-            pnpm --filter @kanalcast/desktop tauri build --config $tmpCfg
-          } else {
-            pnpm tauri:build
-          }
+          pnpm --filter @kanalcast/desktop tauri build -- --locked
 
       - name: Upload Windows CLI artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -206,6 +311,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re
+
+          cargo_ver = re.search(r'^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
+          root_pkg = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
+          desk_pkg = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
+          tauri_ver = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+          api_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8"))
+          api_ver = api_m.group(1) if api_m else ""
+
+          versions = {
+              "Cargo.toml": cargo_ver,
+              "package.json": root_pkg,
+              "apps/desktop/package.json": desk_pkg,
+              "tauri.conf.json": tauri_ver,
+              "api.ts": api_ver,
+          }
+          if len(set(versions.values())) != 1:
+              raise SystemExit(f"ERROR: Version manifest mismatch across repo: {versions}")
+
+          ref = os.environ["GITHUB_REF"]
+          ref_name = os.environ["GITHUB_REF_NAME"]
+          if ref.startswith("refs/tags/v"):
+              expected = f"v{cargo_ver}"
+              if ref_name != expected:
+                  raise SystemExit(f"ERROR: Git tag {ref_name!r} does not match manifest version {expected!r}")
+          print(f"Verified 5-manifest version sync: {cargo_ver}")
+          PY
 
       - name: Resolve and validate release tag
         id: meta
@@ -261,7 +397,7 @@ jobs:
 
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["REPO"]
-          ver = tag.lstrip("v")
+          ver = tag.removeprefix("v")
           pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
           out_dir = pathlib.Path("dist-release")

@@ -229,7 +229,7 @@
             </div>
             <div>
               <div class="slider-head">
-                <label class="field-label" for="pro-sub-size">Size (px)</label>
+                <label class="field-label" for="pro-sub-size">{i18n.t.studio.subtitleSizeLabel}</label>
                 <span class="mono slider-val">{subtitleFontSize}px</span>
               </div>
               <input
@@ -349,7 +349,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-ghost"
-                aria-label="Clear BGM"
+                aria-label={i18n.t.studio.clearBgmAria}
                 onclick={() => (bgmPath = '')}
               >
                 <Icon name="close" size={13} />
@@ -482,7 +482,7 @@
               <button
                 type="button"
                 class="btn btn-sm btn-ghost"
-                aria-label="Clear Watermark"
+                aria-label={i18n.t.studio.clearWatermarkAria}
                 onclick={() => (watermarkPath = '')}
               >
                 <Icon name="close" size={13} />

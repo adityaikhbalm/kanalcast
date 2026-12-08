@@ -40,8 +40,12 @@
   let savingTimezone = $state(false);
   let tzPopoverOpen = $state(false);
   let tzPopoverVisible = $derived(tzPopoverOpen && !sidebarCollapsed);
+  let tzTriggerEl: HTMLButtonElement | null = $state(null);
+  let tzCloseEl: HTMLButtonElement | null = $state(null);
   let updateState = $state<AppUpdateState>(createInitialUpdateState());
   let startupUpdateChecked = false;
+  let refreshSeq = 0;
+  let tzSeq = 0;
 
   let suggestedSlot = $state('');
   let suggestedSlotSeq = $state(0);
@@ -49,6 +53,8 @@
   let trendIdeaIsShort = $state(false);
   let trendIdeaSeq = $state(0);
   let studioMounted = $state(false);
+  let studioCanUnmountWhenIdle = true;
+  let studioIdleUnmountTimer: ReturnType<typeof setTimeout> | null = null;
   let TrendRadarViewLazy = $state.raw<typeof TrendRadarViewType | null>(null);
   let StudioViewLazy = $state.raw<typeof StudioViewType | null>(null);
   let CalendarViewLazy = $state.raw<typeof CalendarViewType | null>(null);
@@ -74,7 +80,35 @@
 
   $effect(() => {
     void ensureTabLoaded(activeTab);
+    if (activeTab === 'studio') {
+      if (studioIdleUnmountTimer) {
+        clearTimeout(studioIdleUnmountTimer);
+        studioIdleUnmountTimer = null;
+      }
+    } else if (studioMounted) {
+      if (studioIdleUnmountTimer) clearTimeout(studioIdleUnmountTimer);
+      // Reclaim Studio keepalive RAM (~30-120 MB) after 90s away when clean and idle.
+      studioIdleUnmountTimer = setTimeout(() => {
+        studioIdleUnmountTimer = null;
+        if (activeTab !== 'studio' && studioCanUnmountWhenIdle) {
+          studioMounted = false;
+        }
+      }, 90_000);
+    }
   });
+
+  $effect(() => {
+    if (tzPopoverVisible) {
+      queueMicrotask(() => tzCloseEl?.focus());
+    }
+  });
+
+  function closeTzPopover(restoreFocus = false) {
+    tzPopoverOpen = false;
+    if (restoreFocus) {
+      queueMicrotask(() => tzTriggerEl?.focus());
+    }
+  }
 
   const SOCIAL_PLATFORMS = ['youtube', 'instagram', 'facebook', 'threads', 'tiktok'];
   let connectedPlatformsCount = $derived(
@@ -88,7 +122,31 @@
     ),
   );
 
+  async function refreshJobs() {
+    if (!isTauriRuntime()) return;
+    try {
+      jobs = await api.listJobs();
+    } catch {
+      // Keep previous jobs snapshot on transient refresh failure
+    }
+  }
+
+  async function refreshStatusAndReport() {
+    if (!isTauriRuntime()) return;
+    const seq = ++refreshSeq;
+    try {
+      const [st, rep] = await Promise.all([api.getSystemStatus(), api.getAlgorithmReport()]);
+      if (seq !== refreshSeq) return;
+      status = st;
+      report = rep;
+      i18n.syncFromConfig(st.config.ui_language);
+    } catch (err) {
+      if (seq === refreshSeq) loadError = String(err);
+    }
+  }
+
   async function refreshAll() {
+    const seq = ++refreshSeq;
     loading = true;
     loadError = null;
 
@@ -103,23 +161,40 @@
     }
 
     try {
-      const [st, rep, jb] = await Promise.all([
-        api.getSystemStatus(),
-        api.getAlgorithmReport(),
-        api.listJobs(),
-      ]);
-      status = st;
-      report = rep;
-      jobs = jb;
-      i18n.syncFromConfig(st.config.ui_language);
-      if (!startupUpdateChecked && st.config.auto_update_enabled !== false) {
-        startupUpdateChecked = true;
-        void checkForUpdates(true);
-      }
+      // Decouple Dashboard first paint from waiting on system status & jobs list.
+      const reportPromise = api.getAlgorithmReport().then((rep) => {
+        if (seq === refreshSeq) {
+          report = rep;
+          loading = false;
+        }
+        return rep;
+      });
+      const statusPromise = api.getSystemStatus().then((st) => {
+        if (seq === refreshSeq) {
+          status = st;
+          i18n.syncFromConfig(st.config.ui_language);
+          if (!startupUpdateChecked && st.config.auto_update_enabled !== false) {
+            startupUpdateChecked = true;
+            void checkForUpdates(true);
+          }
+        }
+        return st;
+      });
+      const jobsPromise = api.listJobs().then((jb) => {
+        if (seq === refreshSeq) {
+          jobs = jb;
+        }
+        return jb;
+      });
+      await Promise.all([reportPromise, statusPromise, jobsPromise]);
     } catch (err) {
-      loadError = String(err);
+      if (seq === refreshSeq) {
+        loadError = String(err);
+      }
     } finally {
-      loading = false;
+      if (seq === refreshSeq) {
+        loading = false;
+      }
     }
   }
 
@@ -212,14 +287,16 @@
   async function handleTimezoneChange(nextTz: string) {
     const clean = nextTz.trim();
     if (!clean || !status?.config || clean === status.config.timezone) {
-      tzPopoverOpen = false;
+      closeTzPopover();
       return;
     }
+    const seq = ++tzSeq;
     savingTimezone = true;
     try {
       if (isTauriRuntime()) {
         const updated = await api.saveConfig({ ...status.config, timezone: clean });
         const nextReport = await api.getAlgorithmReport();
+        if (seq !== tzSeq) return;
         status = { ...status, config: updated };
         report = nextReport;
       } else {
@@ -228,11 +305,11 @@
           report = { ...report, timezone: clean };
         }
       }
-      tzPopoverOpen = false;
+      closeTzPopover(true);
     } catch (err) {
-      loadError = String(err);
+      if (seq === tzSeq) loadError = String(err);
     } finally {
-      savingTimezone = false;
+      if (seq === tzSeq) savingTimezone = false;
     }
   }
 
@@ -299,7 +376,7 @@
     if (e.key === 'Escape') {
       if (tzPopoverVisible) {
         e.preventDefault();
-        tzPopoverOpen = false;
+        closeTzPopover(true);
         return;
       }
       if (mobileMenuOpen) {
@@ -402,7 +479,7 @@
   <aside
     id="studio-sidebar"
     class="sidebar {mobileMenuOpen ? 'open' : ''}"
-    aria-label="Primary studio navigation"
+    aria-label={i18n.t.nav.primaryNavAria}
   >
     <div class="brand-row">
       <div class="brand">
@@ -578,10 +655,11 @@
               <div class="tz-popover-head">
                 <span class="field-label">{i18n.t.dashboard.timezoneLabel}</span>
                 <button
+                  bind:this={tzCloseEl}
                   type="button"
                   class="icon-btn tz-close-btn"
-                  aria-label={i18n.t.chrome.dismissNotice}
-                  onclick={() => (tzPopoverOpen = false)}
+                  aria-label={i18n.t.chrome.closeBtn}
+                  onclick={() => closeTzPopover(true)}
                 >
                   <Icon name="close" size={12} />
                 </button>
@@ -596,6 +674,7 @@
           {/if}
 
           <button
+            bind:this={tzTriggerEl}
             type="button"
             class="tz-row {sidebarCollapsed ? 'centered' : ''} {tzPopoverVisible ? 'open' : ''}"
             title={`${i18n.t.dashboard.timezoneLabel}: ${status?.config.timezone ?? 'Asia/Jakarta'} · ${i18n.t.dashboard.quickTzSidebarHint}`}
@@ -712,7 +791,7 @@
         {#if CalendarViewLazy}
           <CalendarViewLazy
             {jobs}
-            onRefresh={refreshAll}
+            onRefresh={refreshJobs}
             onOpenStudio={() => selectTab('studio')}
             onScheduleDate={handlePickCalendarDate}
             onOpenSettings={(sub) => openSettings(sub)}
@@ -724,7 +803,7 @@
             {status}
             activeSubTab={settingsTab}
             onSubTabChange={(t) => (settingsTab = t)}
-            onRefresh={refreshAll}
+            onRefresh={refreshStatusAndReport}
             onChangeLanguage={handleLanguageChange}
           />
         {/if}
@@ -753,7 +832,8 @@
             trendIdeaTitle={trendIdeaTitle}
             trendIdeaIsShort={trendIdeaIsShort}
             trendIdeaSeq={trendIdeaSeq}
-            onJobCreated={refreshAll}
+            onJobCreated={refreshJobs}
+            onIdleStateChange={(canUnmount) => (studioCanUnmountWhenIdle = canUnmount)}
             onOpenAiSettings={() => openSettings('ai')}
             onOpenSettings={(sub) => openSettings(sub)}
           />
@@ -862,6 +942,9 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
   }
 
   .nav-group-label {

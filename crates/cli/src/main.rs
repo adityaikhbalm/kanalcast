@@ -261,7 +261,15 @@ enum AnalyticsAction {
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    if let Err(err) = run_cli().await {
+        let safe = kanalcast_core::http::sanitize_error_text(&format!("{err:#}"), 800);
+        eprintln!("Error: {safe}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -634,7 +642,11 @@ async fn main() -> Result<()> {
                 pkg = enhance_seo_with_llm(&project, &pkg, &cfg).await?;
             }
             if let Some(srt_path) = write_srt {
-                std::fs::write(&srt_path, &pkg.srt_subtitles)?;
+                kanalcast_core::config::atomic_write_file(
+                    &srt_path,
+                    pkg.srt_subtitles.as_bytes(),
+                    false,
+                )?;
                 eprintln!("Wrote SRT subtitles to {}", srt_path.display());
             }
             if json {
@@ -708,7 +720,7 @@ async fn main() -> Result<()> {
         Commands::Transcribe { video, output } => {
             let srt = transcribe_video_to_srt(&video, &cfg).await?;
             if let Some(out_path) = output {
-                std::fs::write(&out_path, &srt)?;
+                kanalcast_core::config::atomic_write_file(&out_path, srt.as_bytes(), false)?;
                 println!("Wrote Whisper SRT to {}", out_path.display());
             } else {
                 println!("{srt}");

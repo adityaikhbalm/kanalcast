@@ -7,12 +7,11 @@ use crate::http::{
 };
 use crate::media::MediaEngine;
 use crate::models::{TranscriptResult, WhisperOfflineModelInfo, WhisperStatus, WordTimestamp};
-use crate::process_guard::{BackgroundConcurrency, ChildKillGuard};
+use crate::process_guard::BackgroundConcurrency;
 use crate::seo::is_localhost_url;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tokio::io::AsyncWriteExt;
@@ -277,6 +276,7 @@ where
         tokio::fs::create_dir_all(parent).await?;
     }
     let part_path = dest.with_extension(format!("{}.part", Uuid::new_v4()));
+    let mut part_guard = crate::path_safety::TempFileGuard::new(part_path.clone());
     const MAX_WHISPER_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
     let mut resp = client.get(url).send().await?;
     let status = resp.status();
@@ -302,7 +302,6 @@ where
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_WHISPER_DOWNLOAD_BYTES {
             drop(file);
-            let _ = tokio::fs::remove_file(&part_path).await;
             return Err(KanalCastError::Media(format!(
                 "Download '{stage}' exceeded 1 GiB safety limit."
             )));
@@ -325,20 +324,24 @@ where
         }
     }
     file.flush().await?;
+    file.sync_all().await?;
     drop(file);
 
     let actual_sha256 = hex::encode(hasher.finalize());
     if !actual_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
-        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(KanalCastError::Crypto(format!(
             "SHA-256 verification failed for '{stage}' download (expected {expected_sha256}, got {actual_sha256}). Refusing to install unverified file."
         )));
     }
 
-    if dest.exists() {
-        let _ = tokio::fs::remove_file(dest).await;
-    }
-    tokio::fs::rename(&part_path, dest).await?;
+    let part_clone = part_path.clone();
+    let dest_clone = dest.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::config::atomic_rename_with_retry(&part_clone, &dest_clone)
+    })
+    .await
+    .map_err(|e| KanalCastError::Media(format!("Whisper install rename failed: {e}")))??;
+    part_guard.disarm();
     Ok(())
 }
 
@@ -383,24 +386,28 @@ fn extract_whisper_windows_zip(zip_path: &Path, dest_bin_dir: &Path) -> Result<(
             extracted_cli = true;
         }
         let out_path = dest_bin_dir.join(base_name);
-        let mut out_file = std::fs::File::create(&out_path)?;
-        let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
-        let written = std::io::copy(&mut limited, &mut out_file)?;
+        let tmp_path = dest_bin_dir.join(format!(".{base_name}.{}.tmp", Uuid::new_v4()));
+        let mut tmp_guard = crate::path_safety::TempFileGuard::new(tmp_path.clone());
+        let written = {
+            let mut out_file = std::fs::File::create(&tmp_path)?;
+            let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
+            let w = std::io::copy(&mut limited, &mut out_file)?;
+            out_file.sync_all()?;
+            w
+        };
         if written > MAX_ZIP_ENTRY_BYTES {
-            drop(out_file);
-            let _ = std::fs::remove_file(&out_path);
             return Err(KanalCastError::Media(format!(
                 "Zip entry '{base_name}' exceeded safety size limit."
             )));
         }
         total_written = total_written.saturating_add(written);
         if total_written > MAX_ZIP_TOTAL_BYTES {
-            drop(out_file);
-            let _ = std::fs::remove_file(&out_path);
             return Err(KanalCastError::Media(
                 "whisper.cpp zip archive exceeded total extraction safety limit.".into(),
             ));
         }
+        crate::config::atomic_rename_with_retry(&tmp_path, &out_path)?;
+        tmp_guard.disarm();
     }
 
     if !extracted_cli {
@@ -474,7 +481,11 @@ where
         total_mb: spec.size_mb as f64,
     });
 
-    Ok(whisper_status(cfg))
+    let cfg_clone = cfg.clone();
+    let status = tokio::task::spawn_blocking(move || whisper_status(&cfg_clone))
+        .await
+        .map_err(|e| KanalCastError::Media(format!("Whisper status worker failed: {e}")))?;
+    Ok(status)
 }
 
 /// Removes a downloaded offline GGML model file to reclaim local disk space.
@@ -486,9 +497,20 @@ pub fn delete_offline_model(cfg: &AppConfig, model_id: &str) -> Result<WhisperSt
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
-    let part = path.with_extension("part");
-    if part.exists() {
-        let _ = std::fs::remove_file(&part);
+    if let (Some(parent), Some(stem)) = (
+        path.parent(),
+        path.file_stem().and_then(|s| s.to_str()),
+    ) {
+        let prefix = format!("{stem}.");
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            for ent in rd.flatten() {
+                let name = ent.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with(&prefix) && s.ends_with(".part") {
+                    let _ = std::fs::remove_file(ent.path());
+                }
+            }
+        }
     }
     Ok(whisper_status(cfg))
 }
@@ -518,7 +540,7 @@ pub fn save_words_sidecar(srt_path: &Path, words: &[WordTimestamp]) -> Result<()
         std::fs::create_dir_all(parent)?;
     }
     let json = serde_json::to_string(words)?;
-    std::fs::write(sidecar, json)?;
+    crate::config::atomic_write_file(&sidecar, json.as_bytes(), false)?;
     Ok(())
 }
 
@@ -820,23 +842,24 @@ async fn transcribe_video_offline_detailed(
         {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = ChildKillGuard::new(
-            cmd.spawn()
-                .map_err(|e| KanalCastError::Media(format!("Failed to launch whisper-cli: {e}")))?,
-        );
-        let mut tail: VecDeque<String> = VecDeque::with_capacity(24);
-        if let Some(stderr) = child.as_mut().and_then(|c| c.stderr.take()) {
-            for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
-                if tail.len() >= 24 {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
-            }
-        }
-        let status = child
-            .wait()
-            .map_err(|e| KanalCastError::Media(format!("Failed waiting for whisper-cli: {e}")))?;
-        Ok((status.success(), tail.into_iter().collect::<Vec<_>>().join("\n")))
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            std::time::Duration::from_secs(1800),
+            64 * 1024,
+            256 * 1024,
+            None,
+        )
+        .map_err(|e| KanalCastError::Media(format!("Offline whisper-cli failed: {e}")))?;
+        let stderr_tail = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .rev()
+            .take(24)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        Ok((out.status.success(), stderr_tail))
     })
     .await
     .map_err(|e| KanalCastError::Media(format!("Offline Whisper task failed: {e}")))??;
@@ -915,10 +938,11 @@ async fn transcribe_mp3_chunk_online(
     };
 
     // First try `verbose_json` with word + segment timestamps (supported by Groq & OpenAI).
+    const MAX_WHISPER_RESP_BYTES: usize = 32 * 1024 * 1024;
     let file_verbose = tokio::fs::File::open(audio_path).await?;
     let resp = send_req(build_form(file_verbose, true)?).await?;
     let status = resp.status();
-    let body = resp.text().await?;
+    let body = crate::http::read_response_text_capped(resp, MAX_WHISPER_RESP_BYTES, "whisper").await?;
     if status.is_success() {
         if let Some((srt, words)) = parse_openai_verbose_json(&body) {
             return Ok((parse_srt(&srt), words));
@@ -937,7 +961,8 @@ async fn transcribe_mp3_chunk_online(
     let file_srt = tokio::fs::File::open(audio_path).await?;
     let resp_srt = send_req(build_form(file_srt, false)?).await?;
     let srt_status = resp_srt.status();
-    let srt_text = resp_srt.text().await?;
+    let srt_text =
+        crate::http::read_response_text_capped(resp_srt, MAX_WHISPER_RESP_BYTES, "whisper").await?;
     if !srt_status.is_success() {
         return Err(KanalCastError::PlatformApi {
             platform: "whisper".into(),

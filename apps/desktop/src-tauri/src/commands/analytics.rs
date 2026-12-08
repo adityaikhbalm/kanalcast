@@ -4,7 +4,7 @@ use crate::security::{
 };
 use crate::state::{DbState, ServicesState};
 use chrono::{DateTime, Utc};
-use kanalcast_core::config::AppConfig;
+use kanalcast_core::config::{atomic_write_file, AppConfig};
 use kanalcast_core::domain::{Draft, ScheduleJobRequest};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
@@ -59,10 +59,10 @@ pub async fn schedule_job_cmd(
 
 #[tauri::command]
 pub async fn list_jobs_cmd(
-    services: tauri::State<'_, ServicesState>,
+    db_state: tauri::State<'_, DbState>,
 ) -> Result<Vec<ScheduledJob>, String> {
-    let svc = services.0.clone();
-    tokio::task::spawn_blocking(move || svc.list_jobs().map_err(map_err))
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || db.list_jobs_limited(None, 250).map_err(map_err))
         .await
         .map_err(map_err)?
 }
@@ -126,12 +126,15 @@ pub async fn run_queue_now_cmd(
 pub async fn sync_analytics_cmd(
     db_state: tauri::State<'_, DbState>,
 ) -> Result<AnalyticsSyncSummary, String> {
-    let cfg = tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .map_err(map_err)?
-        .map_err(map_err)?;
+    let (cfg, r2_opt) = tokio::task::spawn_blocking(|| {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let r2 = R2Client::from_config(&cfg).ok();
+        Ok::<(AppConfig, Option<R2Client>), String>((cfg, r2))
+    })
+    .await
+    .map_err(map_err)??;
     // Also merge CI-synced metrics from R2 if configured
-    if let Ok(r2) = R2Client::from_config(&cfg) {
+    if let Some(r2) = r2_opt {
         if let Ok(remote_snaps) = r2.pull_analytics().await {
             if !remote_snaps.is_empty() {
                 let db = db_state.0.clone();
@@ -281,10 +284,7 @@ pub async fn export_publishing_logs_cmd(
                 ));
             }
         };
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(map_err)?;
-        }
-        std::fs::write(p, body).map_err(map_err)?;
+        atomic_write_file(p, body.as_bytes(), false).map_err(map_err)?;
         Ok(output_path)
     })
     .await
@@ -297,6 +297,9 @@ pub async fn run_preflight_cmd(
     request: ScheduleRequest,
     srt_content: Option<String>,
 ) -> Result<PreflightReport, String> {
+    if srt_content.as_ref().is_some_and(|s| s.len() > 5 * 1024 * 1024) {
+        return Err("SRT subtitle content exceeds 5 MB limit.".into());
+    }
     let db = db_state.0.clone();
     tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;

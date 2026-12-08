@@ -115,6 +115,7 @@ pub fn download_client() -> reqwest::Client {
                 .dns_resolver(Arc::new(SafeDnsResolver))
                 .redirect(policy)
                 .connect_timeout(Duration::from_secs(15))
+                .read_timeout(Duration::from_secs(90))
                 .timeout(Duration::from_secs(1800))
                 .build()
                 .expect("failed to build hardened download HTTP client")
@@ -128,6 +129,72 @@ pub fn kanalcast_temp_dir() -> PathBuf {
     let dir = std::env::temp_dir().join("kanalcast");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Returns an isolated `%TEMP%/kanalcast-backup` directory completely outside Tauri's
+/// `$TEMP/kanalcast/**` `assetProtocol` scope so staged SQLite backup snapshots are never exposed.
+pub fn kanalcast_backup_temp_dir() -> PathBuf {
+    let dir = std::env::temp_dir().join("kanalcast-backup");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Streams an HTTP response body into memory with an explicit hard byte ceiling to prevent OOM
+/// from misconfigured custom LLM/Whisper/storage endpoints.
+pub async fn read_response_bytes_capped(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if let Some(cl) = resp.content_length() {
+        if cl > max_bytes as u64 {
+            return Err(KanalCastError::PlatformApi {
+                platform: label.to_string(),
+                message: format!(
+                    "{label} response exceeds safety size limit ({cl} > {max_bytes} bytes)."
+                ),
+            });
+        }
+    }
+    let cap = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(KanalCastError::PlatformApi {
+                platform: label.to_string(),
+                message: format!("{label} response exceeded safety size limit ({max_bytes} bytes)."),
+            });
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub async fn read_response_text_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String> {
+    let bytes = read_response_bytes_capped(resp, max_bytes, label).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Parses an HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date) clamped to `max_secs`.
+pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap, max_secs: u64) -> Option<u64> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs.clamp(1, max_secs));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = (dt.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+        if delta > 0 {
+            return Some((delta as u64).clamp(1, max_secs));
+        }
+    }
+    None
 }
 
 /// Returns true when `host` equals or is a subdomain of at least one entry in `allowed_suffixes`.
@@ -521,15 +588,24 @@ fn webhook_secret_path_re() -> &'static Regex {
     })
 }
 
+fn os_home_path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?i)(?:[A-Z]:\\Users\\[^\\/:*?"<>|\s]+|/(?:Users|home)/[^/\s]+)"#).unwrap()
+    })
+}
+
 /// Redacts sensitive query params, R2 SigV4 signatures, auth headers, JSON secret fields,
-/// webhook URLs, and echoed provider key prefixes before storing in SQLite, showing in UI toasts, or printing to CI logs.
+/// webhook URLs, local OS user home paths, and echoed provider key prefixes before storing in
+/// SQLite, showing in UI toasts, or printing to CI logs.
 pub fn sanitize_error_text(body: &str, max_chars: usize) -> String {
     let step1 = webhook_secret_path_re().replace_all(body.trim(), "$1$2$3[redacted-webhook]");
     let step2 = secret_query_re().replace_all(&step1, "$1=[redacted]");
     let step3 = auth_header_re().replace_all(&step2, "$1$2 [redacted]");
     let step4 = json_secret_field_re().replace_all(&step3, "${1}[redacted]${2}");
     let step5 = provider_key_prefix_re().replace_all(&step4, "[redacted-key]");
-    step5.chars().take(max_chars).collect()
+    let step6 = os_home_path_re().replace_all(&step5, "[user-home]");
+    step6.chars().take(max_chars).collect()
 }
 
 /// Builds a compact, redacted preview snippet from an HTTP error response body.

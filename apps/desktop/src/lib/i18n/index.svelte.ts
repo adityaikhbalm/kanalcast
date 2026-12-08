@@ -53,6 +53,17 @@ class I18nStore {
 
   private numberFormatters = new Map<string, Intl.NumberFormat>();
   private dateTimeFormatters = new Map<string, Intl.DateTimeFormat>();
+  private static readonly MAX_DATETIME_FORMATTERS = 32;
+
+  private putDateTimeFormatter(key: string, fmt: Intl.DateTimeFormat) {
+    if (this.dateTimeFormatters.size >= I18nStore.MAX_DATETIME_FORMATTERS) {
+      const oldestKey = this.dateTimeFormatters.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.dateTimeFormatters.delete(oldestKey);
+      }
+    }
+    this.dateTimeFormatters.set(key, fmt);
+  }
 
   formatNumber(value: number): string {
     const key = this.bcp47;
@@ -78,7 +89,7 @@ class I18nStore {
           opts.timeZone = tz;
         }
         fmt = new Intl.DateTimeFormat(this.bcp47, opts);
-        this.dateTimeFormatters.set(key, fmt);
+        this.putDateTimeFormatter(key, fmt);
       }
       return fmt.format(new Date(iso));
     } catch {
@@ -90,7 +101,7 @@ class I18nStore {
             dateStyle: 'medium',
             timeStyle: 'short',
           });
-          this.dateTimeFormatters.set(fallbackKey, fmt);
+          this.putDateTimeFormatter(fallbackKey, fmt);
         }
         return fmt.format(new Date(iso));
       } catch {

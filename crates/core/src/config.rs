@@ -307,14 +307,30 @@ fn validate_config_binary_field(bin: &str, expected_stem: &str, strict_backup: b
     }
     if strict_backup && (trimmed.contains('\\') || trimmed.contains('/')) {
         // Backup files may come from another machine or untrusted source: only allow bare
-        // binary names on PATH or binaries inside KanalCast's managed `<data_dir>/bin/`.
+        // binary names on PATH or binaries directly inside KanalCast's managed `<data_dir>/bin/`.
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(KanalCastError::Validation(format!(
+                    "Backup config contains a symlink for '{expected_stem}', which is not permitted."
+                )));
+            }
+        }
         let managed_ok = data_dir()
             .ok()
-            .map(|d| {
+            .and_then(|d| {
                 let managed = d.join("bin");
-                let norm_m = managed.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
-                let norm_p = normalized.to_ascii_lowercase();
-                norm_p.starts_with(&norm_m)
+                let candidate_parent = path.parent()?;
+                let norm_m = managed
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                let norm_p = candidate_parent
+                    .to_string_lossy()
+                    .replace('/', "\\")
+                    .trim_end_matches('\\')
+                    .to_ascii_lowercase();
+                Some(norm_p == norm_m)
             })
             .unwrap_or(false);
         if !managed_ok {
@@ -389,12 +405,11 @@ pub fn export_workspace_backup(
     passphrase: Option<&str>,
 ) -> Result<Vec<String>> {
     let cfg_dir = data_dir()?;
-    let tmp_db = crate::http::kanalcast_temp_dir()
+    let tmp_db = crate::http::kanalcast_backup_temp_dir()
         .join(format!("kanalcast_backup_export_{}.db", Uuid::new_v4()));
+    let _tmp_db_guard = crate::path_safety::TempFileGuard::new(tmp_db.clone());
     db.export_snapshot_to_file(&tmp_db)?;
-    let res = export_workspace_backup_from_sources(&cfg_dir, Some(&tmp_db), dest_path, passphrase);
-    let _ = std::fs::remove_file(&tmp_db);
-    res
+    export_workspace_backup_from_sources(&cfg_dir, Some(&tmp_db), dest_path, passphrase)
 }
 
 fn export_workspace_backup_from_sources(
@@ -411,10 +426,18 @@ fn export_workspace_backup_from_sources(
     use zip::write::SimpleFileOptions;
 
     let pass = passphrase.map(str::trim).filter(|s| !s.is_empty());
-    let mut zip_buf = std::io::Cursor::new(Vec::<u8>::new());
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // Stream ZIP directly to a staging file on disk to avoid buffering full DB + ZIP in RAM.
+    let tmp_zip = crate::http::kanalcast_backup_temp_dir()
+        .join(format!("kanalcast_backup_stage_{}.zip", Uuid::new_v4()));
+    let tmp_zip_guard = crate::path_safety::TempFileGuard::new(tmp_zip.clone());
     let mut included = Vec::new();
     {
-        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let zip_file = std::fs::File::create(&tmp_zip)?;
+        let mut zw = zip::ZipWriter::new(std::io::BufWriter::new(zip_file));
         let opts = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated);
 
@@ -449,11 +472,18 @@ fn export_workspace_backup_from_sources(
             std::io::copy(&mut f, &mut zw)?;
             included.push("kanalcast.db".to_string());
         }
-        zw.finish()
+        let mut inner = zw
+            .finish()
             .map_err(|e| KanalCastError::Config(format!("Backup zip finish failed: {e}")))?;
+        inner.flush()?;
+        inner
+            .into_inner()
+            .map_err(|e| KanalCastError::Io(e.into_error()))?
+            .sync_all()?;
     }
-    let plain_zip = Zeroizing::new(zip_buf.into_inner());
-    let final_bytes = if let Some(pw) = pass {
+
+    if let Some(pw) = pass {
+        let plain_zip = Zeroizing::new(std::fs::read(&tmp_zip)?);
         let mut salt = [0u8; 16];
         let mut nonce_bytes = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut salt);
@@ -474,18 +504,32 @@ fn export_workspace_backup_from_sources(
                 },
             )
             .map_err(|e| KanalCastError::Crypto(format!("Backup encryption failed: {e}")))?;
+        drop(plain_zip);
         let mut out = Vec::with_capacity(34 + ct.len());
         out.extend_from_slice(&aad);
         out.extend_from_slice(&ct);
-        out
+        atomic_write_file(dest_path, &out, false)?;
     } else {
-        plain_zip.to_vec()
-    };
-
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        // Stream unencrypted ZIP to a temp sibling beside `dest_path`, sync, then atomically rename.
+        let file_name = dest_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("backup.zip");
+        let dest_tmp = dest_path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+        let mut dest_tmp_guard = crate::path_safety::TempFileGuard::new(dest_tmp.clone());
+        {
+            let mut src = std::fs::File::open(&tmp_zip)?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest_tmp)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.sync_all()?;
+        }
+        atomic_rename_with_retry(&dest_tmp, dest_path)?;
+        dest_tmp_guard.disarm();
+        let _ = tmp_zip_guard.path();
     }
-    atomic_write_file(dest_path, &final_bytes, false)?;
     Ok(included)
 }
 
@@ -541,8 +585,21 @@ fn import_workspace_backup_into_dir_and_db(
             "Backup file exceeds 256 MB safety limit.".into(),
         ));
     }
-    let raw = std::fs::read(src_path)?;
-    let zip_bytes = if raw.starts_with(BACKUP_MAGIC_V2) || raw.starts_with(BACKUP_MAGIC_V1) {
+
+    // Check magic header before reading the full file into memory so unencrypted ZIPs stream
+    // directly from disk without copying up to 256 MB into RAM.
+    let mut header = [0u8; 6];
+    let header_len = {
+        let mut f = std::fs::File::open(src_path)?;
+        f.read(&mut header)?
+    };
+    let is_encrypted = header_len == 6
+        && (&header == BACKUP_MAGIC_V2 || &header == BACKUP_MAGIC_V1);
+
+    let staged_zip_path: PathBuf;
+    let _staged_zip_guard: Option<crate::path_safety::TempFileGuard>;
+    if is_encrypted {
+        let raw = std::fs::read(src_path)?;
         let is_v2 = raw.starts_with(BACKUP_MAGIC_V2);
         if raw.len() < 6 + 16 + 12 + 16 {
             return Err(KanalCastError::Crypto("Malformed encrypted backup file.".into()));
@@ -551,7 +608,9 @@ fn import_workspace_backup_into_dir_and_db(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| {
-                KanalCastError::Crypto("This backup is encrypted; enter its passphrase to restore.".into())
+                KanalCastError::Crypto(
+                    "This backup is encrypted; enter its passphrase to restore.".into(),
+                )
             })?;
         let mut salt = [0u8; 16];
         salt.copy_from_slice(&raw[6..22]);
@@ -564,7 +623,7 @@ fn import_workspace_backup_into_dir_and_db(
         let key = Zeroizing::new(derive_backup_key_with_rounds(pw, &salt, rounds));
         let cipher = Aes256Gcm::new_from_slice(&*key)
             .map_err(|e| KanalCastError::Crypto(e.to_string()))?;
-        if is_v2 {
+        let plain_zip = Zeroizing::new(if is_v2 {
             cipher
                 .decrypt(
                     nonce,
@@ -577,23 +636,32 @@ fn import_workspace_backup_into_dir_and_db(
                     KanalCastError::Crypto("Wrong backup passphrase or corrupted archive.".into())
                 })?
         } else {
-            cipher
-                .decrypt(nonce, &raw[34..])
-                .map_err(|_| {
-                    KanalCastError::Crypto("Wrong backup passphrase or corrupted archive.".into())
-                })?
-        }
+            cipher.decrypt(nonce, &raw[34..]).map_err(|_| {
+                KanalCastError::Crypto("Wrong backup passphrase or corrupted archive.".into())
+            })?
+        });
+        drop(raw);
+        let tmp_zip = crate::http::kanalcast_backup_temp_dir()
+            .join(format!("kanalcast_backup_dec_{}.zip", Uuid::new_v4()));
+        let guard = crate::path_safety::TempFileGuard::new(tmp_zip.clone());
+        atomic_write_file(&tmp_zip, &plain_zip, true)?;
+        drop(plain_zip);
+        staged_zip_path = tmp_zip;
+        _staged_zip_guard = Some(guard);
     } else {
-        raw
-    };
+        staged_zip_path = src_path.to_path_buf();
+        _staged_zip_guard = None;
+    }
 
-    let mut zr = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+    let zip_file = std::fs::File::open(&staged_zip_path)?;
+    let mut zr = zip::ZipArchive::new(zip_file)
         .map_err(|e| KanalCastError::Validation(format!("Invalid backup zip archive: {e}")))?;
 
     let mut validated_config_toml: Option<String> = None;
-    let mut validated_db_bytes: Option<Vec<u8>> = None;
+    let mut staged_db_guard: Option<crate::path_safety::TempFileGuard> = None;
 
-    // Phase 1: Decompress with hard byte limits and validate ALL entries before mutating disk/DB.
+    // Phase 1: Decompress with hard byte limits (streaming DB directly to disk) and validate ALL
+    // entries before mutating live config/DB.
     for i in 0..zr.len() {
         let entry = zr
             .by_index(i)
@@ -608,21 +676,16 @@ fn import_workspace_backup_into_dir_and_db(
         if name != "config.toml" && name != "kanalcast.db" {
             continue;
         }
-        let limit = if name == "config.toml" {
-            MAX_CONFIG_BYTES
-        } else {
-            MAX_DB_BYTES
-        };
-        let mut buf = Vec::new();
-        let mut limited = entry.take(limit + 1);
-        limited.read_to_end(&mut buf)?;
-        if (buf.len() as u64) > limit {
-            return Err(KanalCastError::Validation(format!(
-                "Backup entry '{name}' exceeds safety size limit ({limit} bytes)."
-            )));
-        }
 
         if name == "config.toml" {
+            let mut buf = Vec::new();
+            let mut limited = entry.take(MAX_CONFIG_BYTES + 1);
+            limited.read_to_end(&mut buf)?;
+            if (buf.len() as u64) > MAX_CONFIG_BYTES {
+                return Err(KanalCastError::Validation(format!(
+                    "Backup entry '{name}' exceeds safety size limit ({MAX_CONFIG_BYTES} bytes)."
+                )));
+            }
             let txt = String::from_utf8(buf).map_err(|_| {
                 KanalCastError::Validation("Backup config.toml is not valid UTF-8.".into())
             })?;
@@ -634,61 +697,86 @@ fn import_workspace_backup_into_dir_and_db(
             })?;
             validated_config_toml = Some(clean_toml);
         } else if name == "kanalcast.db" {
-            if !buf.starts_with(b"SQLite format 3\0") {
+            let tmp_db = crate::http::kanalcast_backup_temp_dir()
+                .join(format!("kanalcast_backup_import_{}.db", Uuid::new_v4()));
+            let guard = crate::path_safety::TempFileGuard::new(tmp_db.clone());
+            let mut limited = entry.take(MAX_DB_BYTES + 1);
+            let mut written: u64 = 0;
+            let mut sqlite_header = [0u8; 16];
+            let mut header_filled = 0usize;
+            {
+                let mut out_f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_db)?;
+                let mut chunk = [0u8; 64 * 1024];
+                loop {
+                    let n = limited.read(&mut chunk)?;
+                    if n == 0 {
+                        break;
+                    }
+                    written = written.saturating_add(n as u64);
+                    if written > MAX_DB_BYTES {
+                        return Err(KanalCastError::Validation(format!(
+                            "Backup entry '{name}' exceeds safety size limit ({MAX_DB_BYTES} bytes)."
+                        )));
+                    }
+                    if header_filled < 16 {
+                        let take = (16 - header_filled).min(n);
+                        sqlite_header[header_filled..header_filled + take]
+                            .copy_from_slice(&chunk[..take]);
+                        header_filled += take;
+                    }
+                    out_f.write_all(&chunk[..n])?;
+                }
+                out_f.sync_all()?;
+            }
+            if header_filled < 16 || &sqlite_header != b"SQLite format 3\0" {
                 return Err(KanalCastError::Validation(
                     "Backup kanalcast.db does not have a valid SQLite header.".into(),
                 ));
             }
-            validated_db_bytes = Some(buf);
+            // Verify SQLite integrity before touching config.toml or live DB.
+            let check_conn = rusqlite::Connection::open_with_flags(
+                &tmp_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            let qc: String = check_conn.pragma_query_value(None, "quick_check", |r| r.get(0))?;
+            drop(check_conn);
+            if !qc.eq_ignore_ascii_case("ok") {
+                return Err(KanalCastError::Validation(format!(
+                    "Backup kanalcast.db failed SQLite integrity check: {qc}"
+                )));
+            }
+            staged_db_guard = Some(guard);
         }
     }
 
-    if validated_config_toml.is_none() && validated_db_bytes.is_none() {
+    if validated_config_toml.is_none() && staged_db_guard.is_none() {
         return Err(KanalCastError::Validation(
             "Backup archive contains neither config.toml nor kanalcast.db.".into(),
         ));
     }
 
-    // Phase 2: Stage and verify SQLite backup integrity BEFORE mutating live config/DB.
-    let tmp_db_path = if let Some(ref db_bytes) = validated_db_bytes {
-        let tmp = crate::http::kanalcast_temp_dir()
-            .join(format!("kanalcast_backup_import_{}.db", Uuid::new_v4()));
-        atomic_write_file(&tmp, db_bytes, false)?;
-        // Verify SQLite integrity before touching config.toml or live DB.
-        let check_conn = rusqlite::Connection::open_with_flags(
-            &tmp,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        let qc: String = check_conn.pragma_query_value(None, "quick_check", |r| r.get(0))?;
-        drop(check_conn);
-        if !qc.eq_ignore_ascii_case("ok") {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(KanalCastError::Validation(format!(
-                "Backup kanalcast.db failed SQLite integrity check: {qc}"
-            )));
-        }
-        Some(tmp)
-    } else {
-        None
-    };
-
-    // Phase 3: Commit validated artifacts.
+    // Phase 2: Commit validated artifacts.
     let mut restored = Vec::new();
-    if let Some(ref tmp_db) = tmp_db_path {
-        let restore_res = if let Some(db) = live_db {
-            db.restore_from_file(tmp_db)
-        } else {
-            let target = cfg_dir.join("kanalcast.db");
-            let db_opened = crate::db::Database::open(&target)?;
-            db_opened.restore_from_file(tmp_db)
-        };
-        let _ = std::fs::remove_file(tmp_db);
-        restore_res?;
-        restored.push("kanalcast.db".to_string());
+    if let Some(ref db_guard) = staged_db_guard {
+        if let Some(tmp_db) = db_guard.path() {
+            if let Some(db) = live_db {
+                db.restore_from_file(tmp_db)?;
+            } else {
+                let target = cfg_dir.join("kanalcast.db");
+                let db_opened = crate::db::Database::open(&target)?;
+                db_opened.restore_from_file(tmp_db)?;
+            }
+            restored.push("kanalcast.db".to_string());
+        }
     }
 
     if let Some(clean_toml) = validated_config_toml {
         let target = cfg_dir.join("config.toml");
+        let _cfg_guard = config_rmw_lock().lock().ok();
         atomic_write_file(&target, clean_toml.as_bytes(), false)?;
         restored.push("config.toml".to_string());
     }
@@ -705,7 +793,43 @@ fn import_workspace_backup_into_dir(
     import_workspace_backup_into_dir_and_db(cfg_dir, None, src_path, passphrase)
 }
 
-pub(crate) fn atomic_write_file(
+fn config_rmw_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+fn vault_rmw_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Atomically renames `tmp_path` onto `dest_path` without ever deleting `dest_path` first.
+/// On Windows, retries briefly on transient sharing/Defender locks (`PermissionDenied`).
+pub fn atomic_rename_with_retry(tmp_path: &Path, dest_path: &Path) -> Result<()> {
+    let backoffs_ms: &[u64] = &[15, 30, 60, 120, 200];
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..=backoffs_ms.len() {
+        match std::fs::rename(tmp_path, dest_path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let retryable = cfg!(windows)
+                    && (e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33)));
+                last_err = Some(e);
+                if retryable && attempt < backoffs_ms.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(backoffs_ms[attempt]));
+                    continue;
+                }
+                break;
+            }
+        }
+    }
+    Err(last_err
+        .unwrap_or_else(|| std::io::Error::other("atomic rename failed"))
+        .into())
+}
+
+pub fn atomic_write_file(
     path: &Path,
     content: &[u8],
     restrict_unix_0600: bool,
@@ -718,6 +842,7 @@ pub(crate) fn atomic_write_file(
         .and_then(|n| n.to_str())
         .unwrap_or("tmp");
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+    let mut tmp_guard = crate::path_safety::TempFileGuard::new(tmp_path.clone());
 
     #[cfg(unix)]
     let mut file = {
@@ -738,27 +863,12 @@ pub(crate) fn atomic_write_file(
             .open(&tmp_path)?
     };
 
-    if let Err(e) = file.write_all(content).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    file.write_all(content)?;
+    file.sync_all()?;
     drop(file);
 
-    #[cfg(windows)]
-    if path.exists() {
-        // On Windows `std::fs::rename` fails if destination exists on older filesystems/locks;
-        // try direct rename first, then fallback to remove + rename.
-        if std::fs::rename(&tmp_path, path).is_ok() {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(path);
-    }
-
-    if let Err(e) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(e.into());
-    }
+    atomic_rename_with_retry(&tmp_path, path)?;
+    tmp_guard.disarm();
     Ok(())
 }
 
@@ -965,10 +1075,31 @@ impl AppConfig {
     }
 
     pub fn save(&self) -> Result<()> {
+        let _guard = config_rmw_lock()
+            .lock()
+            .map_err(|_| KanalCastError::Config("Config lock was poisoned.".into()))?;
         let path = config_path()?;
         let body = toml::to_string_pretty(self)
             .map_err(|e| KanalCastError::Config(format!("Failed to serialize config: {e}")))?;
         atomic_write_file(&path, body.as_bytes(), false)
+    }
+
+    /// Atomically reloads the latest `config.toml`, applies `mutate`, and persists under a
+    /// process-wide lock so concurrent OAuth completions or settings saves never clobber edits.
+    pub fn update<F>(mutate: F) -> Result<Self>
+    where
+        F: FnOnce(&mut Self),
+    {
+        let _guard = config_rmw_lock()
+            .lock()
+            .map_err(|_| KanalCastError::Config("Config lock was poisoned.".into()))?;
+        let path = config_path()?;
+        let mut cfg = Self::load_from_path(&path, prefer_env_overrides())?;
+        mutate(&mut cfg);
+        let body = toml::to_string_pretty(&cfg)
+            .map_err(|e| KanalCastError::Config(format!("Failed to serialize config: {e}")))?;
+        atomic_write_file(&path, body.as_bytes(), false)?;
+        Ok(cfg)
     }
 
     pub fn apply_env_overrides(&mut self) {
@@ -1148,6 +1279,33 @@ impl SecretStore {
         None
     }
 
+    pub async fn get_async(key: SecretKey) -> Option<String> {
+        tokio::task::spawn_blocking(move || Self::get(key))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn set_async(key: SecretKey, value: String) -> Result<()> {
+        tokio::task::spawn_blocking(move || Self::set(key, &value))
+            .await
+            .map_err(|e| KanalCastError::Config(format!("Secret save worker failed: {e}")))?
+    }
+
+    pub async fn llm_api_key_for_provider_async(cfg: AppConfig, provider: String) -> Option<String> {
+        tokio::task::spawn_blocking(move || Self::llm_api_key_for_provider(&cfg, &provider))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    pub async fn whisper_api_key_async(cfg: AppConfig) -> Option<String> {
+        tokio::task::spawn_blocking(move || Self::whisper_api_key(&cfg))
+            .await
+            .ok()
+            .flatten()
+    }
+
     pub fn set(key: SecretKey, value: &str) -> Result<()> {
         let trimmed = value.trim();
         if trimmed.is_empty() {
@@ -1160,9 +1318,11 @@ impl SecretStore {
             if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key.env_name()) {
                 if entry.set_password(trimmed).is_ok() {
                     // Clean up any stale fallback entry for this key so credentials are never duplicated.
-                    if let Ok(mut map) = Self::read_fallback_map() {
-                        if map.remove(key.env_name()).is_some() {
-                            let _ = Self::write_fallback_map(&map);
+                    if let Ok(_vlock) = vault_rmw_lock().lock() {
+                        if let Ok(mut map) = Self::read_fallback_map_unlocked() {
+                            if map.remove(key.env_name()).is_some() {
+                                let _ = Self::write_fallback_map_unlocked(&map);
+                            }
                         }
                     }
                     Self::cleanup_corrupted_legacy_llm_key(key);
@@ -1174,9 +1334,14 @@ impl SecretStore {
             }
         }
 
-        let mut map = Self::read_fallback_map()?;
-        map.insert(key.env_name().to_string(), trimmed.to_string());
-        Self::write_fallback_map(&map)?;
+        {
+            let _vlock = vault_rmw_lock()
+                .lock()
+                .map_err(|_| KanalCastError::Crypto("Secrets vault lock was poisoned.".into()))?;
+            let mut map = Self::read_fallback_map_unlocked()?;
+            map.insert(key.env_name().to_string(), trimmed.to_string());
+            Self::write_fallback_map_unlocked(&map)?;
+        }
         Self::cleanup_corrupted_legacy_llm_key(key);
         Ok(())
     }
@@ -1227,9 +1392,12 @@ impl SecretStore {
             }
         }
 
-        let mut map = Self::read_fallback_map()?;
+        let _vlock = vault_rmw_lock()
+            .lock()
+            .map_err(|_| KanalCastError::Crypto("Secrets vault lock was poisoned.".into()))?;
+        let mut map = Self::read_fallback_map_unlocked()?;
         if map.remove(key.env_name()).is_some() {
-            Self::write_fallback_map(&map)?;
+            Self::write_fallback_map_unlocked(&map)?;
         }
         Ok(())
     }
@@ -1302,6 +1470,13 @@ impl SecretStore {
     }
 
     fn read_fallback_map() -> Result<HashMap<String, String>> {
+        let _vlock = vault_rmw_lock()
+            .lock()
+            .map_err(|_| KanalCastError::Crypto("Secrets vault lock was poisoned.".into()))?;
+        Self::read_fallback_map_unlocked()
+    }
+
+    fn read_fallback_map_unlocked() -> Result<HashMap<String, String>> {
         let path = Self::fallback_path()?;
         if !path.exists() {
             return Ok(HashMap::new());
@@ -1325,14 +1500,13 @@ impl SecretStore {
                 return serde_json::from_str(&text)
                     .map_err(|e| KanalCastError::Crypto(format!("Corrupted DPAPI vault JSON: {e}")));
             }
-            // Transparently migrate any legacy plaintext Windows fallback vault to DPAPI on read.
             let parsed: HashMap<String, String> = serde_json::from_str(&raw).map_err(|e| {
                 KanalCastError::Crypto(format!(
                     "Corrupted local secrets vault (refusing to overwrite silently): {e}"
                 ))
             })?;
             if !parsed.is_empty() {
-                let _ = Self::write_fallback_map(&parsed);
+                let _ = Self::write_fallback_map_unlocked(&parsed);
             }
             Ok(parsed)
         }
@@ -1346,7 +1520,7 @@ impl SecretStore {
         }
     }
 
-    fn write_fallback_map(map: &HashMap<String, String>) -> Result<()> {
+    fn write_fallback_map_unlocked(map: &HashMap<String, String>) -> Result<()> {
         let path = Self::fallback_path()?;
         if map.is_empty() {
             if path.exists() {
@@ -1703,13 +1877,28 @@ mod win_dpapi {
                 "Windows DPAPI CryptProtectData failed.".into(),
             ));
         }
-        let bytes = unsafe {
-            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
-            let copied = slice.to_vec();
-            slice.zeroize();
-            LocalFree(out_blob.pbData as _);
-            copied
+        struct DpapiBlobGuard {
+            ptr: *mut u8,
+            len: usize,
+        }
+        impl Drop for DpapiBlobGuard {
+            fn drop(&mut self) {
+                if !self.ptr.is_null() {
+                    // SAFETY: `ptr`/`len` were allocated by Win32 DPAPI (`LocalAlloc`) and have
+                    // not yet been freed.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                        LocalFree(self.ptr as _);
+                    }
+                }
+            }
+        }
+        let guard = DpapiBlobGuard {
+            ptr: out_blob.pbData,
+            len: out_blob.cbData as usize,
         };
+        let bytes = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len).to_vec() };
+        drop(guard);
         Ok(bytes)
     }
 
@@ -1739,13 +1928,28 @@ mod win_dpapi {
                 "Windows DPAPI CryptUnprotectData failed.".into(),
             ));
         }
-        let bytes = unsafe {
-            let slice = std::slice::from_raw_parts_mut(out_blob.pbData, out_blob.cbData as usize);
-            let copied = slice.to_vec();
-            slice.zeroize();
-            LocalFree(out_blob.pbData as _);
-            copied
+        struct DpapiBlobGuard {
+            ptr: *mut u8,
+            len: usize,
+        }
+        impl Drop for DpapiBlobGuard {
+            fn drop(&mut self) {
+                if !self.ptr.is_null() {
+                    // SAFETY: `ptr`/`len` were allocated by Win32 DPAPI (`LocalAlloc`) and have
+                    // not yet been freed.
+                    unsafe {
+                        std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                        LocalFree(self.ptr as _);
+                    }
+                }
+            }
+        }
+        let guard = DpapiBlobGuard {
+            ptr: out_blob.pbData,
+            len: out_blob.cbData as usize,
         };
+        let bytes = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len).to_vec() };
+        drop(guard);
         Ok(bytes)
     }
 }
@@ -2036,5 +2240,15 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&src_dir);
         let _ = std::fs::remove_dir_all(&dst_dir);
+    }
+
+    #[test]
+    fn binary_path_validator_rejects_sibling_bin_prefix_bypass() {
+        let base = data_dir().expect("data_dir");
+        let sibling_evil = base.join("bin_evil").join("ffmpeg.exe");
+        assert!(
+            validate_config_binary_field(&sibling_evil.to_string_lossy(), "ffmpeg", true).is_err(),
+            "bin_evil sibling prefix must never satisfy managed bin directory check"
+        );
     }
 }

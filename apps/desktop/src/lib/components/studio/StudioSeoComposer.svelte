@@ -507,7 +507,7 @@
               {#if ytThumbPreviewUrl}
                 <img
                   src={ytThumbPreviewUrl}
-                  alt="YouTube thumbnail preview"
+                  alt={i18n.t.studio.thumbPreviewAlt}
                   width="320"
                   height="180"
                   class="yt-mobile-thumb"
@@ -739,7 +739,7 @@
                   {i18n.t.studio.thChainCountPrefix} {thParts.length} {i18n.t.studio.thChainCountUnit}
                 </span>
                 <span class="mono counter {thAnyOver500 ? 'over' : ''}">
-                  max {thMaxPartLen}/500
+                  {i18n.t.studio.maxShort} {thMaxPartLen}/500
                 </span>
               {:else}
                 <span class="mono counter {thText.length > 500 ? 'over' : ''}">

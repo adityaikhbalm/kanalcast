@@ -1,22 +1,24 @@
 use crate::security::{
-    allow_asset_if_media, authorize_workspace_media, extract_workspace_media_paths_from_json,
-    is_inside_data_dir, map_err, reject_unsafe_ipc_path, sanitize_workspace_json_paths,
+    allow_asset_if_media_async, extract_workspace_media_paths_from_json, is_inside_data_dir,
+    map_err, reject_unsafe_ipc_path, revoke_asset_path, sanitize_workspace_json_paths,
     validate_allowed_extension, validate_local_ipc_path,
 };
 use crate::state::{AutoQcCancelState, DbState, RenderCancelState, ServicesState};
-use kanalcast_core::config::AppConfig;
+use kanalcast_core::config::{atomic_write_file, AppConfig};
 use kanalcast_core::domain::{Draft, RenderRequest};
 use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
 use kanalcast_core::models::{
-    AudioPeak, AutoQcReport, ClipPreset, ClipResult, Platform, ProjectImport,
+    AudioPeak, AutoQcReport, ClipPreset, ClipResult, Platform, ProjectImport, RenderProgressEvent,
 };
 use kanalcast_core::process_guard::BackgroundConcurrency;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::ipc::Channel;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CUSTOM_TRACK_KEYFRAMES: usize = 5_000;
+const MAX_MONTAGE_SEGMENTS: usize = 64;
 
 #[tauri::command]
 pub async fn capture_thumbnail_cmd(
@@ -41,21 +43,63 @@ pub async fn capture_thumbnail_cmd(
     .await
     .map_err(map_err)??;
 
-    allow_asset_if_media(&app, &saved);
+    allow_asset_if_media_async(&app, saved.clone()).await;
     Ok(saved)
 }
 
 #[tauri::command]
 pub async fn delete_project_cmd(
+    app: tauri::AppHandle,
+    db_state: tauri::State<'_, DbState>,
     services: tauri::State<'_, ServicesState>,
     project_id: String,
 ) -> Result<(), String> {
+    let db = db_state.0.clone();
     let svc = services.0.clone();
-    tokio::task::spawn_blocking(move || {
-        svc.delete_project(&project_id).map(|_| ()).map_err(map_err)
+    let pid = project_id.clone();
+    let paths_to_revoke = tokio::task::spawn_blocking(move || {
+        let mut paths = Vec::new();
+        if let Ok(Some(proj)) = db.get_project(&pid) {
+            if let Some(mp) = proj.master_video_path {
+                paths.push(mp);
+            }
+            if let Some(sp) = proj.share_video_path {
+                paths.push(sp);
+            }
+        }
+        if let Ok(Some(ws_json)) = db.get_studio_workspace(&pid) {
+            paths.extend(extract_workspace_media_paths_from_json(&ws_json));
+        }
+        svc.delete_project(&pid).map_err(map_err)?;
+        Ok::<Vec<String>, String>(paths)
     })
     .await
-    .map_err(map_err)?
+    .map_err(map_err)??;
+    for p in paths_to_revoke {
+        revoke_asset_path(&app, &p);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_project_cmd(
+    app: tauri::AppHandle,
+    db_state: tauri::State<'_, DbState>,
+    project_id: String,
+) -> Result<Option<ProjectImport>, String> {
+    let db = db_state.0.clone();
+    let proj_opt = tokio::task::spawn_blocking(move || db.get_project(project_id.trim()).map_err(map_err))
+        .await
+        .map_err(map_err)??;
+    if let Some(ref proj) = proj_opt {
+        if let Some(ref p) = proj.master_video_path {
+            allow_asset_if_media_async(&app, p.clone()).await;
+        }
+        if let Some(ref p) = proj.share_video_path {
+            allow_asset_if_media_async(&app, p.clone()).await;
+        }
+    }
+    Ok(proj_opt)
 }
 
 #[tauri::command]
@@ -74,32 +118,22 @@ pub async fn import_project_cmd(
     .map_err(map_err)??;
 
     if let Some(ref p) = project.master_video_path {
-        allow_asset_if_media(&app, p);
+        allow_asset_if_media_async(&app, p.clone()).await;
     }
     if let Some(ref p) = project.share_video_path {
-        allow_asset_if_media(&app, p);
+        allow_asset_if_media_async(&app, p.clone()).await;
     }
     Ok(project)
 }
 
 #[tauri::command]
 pub async fn list_projects_cmd(
-    app: tauri::AppHandle,
-    services: tauri::State<'_, ServicesState>,
+    db_state: tauri::State<'_, DbState>,
 ) -> Result<Vec<ProjectImport>, String> {
-    let svc = services.0.clone();
-    let list = tokio::task::spawn_blocking(move || svc.list_projects().map_err(map_err))
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || db.list_projects_summary(60).map_err(map_err))
         .await
-        .map_err(map_err)??;
-    for proj in &list {
-        if let Some(ref p) = proj.master_video_path {
-            allow_asset_if_media(&app, p);
-        }
-        if let Some(ref p) = proj.share_video_path {
-            allow_asset_if_media(&app, p);
-        }
-    }
-    Ok(list)
+        .map_err(map_err)?
 }
 
 #[derive(serde::Deserialize)]
@@ -146,9 +180,9 @@ pub async fn load_studio_workspace_cmd(
     app: tauri::AppHandle,
     db_state: tauri::State<'_, DbState>,
     project_id: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<serde_json::Value>, String> {
     let db = db_state.0.clone();
-    let (json_opt, media_paths) = tokio::task::spawn_blocking(move || {
+    let (val_opt, media_paths) = tokio::task::spawn_blocking(move || {
         let json_opt = if let Some(ref pid) = project_id {
             db.get_studio_workspace(pid.trim()).map_err(map_err)?
         } else {
@@ -160,15 +194,19 @@ pub async fn load_studio_workspace_cmd(
             .as_deref()
             .map(extract_workspace_media_paths_from_json)
             .unwrap_or_default();
-        Ok::<(Option<String>, Vec<String>), String>((json_opt, paths))
+        let val_opt = match json_opt {
+            Some(raw) => Some(serde_json::from_str::<serde_json::Value>(&raw).map_err(map_err)?),
+            None => None,
+        };
+        Ok::<(Option<serde_json::Value>, Vec<String>), String>((val_opt, paths))
     })
     .await
     .map_err(map_err)??;
 
     for p in media_paths {
-        allow_asset_if_media(&app, &p);
+        allow_asset_if_media_async(&app, p).await;
     }
-    Ok(json_opt)
+    Ok(val_opt)
 }
 
 #[tauri::command]
@@ -191,10 +229,7 @@ pub async fn save_project_file_cmd(output_path: String, state_json: String) -> R
         }
         sanitize_workspace_json_paths(&mut val);
         let pretty = serde_json::to_string_pretty(&val).map_err(map_err)?;
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(map_err)?;
-        }
-        std::fs::write(p, pretty).map_err(map_err)?;
+        atomic_write_file(p, pretty.as_bytes(), false).map_err(map_err)?;
         Ok(trimmed_out)
     })
     .await
@@ -206,9 +241,9 @@ pub async fn load_project_file_cmd(
     app: tauri::AppHandle,
     db_state: tauri::State<'_, DbState>,
     input_path: String,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     let db = db_state.0.clone();
-    let (raw, val) = tokio::task::spawn_blocking(move || {
+    let (val, media_paths) = tokio::task::spawn_blocking(move || {
         let p = Path::new(input_path.trim());
         reject_unsafe_ipc_path(p, "project file", true)?;
         let sym = std::fs::symlink_metadata(p).map_err(map_err)?;
@@ -232,21 +267,34 @@ pub async fn load_project_file_cmd(
         }
         crate::security::sanitize_workspace_json_paths(&mut val);
         let sanitized_raw = serde_json::to_string(&val).map_err(map_err)?;
+        let paths = extract_workspace_media_paths_from_json(&sanitized_raw);
         if let Ok(proj) = serde_json::from_value::<ProjectImport>(val["project"].clone()) {
             db.upsert_project(&proj).map_err(map_err)?;
             db.upsert_studio_workspace(&proj.id, &sanitized_raw).map_err(map_err)?;
         }
-        Ok::<(String, serde_json::Value), String>((sanitized_raw, val))
+        Ok::<(serde_json::Value, Vec<String>), String>((val, paths))
     })
     .await
     .map_err(map_err)??;
 
-    authorize_workspace_media(&app, &val);
-    Ok(raw)
+    for p in media_paths {
+        allow_asset_if_media_async(&app, p).await;
+    }
+    Ok(val)
 }
 
 #[tauri::command]
 pub fn cancel_render_cmd(cancel_state: tauri::State<'_, RenderCancelState>) -> Result<(), String> {
+    if let Ok(guard) = cancel_state.0.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_auto_qc_cmd(cancel_state: tauri::State<'_, AutoQcCancelState>) -> Result<(), String> {
     if let Ok(guard) = cancel_state.0.lock() {
         if let Some(flag) = guard.as_ref() {
             flag.store(true, Ordering::Relaxed);
@@ -263,7 +311,22 @@ pub async fn render_vertical_clip_cmd(
     output_path: String,
     preset: ClipPreset,
     srt_path: Option<String>,
+    on_progress: Channel<RenderProgressEvent>,
 ) -> Result<ClipResult, String> {
+    if preset
+        .custom_track_keyframes
+        .as_ref()
+        .is_some_and(|k| k.len() > MAX_CUSTOM_TRACK_KEYFRAMES)
+    {
+        return Err("Custom track keyframes exceed safety limit (5000).".into());
+    }
+    if preset
+        .montage_segments
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_MONTAGE_SEGMENTS)
+    {
+        return Err("Montage segments exceed safety limit (64).".into());
+    }
     let in_p = PathBuf::from(input_path.trim());
     let out_p = PathBuf::from(output_path.trim());
     let srt_clean = srt_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -320,7 +383,6 @@ pub async fn render_vertical_clip_cmd(
         *guard = Some(Arc::clone(&cancel_flag));
     }
 
-    let app_emit = app.clone();
     let cancel_flag_run = Arc::clone(&cancel_flag);
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
@@ -341,7 +403,7 @@ pub async fn render_vertical_clip_cmd(
                 None,
                 Some(cancel_flag_run.as_ref()),
                 |progress| {
-                    let _ = app_emit.emit("clip-render-progress", progress);
+                    let _ = on_progress.send(progress);
                 },
             )
             .map_err(map_err)
@@ -359,9 +421,9 @@ pub async fn render_vertical_clip_cmd(
     }
 
     let result = result?;
-    allow_asset_if_media(&app, &result.output_path);
+    allow_asset_if_media_async(&app, result.output_path.clone()).await;
     if let Some(ref t) = result.thumbnail_path {
-        allow_asset_if_media(&app, t);
+        allow_asset_if_media_async(&app, t.clone()).await;
     }
     Ok(result)
 }

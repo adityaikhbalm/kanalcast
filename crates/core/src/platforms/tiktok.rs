@@ -117,10 +117,23 @@ impl TiktokClient {
     }
 
     pub async fn refresh_access_token(&self) -> Result<String> {
-        let refresh = tokio::task::spawn_blocking(|| SecretStore::get(SecretKey::TiktokRefreshToken))
+        #[derive(Clone)]
+        struct CachedTiktokToken {
+            token: String,
+            expires_at: std::time::Instant,
+        }
+        static SINGLE_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedTiktokToken>>> =
+            std::sync::OnceLock::new();
+        let lock = SINGLE_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(None));
+        let mut cache_guard = lock.lock().await;
+        if let Some(ref cached) = *cache_guard {
+            if std::time::Instant::now() < cached.expires_at {
+                return Ok(cached.token.clone());
+            }
+        }
+
+        let refresh = SecretStore::get_async(SecretKey::TiktokRefreshToken)
             .await
-            .ok()
-            .flatten()
             .ok_or_else(|| KanalCastError::Auth {
                 platform: "tiktok".into(),
                 message: "Missing TIKTOK_REFRESH_TOKEN. Run `kanalcast auth tiktok` first.".into(),
@@ -137,7 +150,8 @@ impl TiktokClient {
             .send()
             .await?;
         let status = http_resp.status();
-        let body_text = http_resp.text().await?;
+        let body_text =
+            crate::http::read_response_text_capped(http_resp, 2 * 1024 * 1024, "tiktok").await?;
         let resp: serde_json::Value = serde_json::from_str(&body_text).unwrap_or_default();
         if !status.is_success() {
             return Err(KanalCastError::Auth {
@@ -153,29 +167,38 @@ impl TiktokClient {
             });
         }
 
-        // Persist rotated refresh_token off async workers if TikTok issues a new one.
+        // Persist rotated refresh_token under the single-flight lock so concurrent tasks never
+        // overwrite or lose a freshly rotated token.
         if let Some(rotated) = resp["refresh_token"].as_str() {
             if !rotated.is_empty() && rotated != refresh {
                 if SecretStore::prefer_env_overrides() {
                     tracing::warn!(
                         "TikTok rotated its refresh_token while running in CI/env-override mode; update the TIKTOK_REFRESH_TOKEN secret if subsequent runs fail."
                     );
+                } else {
+                    SecretStore::set_async(SecretKey::TiktokRefreshToken, rotated.to_string())
+                        .await?;
                 }
-                let rotated_owned = rotated.to_string();
-                let _ = tokio::task::spawn_blocking(move || {
-                    SecretStore::set(SecretKey::TiktokRefreshToken, &rotated_owned)
-                })
-                .await;
             }
         }
 
-        resp["access_token"]
+        let access = resp["access_token"]
             .as_str()
             .map(String::from)
             .ok_or_else(|| KanalCastError::Auth {
                 platform: "tiktok".into(),
                 message: format!("TikTok refresh failed: {}", extract_safe_json_error(&resp)),
-            })
+            })?;
+        let ttl_secs = resp["expires_in"]
+            .as_u64()
+            .unwrap_or(3600)
+            .saturating_sub(120)
+            .clamp(60, 82_800);
+        *cache_guard = Some(CachedTiktokToken {
+            token: access.clone(),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
+        });
+        Ok(access)
     }
 
     async fn init_upload_session(

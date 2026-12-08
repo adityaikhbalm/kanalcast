@@ -30,12 +30,17 @@
   let draggedJobId = $state<string | null>(null);
   let dropTargetDay = $state<string | null>(null);
   let exportingLogs = $state(false);
-  let inspectedJob = $state<ScheduledJob | null>(null);
-  let inspectedAttempts = $state<JobAttemptRecord[]>([]);
+  let inspectedJob = $state.raw<ScheduledJob | null>(null);
+  let inspectedAttempts = $state.raw<JobAttemptRecord[]>([]);
   let loadingAttempts = $state(false);
   let inspectSeq = 0;
   let resolveUrlInput = $state('');
   let resolvingJob = $state(false);
+  let inspectCardEl = $state<HTMLDivElement | null>(null);
+  let inspectCloseBtnEl = $state<HTMLButtonElement | null>(null);
+  let inspectReturnFocusEl: HTMLElement | null = null;
+  const JOBS_PER_PAGE = 50;
+  let jobsPage = $state(0);
 
   function startOfIsoWeek(base: Date): Date {
     const d = new Date(base.getFullYear(), base.getMonth(), base.getDate());
@@ -51,7 +56,7 @@
   let savingReschedule = $state(false);
   let confirmingCancelId = $state<string | null>(null);
   let confirmingDeleteId = $state<string | null>(null);
-  let runSummary = $state<QueueRunSummary | null>(null);
+  let runSummary = $state.raw<QueueRunSummary | null>(null);
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
 
   function localDateKey(isoOrDate: string | Date): string {
@@ -111,6 +116,52 @@
     return jobsByDay[selectedDateKey] ?? [];
   });
 
+  let totalJobPages = $derived(Math.max(1, Math.ceil(filteredJobs.length / JOBS_PER_PAGE)));
+  let clampedJobPage = $derived(Math.min(jobsPage, totalJobPages - 1));
+  let pagedFilteredJobs = $derived.by(() => {
+    const start = clampedJobPage * JOBS_PER_PAGE;
+    return filteredJobs.slice(start, start + JOBS_PER_PAGE);
+  });
+
+  $effect(() => {
+    if (inspectedJob) {
+      queueMicrotask(() => inspectCloseBtnEl?.focus());
+    }
+  });
+
+  function closeInspectModal() {
+    inspectedJob = null;
+    const prev = inspectReturnFocusEl;
+    inspectReturnFocusEl = null;
+    queueMicrotask(() => prev?.focus());
+  }
+
+  function handleInspectKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeInspectModal();
+      return;
+    }
+    if (e.key === 'Tab' && inspectCardEl) {
+      const focusables = Array.from(
+        inspectCardEl.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
+
   let statsAndCounts = $derived.by(() => {
     let scheduled = 0;
     let published = 0;
@@ -150,28 +201,35 @@
     };
   });
 
-  // Detect active scheduled slots on the same platform within 120 minutes of each other.
+  // Detect active scheduled slots on the same platform within 120 minutes using O(N log N) sorting.
   let conflictJobIds = $derived.by(() => {
     const conflicts = new Set<string>();
-    const active = jobs.filter(
-      (j) =>
-        j.status === 'scheduled_native' ||
-        j.status === 'scheduled_queue' ||
-        j.status === 'publishing',
-    );
+    const byPlatform = new Map<string, { id: string; ms: number }[]>();
+    for (const j of jobs) {
+      if (
+        j.status !== 'scheduled_native' &&
+        j.status !== 'scheduled_queue' &&
+        j.status !== 'publishing'
+      ) {
+        continue;
+      }
+      const ms = new Date(j.scheduled_for).getTime();
+      if (!Number.isFinite(ms)) continue;
+      let bucket = byPlatform.get(j.platform);
+      if (!bucket) {
+        bucket = [];
+        byPlatform.set(j.platform, bucket);
+      }
+      bucket.push({ id: j.id, ms });
+    }
     const TWO_HOURS_MS = 120 * 60 * 1000;
-    for (let i = 0; i < active.length; i++) {
-      const a = active[i];
-      const ta = new Date(a.scheduled_for).getTime();
-      if (!Number.isFinite(ta)) continue;
-      for (let k = i + 1; k < active.length; k++) {
-        const b = active[k];
-        if (a.platform !== b.platform) continue;
-        const tb = new Date(b.scheduled_for).getTime();
-        if (!Number.isFinite(tb)) continue;
-        if (Math.abs(ta - tb) < TWO_HOURS_MS) {
-          conflicts.add(a.id);
-          conflicts.add(b.id);
+    for (const items of byPlatform.values()) {
+      if (items.length < 2) continue;
+      items.sort((a, b) => a.ms - b.ms);
+      for (let i = 1; i < items.length; i++) {
+        if (items[i].ms - items[i - 1].ms < TWO_HOURS_MS) {
+          conflicts.add(items[i - 1].id);
+          conflicts.add(items[i].id);
         }
       }
     }
@@ -258,6 +316,9 @@
   }
 
   async function openInspectModal(job: ScheduledJob) {
+    if (!inspectedJob && typeof document !== 'undefined') {
+      inspectReturnFocusEl = document.activeElement as HTMLElement | null;
+    }
     const seq = ++inspectSeq;
     inspectedJob = job;
     resolveUrlInput = job.release_url ?? '';
@@ -281,20 +342,25 @@
   }
 
   async function handleResolveNeedsReview(markPublished: boolean) {
-    if (!inspectedJob) return;
+    const target = inspectedJob;
+    if (!target) return;
     if (!isTauriRuntime()) {
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const targetId = target.id;
+    const seq = ++inspectSeq;
     resolvingJob = true;
     try {
       const updated = await api.resolveNeedsReviewJob(
-        inspectedJob.id,
+        targetId,
         markPublished,
         markPublished ? resolveUrlInput.trim() || null : null,
       );
-      inspectedJob = updated;
-      inspectedAttempts = await api.listJobAttempts(updated.id);
+      if (seq === inspectSeq && inspectedJob?.id === targetId) {
+        inspectedJob = updated;
+        inspectedAttempts = await api.listJobAttempts(updated.id);
+      }
       await onRefresh();
       toast = {
         kind: 'ok',
@@ -305,7 +371,35 @@
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
     } finally {
-      resolvingJob = false;
+      if (seq === inspectSeq) {
+        resolvingJob = false;
+      }
+    }
+  }
+
+  async function handleDismissNeedsReview() {
+    const target = inspectedJob;
+    if (!target || target.status !== 'needs_review') return;
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const targetId = target.id;
+    const seq = ++inspectSeq;
+    resolvingJob = true;
+    try {
+      const cancelled = await api.cancelJob(targetId);
+      if (seq === inspectSeq && inspectedJob?.id === targetId) {
+        inspectedJob = cancelled;
+      }
+      await onRefresh();
+      toast = { kind: 'ok', text: i18n.t.calendar.cancelSuccess };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      if (seq === inspectSeq) {
+        resolvingJob = false;
+      }
     }
   }
 
@@ -619,7 +713,7 @@
     </div>
 
     <div class="head-actions">
-      <div class="view-switch" role="group" aria-label="View mode">
+      <div class="view-switch" role="group" aria-label={i18n.t.chrome.viewModeAria}>
         <button
           type="button"
           class="view-opt {viewMode === 'list' ? 'active' : ''}"
@@ -1012,7 +1106,7 @@
             </tr>
           </thead>
           <tbody>
-            {#each filteredJobs as job (job.id)}
+            {#each pagedFilteredJobs as job (job.id)}
               <tr>
                 <td>
                   <span class="tag tag-neutral">{jobPlatformLabel(job)}</span>
@@ -1059,6 +1153,7 @@
                       <button
                         type="button"
                         class="btn btn-sm btn-ghost"
+                        aria-label={i18n.t.calendar.cancelBtn}
                         onclick={() => (reschedulingId = null)}
                       >
                         <Icon name="close" size={13} />
@@ -1105,7 +1200,7 @@
                         <span>{i18n.t.calendar.inspectJobBtn}</span>
                       </button>
                     {/if}
-                    {#if job.status === 'failed' || job.status === 'publishing'}
+                    {#if job.status === 'failed'}
                       <button
                         type="button"
                         class="btn btn-sm btn-amber"
@@ -1131,7 +1226,7 @@
                           : i18n.t.calendar.cancelBtn}
                       </button>
                     {/if}
-                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native' || job.status === 'needs_review'}
+                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native'}
                       <button
                         type="button"
                         class="btn btn-sm {confirmingDeleteId === job.id
@@ -1143,7 +1238,7 @@
                           ? i18n.t.calendar.confirmDeleteBtn
                           : i18n.t.calendar.deleteBtn}
                       </button>
-                    {:else if job.status !== 'scheduled_queue' && !job.release_url}
+                    {:else if job.status !== 'scheduled_queue' && job.status !== 'needs_review' && !job.release_url}
                       <span class="muted">-</span>
                     {/if}
                   </div>
@@ -1153,6 +1248,27 @@
           </tbody>
         </table>
       </div>
+      {#if totalJobPages > 1}
+        <div class="jobs-pager">
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            disabled={clampedJobPage <= 0}
+            onclick={() => (jobsPage = Math.max(0, clampedJobPage - 1))}
+          >
+            {i18n.t.chrome.prevPageBtn}
+          </button>
+          <span class="mono jobs-page-meta">{clampedJobPage + 1} / {totalJobPages}</span>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            disabled={clampedJobPage >= totalJobPages - 1}
+            onclick={() => (jobsPage = Math.min(totalJobPages - 1, clampedJobPage + 1))}
+          >
+            {i18n.t.chrome.nextPageBtn}
+          </button>
+        </div>
+      {/if}
     {/if}
   </section>
 
@@ -1164,16 +1280,11 @@
       aria-label={i18n.t.calendar.inspectModalTitle}
       tabindex="-1"
       onclick={(e) => {
-        if (e.target === e.currentTarget) inspectedJob = null;
+        if (e.target === e.currentTarget) closeInspectModal();
       }}
-      onkeydown={(e) => {
-        if (e.key === 'Escape') {
-          e.stopPropagation();
-          inspectedJob = null;
-        }
-      }}
+      onkeydown={handleInspectKeydown}
     >
-      <div class="inspect-card panel">
+      <div bind:this={inspectCardEl} class="inspect-card panel">
         <div class="inspect-head">
           <div>
             <h3 class="section-title">{i18n.t.calendar.inspectModalTitle}</h3>
@@ -1182,10 +1293,11 @@
             </p>
           </div>
           <button
+            bind:this={inspectCloseBtnEl}
             type="button"
             class="btn btn-sm btn-ghost"
-            onclick={() => (inspectedJob = null)}
-            aria-label="Close"
+            onclick={closeInspectModal}
+            aria-label={i18n.t.chrome.closeBtn}
           >
             <Icon name="close" size={15} />
           </button>
@@ -1218,6 +1330,14 @@
                     onclick={() => void handleResolveNeedsReview(false)}
                   >
                     {i18n.t.calendar.unlockRetryBtn}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    disabled={resolvingJob}
+                    onclick={() => void handleDismissNeedsReview()}
+                  >
+                    {i18n.t.calendar.cancelBtn}
                   </button>
                 </div>
               </div>
@@ -2016,6 +2136,21 @@
     color: var(--text-muted);
     max-width: 48ch;
     font-size: 13px;
+  }
+
+  .jobs-pager {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 10px 14px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-inset);
+  }
+
+  .jobs-page-meta {
+    font-size: 12px;
+    color: var(--text-muted);
   }
 
   @media (max-width: 960px) {

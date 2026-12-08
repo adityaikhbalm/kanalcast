@@ -106,7 +106,8 @@ pub async fn fetch_available_models(
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "gemini").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "gemini".into(),
@@ -147,7 +148,8 @@ pub async fn fetch_available_models(
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "anthropic").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "anthropic".into(),
@@ -190,7 +192,7 @@ pub async fn fetch_available_models(
             }
             let resp = req.send().await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text = crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "llm").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "llm".into(),
@@ -312,7 +314,7 @@ async fn call_openai_compatible(
     };
 
     let status = resp.status();
-    let body_text = resp.text().await?;
+    let body_text = crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "llm").await?;
     if !status.is_success() {
         let hint = if status.as_u16() == 404 {
             format!(
@@ -353,7 +355,7 @@ async fn call_configured_llm_with_system(
     expect_json: bool,
 ) -> Result<String> {
     let provider = cfg.llm_provider.trim().to_ascii_lowercase();
-    let api_key = SecretStore::llm_api_key_for_provider(cfg, &provider);
+    let api_key = SecretStore::llm_api_key_for_provider_async(cfg.clone(), provider.clone()).await;
     if let Some(ref k) = api_key {
         let lower = k.trim().to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -415,7 +417,8 @@ async fn call_configured_llm_with_system(
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "anthropic").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "anthropic".into(),
@@ -459,7 +462,8 @@ async fn call_configured_llm_with_system(
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "gemini").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "gemini".into(),

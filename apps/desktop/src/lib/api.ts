@@ -1,5 +1,4 @@
-import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import { listen } from '@tauri-apps/api/event';
+import { Channel, convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { sanitizeProjectFileBaseName } from './studioWorkspace';
@@ -33,6 +32,7 @@ import type {
   ScheduleRequest,
   SeoPackage,
   StorageBreakdown,
+  StudioWorkspaceSnapshot,
   SystemStatus,
   LocalSrtLookup,
   MontagePlan,
@@ -183,40 +183,12 @@ export function srtToPlainText(raw: string): string {
   return lines.join(' ');
 }
 
-export async function onWhisperDownloadProgress(
-  handler: (progress: WhisperDownloadProgress) => void,
-): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<WhisperDownloadProgress>('whisper-download-progress', (ev) => {
-    handler(ev.payload);
-  });
-}
-
-export async function onVisionDownloadProgress(
-  handler: (progress: VisionDownloadProgress) => void,
-): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<VisionDownloadProgress>('vision-download-progress', (ev) => {
-    handler(ev.payload);
-  });
-}
-
-export async function onClipRenderProgress(
-  handler: (progress: RenderProgressEvent) => void,
-): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<RenderProgressEvent>('clip-render-progress', (ev) => {
-    handler(ev.payload);
-  });
-}
-
-export async function onFfmpegDownloadProgress(
-  handler: (progress: FfmpegDownloadProgress) => void,
-): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  return listen<FfmpegDownloadProgress>('ffmpeg-download-progress', (ev) => {
-    handler(ev.payload);
-  });
+function createProgressChannel<T>(handler?: (progress: T) => void): Channel<T> {
+  const ch = new Channel<T>();
+  if (handler) {
+    ch.onmessage = handler;
+  }
+  return ch;
 }
 
 export async function openExternalUrl(url: string): Promise<void> {
@@ -264,8 +236,14 @@ export const api = {
       useWhisperKey,
     }),
   getWhisperStatus: () => invoke<WhisperStatus>('get_whisper_status_cmd'),
-  downloadWhisperOffline: (modelId: string) =>
-    invoke<WhisperStatus>('download_whisper_offline_cmd', { modelId }),
+  downloadWhisperOffline: (
+    modelId: string,
+    onProgress?: (progress: WhisperDownloadProgress) => void,
+  ) =>
+    invoke<WhisperStatus>('download_whisper_offline_cmd', {
+      modelId,
+      onProgress: createProgressChannel(onProgress),
+    }),
   deleteWhisperModel: (modelId: string) =>
     invoke<WhisperStatus>('delete_whisper_model_cmd', { modelId }),
   readTextFile: (path: string) => invoke<string>('read_text_file_cmd', { path }),
@@ -283,16 +261,20 @@ export const api = {
   captureThumbnail: (videoPath: string, outputPath: string, timestampSec: number) =>
     invoke<string>('capture_thumbnail_cmd', { videoPath, outputPath, timestampSec }),
   importProject: (path: string) => invoke<ProjectImport>('import_project_cmd', { path }),
+  getProject: (projectId: string) =>
+    invoke<ProjectImport | null>('get_project_cmd', { projectId }),
   listProjects: () => invoke<ProjectImport[]>('list_projects_cmd'),
   deleteProject: (projectId: string) => invoke<void>('delete_project_cmd', { projectId }),
   saveStudioWorkspace: (projectId: string, stateJson: string) =>
     invoke<void>('save_studio_workspace_cmd', { projectId, stateJson }),
   loadStudioWorkspace: (projectId?: string | null) =>
-    invoke<string | null>('load_studio_workspace_cmd', { projectId: projectId ?? null }),
+    invoke<StudioWorkspaceSnapshot | string | null>('load_studio_workspace_cmd', {
+      projectId: projectId ?? null,
+    }),
   saveProjectFile: (outputPath: string, stateJson: string) =>
     invoke<string>('save_project_file_cmd', { outputPath, stateJson }),
   loadProjectFile: (inputPath: string) =>
-    invoke<string>('load_project_file_cmd', { inputPath }),
+    invoke<StudioWorkspaceSnapshot | string>('load_project_file_cmd', { inputPath }),
   detectChapters: (project: ProjectImport, srtContent: string) =>
     invoke<ChapterMarker[]>('detect_chapters_cmd', { project, srtContent }),
   generateSeo: (project: ProjectImport) => invoke<SeoPackage>('generate_seo_cmd', { project }),
@@ -337,8 +319,16 @@ export const api = {
       modelTier,
     }),
   getVisionStatus: () => invoke<VisionStatus>('get_vision_status_cmd'),
-  downloadVisionPack: (subjectMode?: string | null, modelTier?: string | null) =>
-    invoke<VisionStatus>('download_vision_pack_cmd', { subjectMode, modelTier }),
+  downloadVisionPack: (
+    subjectMode?: string | null,
+    modelTier?: string | null,
+    onProgress?: (progress: VisionDownloadProgress) => void,
+  ) =>
+    invoke<VisionStatus>('download_vision_pack_cmd', {
+      subjectMode,
+      modelTier,
+      onProgress: createProgressChannel(onProgress),
+    }),
   deleteVisionModel: (modelId: string) =>
     invoke<VisionStatus>('delete_vision_model_cmd', { modelId }),
   readLocalSrtIfExists: (rootDir: string, videoPath?: string | null) =>
@@ -351,14 +341,17 @@ export const api = {
     outputPath: string,
     preset: ClipPreset,
     srtPath: string | null,
+    onProgress?: (progress: RenderProgressEvent) => void,
   ) =>
     invoke<ClipResult>('render_vertical_clip_cmd', {
       inputPath,
       outputPath,
       preset,
       srtPath,
+      onProgress: createProgressChannel(onProgress),
     }),
   cancelRender: () => invoke<void>('cancel_render_cmd'),
+  cancelAutoQc: () => invoke<void>('cancel_auto_qc_cmd'),
   validateVideo: (videoPath: string, platform: Platform, isShort = false) =>
     invoke<string[]>('validate_video_cmd', { videoPath, platform, isShort }),
   scheduleJob: (request: ScheduleRequest) => invoke<ScheduledJob>('schedule_job_cmd', { request }),
@@ -404,7 +397,10 @@ export const api = {
     }),
   runVideoAutoQc: (videoPath: string) =>
     invoke<AutoQcReport>('run_video_auto_qc_cmd', { videoPath }),
-  downloadFfmpeg: () => invoke<SystemStatus>('download_ffmpeg_cmd'),
+  downloadFfmpeg: (onProgress?: (progress: FfmpegDownloadProgress) => void) =>
+    invoke<SystemStatus>('download_ffmpeg_cmd', {
+      onProgress: createProgressChannel(onProgress),
+    }),
   getStorageBreakdown: () => invoke<StorageBreakdown>('get_storage_breakdown_cmd'),
   clearStorageCategory: (categoryId: string) =>
     invoke<StorageBreakdown>('clear_storage_category_cmd', { categoryId }),

@@ -6,6 +6,7 @@ import {
   buildClipExclusionList,
   buildMontageExclusionList,
   buildStudioDirtyFingerprint,
+  hashStudioFingerprint,
   clampClipRange,
   computeSafeZoneBox,
   createManualClipPreset,
@@ -236,6 +237,12 @@ describe('studioReducer pure helpers', () => {
     const fp2 = buildStudioDirtyFingerprint({ ...base, yt_title: 'Judul Baru' });
     assert.equal(fp1, buildStudioDirtyFingerprint(base));
     assert.notEqual(fp1, fp2);
+
+    const h1 = hashStudioFingerprint(fp1);
+    const h2 = hashStudioFingerprint(fp2);
+    assert.equal(h1, hashStudioFingerprint(fp1));
+    assert.notEqual(h1, h2);
+    assert.ok(h1.length < 40, 'compact hash digest should not retain full JSON payload');
   });
 
   it('appends saved_at to pre-serialized workspace JSON without re-serializing', () => {

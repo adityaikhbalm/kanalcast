@@ -282,7 +282,7 @@
               <div class="storage-meta">
                 <strong>{cat.label}</strong>
                 <span class="mono storage-size">
-                  {formatBytes(cat.bytes)} · {cat.file_count} files
+                  {formatBytes(cat.bytes)} · {cat.file_count} {i18n.t.settings.storageFilesUnit}
                 </span>
               </div>
               {#if cat.clearable}

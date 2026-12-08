@@ -90,13 +90,21 @@ describe('studioWorkspace helpers', () => {
     assert.equal(explicitMasterOnIg.needsVerticalWarning, true);
   });
 
-  it('parses valid workspace snapshots and rejects malformed payloads', () => {
+  it('parses valid workspace snapshots from both JSON strings and pre-parsed objects', () => {
     assert.equal(parseWorkspaceSnapshot('not json'), null);
     assert.equal(parseWorkspaceSnapshot(JSON.stringify({ schema_version: 1 })), null);
+    assert.equal(parseWorkspaceSnapshot({ schema_version: 1 }), null);
     const valid = parseWorkspaceSnapshot(
       JSON.stringify({ schema_version: 1, project: sampleProject }),
     );
     assert.equal(valid?.project.id, 'proj-1');
+    const validObj = parseWorkspaceSnapshot({
+      schema_version: 1,
+      project: sampleProject,
+      word_count: 142,
+    });
+    assert.equal(validObj?.project.id, 'proj-1');
+    assert.equal(validObj?.word_count, 142);
   });
 
   it('inserts and replaces manual focus keyframes cleanly within 0.35s tolerance', () => {

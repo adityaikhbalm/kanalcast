@@ -5,7 +5,7 @@ use kanalcast_core::db::Database;
 use kanalcast_core::models::{PlatformCredentialStatus, WhisperStatus};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 pub struct DbState(pub Arc<Database>);
@@ -17,6 +17,10 @@ pub struct RenderCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
 pub struct AutoQcCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
 
 pub struct OAuthCancelState(pub Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+pub struct BgQueueAbortState(pub Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+pub struct BlurThrottleGenState(pub Arc<AtomicU64>);
 
 #[derive(Debug, Clone)]
 pub struct ManualOAuthPending {

@@ -30,16 +30,23 @@ const FALLBACK_WORLD_TIMEZONES = [
   'UTC',
 ];
 
+let cachedWorldTimezones: string[] | null = null;
+
 export function getWorldTimezones(): string[] {
+  if (cachedWorldTimezones) return cachedWorldTimezones;
   try {
     const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
     if (typeof intl.supportedValuesOf === 'function') {
       const all = intl.supportedValuesOf('timeZone').filter((z) => !INDONESIA_TZ_IDS.has(z));
-      if (all.length > 0) return all;
+      if (all.length > 0) {
+        cachedWorldTimezones = all;
+        return all;
+      }
     }
   } catch {
     // Fall back to curated global IANA list
   }
+  cachedWorldTimezones = FALLBACK_WORLD_TIMEZONES;
   return FALLBACK_WORLD_TIMEZONES;
 }
 

@@ -453,7 +453,7 @@ pub fn build_full_filter_graph_with_montage(
     // 2. Vertical 9:16 Reframing -> `[vbase]`
     let offset = preset.crop_x_offset.clamp(-1.0, 1.0);
     if let Some(kfs) = tracked_keyframes.filter(|k| !k.is_empty()) {
-        if src_w * 16 < src_h * 9 {
+        if u64::from(src_w) * 16 < u64::from(src_h) * 9 {
             parts.push(format!(
                 "{v_in}scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1[vbase]"
             ));
@@ -468,7 +468,7 @@ pub fn build_full_filter_graph_with_montage(
     } else {
         match preset.crop_mode {
             VerticalCropMode::Crop => {
-                if src_w * 16 < src_h * 9 {
+                if u64::from(src_w) * 16 < u64::from(src_h) * 9 {
                     parts.push(format!(
                         "{v_in}scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1[vbase]"
                     ));

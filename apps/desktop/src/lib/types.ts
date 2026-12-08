@@ -211,7 +211,7 @@ export interface WordTimestamp {
 
 export interface TranscriptResult {
   srt: string;
-  words: WordTimestamp[];
+  word_count: number;
   engine: string;
 }
 
@@ -351,7 +351,7 @@ export interface VisionDownloadProgress {
 export interface LocalSrtLookup {
   path: string;
   srt: string;
-  words: WordTimestamp[];
+  word_count: number;
 }
 
 export interface ClipResult {
@@ -427,7 +427,8 @@ export interface StudioWorkspaceSnapshot {
   project_path_input: string;
   project: ProjectImport;
   seo: SeoPackage | null;
-  word_timestamps: WordTimestamp[];
+  word_count?: number;
+  word_timestamps?: WordTimestamp[];
   audio_peaks: AudioPeak[];
   narration_source: 'none' | 'script_file' | 'whisper_audio';
   script_file_name: string | null;

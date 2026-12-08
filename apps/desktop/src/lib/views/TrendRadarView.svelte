@@ -114,20 +114,29 @@
   }
 
   async function runAiTrendAnalysis() {
-    if (!report) return;
+    const targetReport = report;
+    if (!targetReport) return;
     if (!isTauriRuntime()) {
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const seq = refreshSeq;
+    const fetchedAt = targetReport.fetched_at;
     analyzingAi = true;
     errMsg = null;
     try {
-      const insight = await api.analyzeTrendsAi(report);
-      report = { ...report, ai_insight: insight };
+      const insight = await api.analyzeTrendsAi(targetReport);
+      if (seq === refreshSeq && report?.fetched_at === fetchedAt) {
+        report = { ...report, ai_insight: insight };
+      }
     } catch (e) {
-      toast = { kind: 'err', text: String(e) };
+      if (seq === refreshSeq) {
+        toast = { kind: 'err', text: String(e) };
+      }
     } finally {
-      analyzingAi = false;
+      if (seq === refreshSeq) {
+        analyzingAi = false;
+      }
     }
   }
 
@@ -410,7 +419,7 @@
             <div class="video-channel">{v.channel_title}</div>
 
             <div class="video-metrics mono">
-              <span>{i18n.formatNumber(v.views)} views</span>
+              <span>{i18n.formatNumber(v.views)} {i18n.t.chrome.viewsUnit}</span>
               <span>Eng {v.engagement_rate.toFixed(1)}%</span>
               <span>{i18n.formatDateTime(v.published_at)}</span>
             </div>

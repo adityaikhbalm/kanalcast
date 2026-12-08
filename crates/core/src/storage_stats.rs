@@ -148,7 +148,15 @@ pub fn clear_storage_category(category_id: &str) -> Result<StorageBreakdown> {
     let base = data_dir()?;
     match category_id.trim() {
         "temp_cache" => {
+            let Some(_permit) =
+                crate::process_guard::BackgroundConcurrency::global().try_acquire_heavy_media()
+            else {
+                return Err(KanalCastError::Validation(
+                    "Cannot clear temp cache while a video render, transcription, or analysis job is running.".into(),
+                ));
+            };
             clear_dir_contents_safe(&kanalcast_temp_dir())?;
+            clear_dir_contents_safe(&crate::http::kanalcast_backup_temp_dir())?;
         }
         "whisper" => {
             clear_dir_contents_safe(&base.join("whisper"))?;

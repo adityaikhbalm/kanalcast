@@ -1,12 +1,9 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import {
     api,
     buildBrowserPreviewVisionStatus,
     isTauriRuntime,
-    onFfmpegDownloadProgress,
-    onVisionDownloadProgress,
-    onWhisperDownloadProgress,
     openExternalUrl,
     pickBackupFile,
     pickExecutable,
@@ -62,7 +59,7 @@
 
   let draft = $state<AppConfig | null>(null);
   let lastSyncedConfig = $state.raw<AppConfig | null>(null);
-  let lastSyncedJson = $state('');
+  let lastSyncedJson = '';
   let whisperViewMode = $state<'offline' | 'online'>('offline');
   let whisperModeManuallyChosen = $state(false);
   let secretKey = $state('YOUTUBE_CLIENT_ID');
@@ -97,23 +94,20 @@
   let downloadingWhisper = $state(false);
   let deletingWhisperModel = $state<string | null>(null);
   let confirmDeleteWhisperModel = $state<string | null>(null);
-  let whisperProgress = $state<WhisperDownloadProgress | null>(null);
-  let unlistenWhisper: (() => void) | null = null;
+  let whisperProgress = $state.raw<WhisperDownloadProgress | null>(null);
   let aiTestOk = $state<string | null>(null);
 
   // Local AI Vision ONNX pack state
-  let visionStatus = $state<VisionStatus | null>(null);
+  let visionStatus = $state.raw<VisionStatus | null>(null);
   let downloadingVision = $state(false);
   let deletingVisionModel = $state<string | null>(null);
   let confirmDeleteVisionModel = $state<string | null>(null);
-  let visionProgress = $state<VisionDownloadProgress | null>(null);
-  let unlistenVision: (() => void) | null = null;
+  let visionProgress = $state.raw<VisionDownloadProgress | null>(null);
 
   // Phase 1C: 1-Click FFmpeg Installer, Storage Breakdown, and Backup/Restore state
   let installingFfmpeg = $state(false);
-  let ffmpegProgress = $state<FfmpegDownloadProgress | null>(null);
-  let unlistenFfmpeg: (() => void) | null = null;
-  let storageBreakdown = $state<StorageBreakdown | null>(null);
+  let ffmpegProgress = $state.raw<FfmpegDownloadProgress | null>(null);
+  let storageBreakdown = $state.raw<StorageBreakdown | null>(null);
   let clearingStorageId = $state<string | null>(null);
   let confirmClearStorageId = $state<string | null>(null);
   let backupPassphrase = $state('');
@@ -133,7 +127,7 @@
       const normalized = normalizeConfig(status.config);
       const nextJson = JSON.stringify(normalized);
       if (nextJson !== lastSyncedJson) {
-        const shouldPreserveDraft = draft !== null && hasUnsavedChanges;
+        const shouldPreserveDraft = untrack(() => draft !== null && hasUnsavedChanges);
         lastSyncedConfig = { ...normalized };
         lastSyncedJson = nextJson;
         if (!shouldPreserveDraft) {
@@ -148,33 +142,6 @@
   });
 
   onMount(async () => {
-    const wUnlisten = await onWhisperDownloadProgress((p) => {
-      whisperProgress = p;
-    });
-    if (!settingsMounted) {
-      wUnlisten();
-      return;
-    }
-    unlistenWhisper = wUnlisten;
-
-    const vUnlisten = await onVisionDownloadProgress((p) => {
-      visionProgress = p;
-    });
-    if (!settingsMounted) {
-      vUnlisten();
-      return;
-    }
-    unlistenVision = vUnlisten;
-
-    const fUnlisten = await onFfmpegDownloadProgress((p) => {
-      ffmpegProgress = p;
-    });
-    if (!settingsMounted) {
-      fUnlisten();
-      return;
-    }
-    unlistenFfmpeg = fUnlisten;
-
     if (isTauriRuntime()) {
       try {
         const [st, sb] = await Promise.all([api.getVisionStatus(), api.getStorageBreakdown()]);
@@ -214,9 +181,6 @@
         void api.oauthCancelManual();
       }
     }
-    unlistenWhisper?.();
-    unlistenVision?.();
-    unlistenFfmpeg?.();
     if (vaultAutoHideTimer) {
       clearTimeout(vaultAutoHideTimer);
       vaultAutoHideTimer = null;
@@ -642,7 +606,9 @@
     whisperProgress = { stage: 'engine', percent: 0, downloaded_mb: 0, total_mb: 0 };
     msg = null;
     try {
-      await api.downloadWhisperOffline(modelId);
+      await api.downloadWhisperOffline(modelId, (p) => {
+        if (settingsMounted) whisperProgress = p;
+      });
       await onRefresh();
       msg = { kind: 'ok', text: i18n.t.settings.whisperDownloadDoneMsg };
     } catch (e) {
@@ -713,7 +679,9 @@
     };
     msg = null;
     try {
-      visionStatus = await api.downloadVisionPack(activeVisionMode, activeVisionTier);
+      visionStatus = await api.downloadVisionPack(activeVisionMode, activeVisionTier, (p) => {
+        if (settingsMounted) visionProgress = p;
+      });
       await onRefresh();
       msg = { kind: 'ok', text: i18n.t.settings.visionDownloadDoneMsg };
     } catch (e) {
@@ -952,7 +920,9 @@
     ffmpegProgress = { stage: 'Connecting...', percent: 1, downloaded_mb: 0, total_mb: 114 };
     msg = null;
     try {
-      await api.downloadFfmpeg();
+      await api.downloadFfmpeg((p) => {
+        if (settingsMounted) ffmpegProgress = p;
+      });
       await onRefresh();
       storageBreakdown = await api.getStorageBreakdown();
       msg = { kind: 'ok', text: i18n.t.settings.ffmpegInstallDoneMsg };

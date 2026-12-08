@@ -111,55 +111,9 @@ fn is_path_inside_data_dir(path: &Path) -> bool {
     norm_target.starts_with(&norm_dir)
 }
 
-fn has_ntfs_ads_colon(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            let is_drive_letter = idx == 1
-                && bytes[0].is_ascii_alphabetic()
-                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None);
-            if !is_drive_letter {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn reject_unsafe_asset_syntax(path: &Path, label: &str) -> Result<()> {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim();
-    let normalized = trimmed.replace('/', "\\");
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || normalized.starts_with(r"\\")
-        || has_ntfs_ads_colon(trimmed)
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(KanalCastError::Validation(format!(
-            "Invalid or network UNC {label} path."
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(prefix)) = path.components().next() {
-            if matches!(
-                prefix.kind(),
-                Prefix::UNC(_, _)
-                    | Prefix::VerbatimUNC(_, _)
-                    | Prefix::Verbatim(_)
-                    | Prefix::DeviceNS(_)
-            ) {
-                return Err(KanalCastError::Validation(format!(
-                    "Network UNC or device path is not allowed for {label}."
-                )));
-            }
-        }
-    }
-    Ok(())
+    crate::path_safety::reject_unsafe_local_path(path, label, false)
+        .map_err(KanalCastError::Validation)
 }
 
 fn validate_local_asset_path(path: &Path, allowed_exts: &[&str], label: &str) -> Result<()> {
@@ -432,11 +386,15 @@ pub fn merge_job_lists(
                 let r_term = is_terminal_status(rjob.status);
                 let l_term = is_terminal_status(ljob.status);
                 // Terminal states (Published / ScheduledNative / Cancelled) are sticky against
-                // non-terminal states; otherwise resolve strictly by newest updated_at so a local
-                // reschedule (Failed -> ScheduledQueue) is never reverted by an older remote Failed.
-                let take_remote = if r_term && !l_term {
+                // non-terminal states. NeedsReview is also sticky against ScheduledQueue/Draft so
+                // another runner can never revert an uncertain publish back to auto-retry.
+                let l_review_blocks_remote = ljob.status == JobStatus::NeedsReview
+                    && matches!(rjob.status, JobStatus::ScheduledQueue | JobStatus::Draft);
+                let r_review_blocks_local = rjob.status == JobStatus::NeedsReview
+                    && matches!(ljob.status, JobStatus::ScheduledQueue | JobStatus::Draft);
+                let take_remote = if (r_term && !l_term) || (!l_term && r_review_blocks_local) {
                     true
-                } else if l_term && !r_term {
+                } else if (l_term && !r_term) || l_review_blocks_remote {
                     false
                 } else {
                     rjob.updated_at > ljob.updated_at
@@ -483,7 +441,8 @@ async fn sync_queue_with_r2_unlocked(
     let Ok(r2) = R2Client::from_config(cfg) else {
         return Ok(());
     };
-    for attempt in 0..3 {
+    const MAX_CAS_ATTEMPTS: usize = 6;
+    for attempt in 0..MAX_CAS_ATTEMPTS {
         let (remote, etag) = r2.pull_queue_with_etag().await?;
         let local = db.list_jobs(None)?;
         let merged = merge_job_lists(local, remote, deleted_ids);
@@ -491,16 +450,14 @@ async fn sync_queue_with_r2_unlocked(
         if r2.push_queue_if_match(&merged, etag.as_deref()).await? {
             return Ok(());
         }
-        if attempt == 2 {
-            // Final fallback after 3 concurrent ETag conflicts: pull fresh, merge, unconditional push.
-            let remote_final = r2.pull_queue().await?;
-            let local_final = db.list_jobs(None)?;
-            let merged_final = merge_job_lists(local_final, remote_final, deleted_ids);
-            let _ = db.upsert_jobs_batch(&merged_final);
-            r2.push_queue(&merged_final).await?;
+        if attempt + 1 < MAX_CAS_ATTEMPTS {
+            let backoff_ms = 60u64.saturating_mul((attempt as u64) + 1);
+            tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
         }
     }
-    Ok(())
+    Err(KanalCastError::Storage(
+        "R2 queue sync encountered repeated concurrent ETag conflicts; please retry shortly.".into(),
+    ))
 }
 
 fn compute_idempotency_key(req: &ScheduleRequest) -> String {
@@ -837,6 +794,13 @@ pub async fn run_due_queue_with_options(
                     cleanup_r2_if_any(cfg, job).await;
                     JobStatus::Failed
                 } else {
+                    // Advance `scheduled_for` on rate-limit/quota retries so the next tick does
+                    // not immediately re-hit the limit and exhaust all 3 attempts.
+                    if cat == PublishErrorCategory::RateLimited {
+                        job.scheduled_for = Utc::now() + chrono::Duration::minutes(15);
+                    } else if cat == PublishErrorCategory::QuotaExceeded {
+                        job.scheduled_for = Utc::now() + chrono::Duration::minutes(60);
+                    }
                     JobStatus::ScheduledQueue
                 };
                 job.updated_at = Utc::now();
@@ -875,15 +839,32 @@ pub async fn run_due_queue_with_options(
     if mutated {
         if remote_r2_queue {
             let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
-            let pushed = if remote_etag.is_some() {
+            let mut pushed = if remote_etag.is_some() {
                 r2.push_queue_if_match(&jobs, remote_etag.as_deref()).await?
             } else {
                 false
             };
+            let mut current_jobs = jobs;
+            for attempt in 0..5usize {
+                if pushed {
+                    break;
+                }
+                let (latest_remote, latest_etag) = r2.pull_queue_with_etag().await?;
+                current_jobs = merge_job_lists(current_jobs, latest_remote, &[]);
+                pushed = r2
+                    .push_queue_if_match(&current_jobs, latest_etag.as_deref())
+                    .await?;
+                if !pushed {
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        75u64.saturating_mul((attempt as u64) + 1),
+                    ))
+                    .await;
+                }
+            }
             if !pushed {
-                let latest_remote = r2.pull_queue().await.unwrap_or_default();
-                let merged = merge_job_lists(jobs, latest_remote, &[]);
-                r2.push_queue(&merged).await?;
+                return Err(KanalCastError::Storage(
+                    "Remote R2 queue push failed after repeated concurrent ETag conflicts.".into(),
+                ));
             }
         } else if let Some(database) = db {
             let _ = sync_queue_with_r2_unlocked(database, cfg, &[]).await;
@@ -1111,6 +1092,11 @@ pub async fn delete_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<
                 "Cannot delete a job while it is actively publishing.".into(),
             ));
         }
+        if job.status == JobStatus::NeedsReview {
+            return Err(KanalCastError::Validation(
+                "Resolve or cancel this Needs Review job before deleting it so duplicate-post protection is preserved.".into(),
+            ));
+        }
         cleanup_r2_if_any(cfg, &mut job).await;
     }
     db.delete_job(job_id)?;
@@ -1145,7 +1131,13 @@ pub async fn resolve_needs_review_job(
         job.error_message = None;
         job.error_category = None;
         if let Some(ref url) = release_url {
-            if let Some(clean) = sanitize_release_url(url) {
+            let trimmed = url.trim();
+            if !trimmed.is_empty() {
+                let clean = sanitize_release_url(trimmed).ok_or_else(|| {
+                    KanalCastError::Validation(
+                        "Release URL must be a valid https:// link to the target platform.".into(),
+                    )
+                })?;
                 job.release_url = Some(clean);
             }
         }
@@ -1172,7 +1164,7 @@ pub async fn resolve_needs_review_job(
     }
     job.updated_at = Utc::now();
     db.upsert_job(&job)?;
-    let _ = sync_queue_with_r2_unlocked(db, cfg, &[]).await;
+    sync_queue_with_r2_unlocked(db, cfg, &[]).await?;
     Ok(job)
 }
 
@@ -1214,9 +1206,8 @@ async fn execute_job_publish(
             }
             // Headless CI runner: stream from private R2 via SigV4 authenticated GET
             let tmp = download_r2_to_temp(cfg, job).await?;
-            let res = client.upload_video(&tmp, yt_opts).await;
-            let _ = tokio::fs::remove_file(&tmp).await;
-            res
+            let _tmp_guard = crate::path_safety::TempFileGuard::new(tmp.clone());
+            client.upload_video(&tmp, yt_opts).await
         }
         PlatformPayload::Instagram(ig_opts) => {
             let client = MetaClient::from_config(cfg)?;
@@ -1232,11 +1223,10 @@ async fn execute_job_publish(
             }
             // Headless CI runner: stream from private R2 via SigV4 -> direct binary upload to rupload.facebook.com
             let tmp = download_r2_to_temp(cfg, job).await?;
-            let res = client
+            let _tmp_guard = crate::path_safety::TempFileGuard::new(tmp.clone());
+            client
                 .publish_instagram_reel(MediaSource::LocalFile(&tmp), ig_opts)
-                .await;
-            let _ = tokio::fs::remove_file(&tmp).await;
-            res
+                .await
         }
         PlatformPayload::Facebook(fb_opts) => {
             let client = MetaClient::from_config(cfg)?;
@@ -1252,11 +1242,10 @@ async fn execute_job_publish(
             }
             // Headless CI runner: stream from private R2 via SigV4 -> direct binary upload to Meta Graph
             let tmp = download_r2_to_temp(cfg, job).await?;
-            let res = client
+            let _tmp_guard = crate::path_safety::TempFileGuard::new(tmp.clone());
+            client
                 .publish_facebook_video(MediaSource::LocalFile(&tmp), fb_opts)
-                .await;
-            let _ = tokio::fs::remove_file(&tmp).await;
-            res
+                .await
         }
         PlatformPayload::Tiktok(tt_opts) => {
             let client = TiktokClient::from_env_or_store()?;
@@ -1270,9 +1259,8 @@ async fn execute_job_publish(
             }
             // Headless CI runner: stream from private R2 to temp file and upload in bounded 10 MiB chunks
             let tmp = download_r2_to_temp(cfg, job).await?;
-            let res = client.upload_video_file(&tmp, tt_opts).await;
-            let _ = tokio::fs::remove_file(&tmp).await;
-            res
+            let _tmp_guard = crate::path_safety::TempFileGuard::new(tmp.clone());
+            client.upload_video_file(&tmp, tt_opts).await
         }
         PlatformPayload::Threads(th_opts) => {
             let client = ThreadsClient::from_config(cfg)?;
@@ -1824,13 +1812,35 @@ mod tests {
         db.upsert_job(&mk_job("j_pub", JobStatus::Publishing)).unwrap();
         db.upsert_job(&mk_job("j_fail", JobStatus::Failed)).unwrap();
 
-        // NeedsReview cannot be retried or rescheduled until explicitly resolved.
+        // NeedsReview cannot be retried, rescheduled, or deleted until explicitly resolved.
         assert!(retry_job(&db, &cfg, "j_review").await.is_err());
         assert!(
             reschedule_job(&db, &cfg, "j_review", now + chrono::Duration::hours(3))
                 .await
                 .is_err()
         );
+        assert!(delete_job(&db, &cfg, "j_review").await.is_err());
+        // Resolving NeedsReview as published rejects malformed non-HTTPS release URLs.
+        assert!(
+            resolve_needs_review_job(
+                &db,
+                &cfg,
+                "j_review",
+                true,
+                Some("javascript:alert(1)".to_string()),
+            )
+            .await
+            .is_err()
+        );
+
+        // merge_job_lists must keep NeedsReview sticky over a newer ScheduledQueue update.
+        let mut review_job = mk_job("j_sticky", JobStatus::NeedsReview);
+        review_job.updated_at = now;
+        let mut stale_queue = mk_job("j_sticky", JobStatus::ScheduledQueue);
+        stale_queue.updated_at = now + chrono::Duration::seconds(30);
+        let merged = merge_job_lists(vec![review_job], vec![stale_queue], &[]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].status, JobStatus::NeedsReview);
 
         // Actively Publishing job cannot be cancelled or deleted.
         assert!(cancel_job(&db, &cfg, "j_pub").await.is_err());

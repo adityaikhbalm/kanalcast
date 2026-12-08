@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Core multi-platform video publishing, FFmpeg 9:16 clipping, SEO/chapter tooling, and algorithm analytics engine"
 
+[features]
+default = ["vision-onnx"]
+vision-onnx = ["dep:tract-onnx"]
+
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
@@ -24,7 +28,7 @@ thiserror.workspace = true
 tokio.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tract-onnx.workspace = true
+tract-onnx = { workspace = true, optional = true }
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

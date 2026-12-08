@@ -238,15 +238,21 @@ impl MediaEngine {
                 return Ok(hit.clone());
             }
         }
-        let out = new_command(&self.ffmpeg_bin)
-            .arg("-version")
-            .output()
-            .map_err(|e| {
-                KanalCastError::Media(format!(
-                    "FFmpeg binary '{}' not found or failed to start: {e}",
-                    self.ffmpeg_bin
-                ))
-            })?;
+        let mut cmd = new_command(&self.ffmpeg_bin);
+        cmd.arg("-version");
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(10),
+            64 * 1024,
+            64 * 1024,
+            None,
+        )
+        .map_err(|e| {
+            KanalCastError::Media(format!(
+                "FFmpeg binary '{}' not found or failed to start: {e}",
+                self.ffmpeg_bin
+            ))
+        })?;
         if !out.status.success() {
             return Err(KanalCastError::Media(
                 String::from_utf8_lossy(&out.stderr).into_owned(),
@@ -360,25 +366,31 @@ impl MediaEngine {
             }
         }
 
-        let output = new_command(&self.ffprobe_bin)
-            .args([
-                "-v",
-                "quiet",
-                "-protocol_whitelist",
-                "file",
-                "-print_format",
-                "json",
-                "-show_format",
-                "-show_streams",
-            ])
-            .arg(video_path)
-            .output()
-            .map_err(|e| {
-                KanalCastError::Media(format!(
-                    "Failed to run ffprobe '{}': {e}",
-                    self.ffprobe_bin
-                ))
-            })?;
+        let mut cmd = new_command(&self.ffprobe_bin);
+        cmd.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(video_path);
+        let output = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(30),
+            2 * 1024 * 1024,
+            256 * 1024,
+            None,
+        )
+        .map_err(|e| {
+            KanalCastError::Media(format!(
+                "Failed to run ffprobe '{}': {e}",
+                self.ffprobe_bin
+            ))
+        })?;
 
         if !output.status.success() {
             return Err(KanalCastError::Media(format!(
@@ -687,27 +699,36 @@ impl MediaEngine {
             std::fs::create_dir_all(parent)?;
         }
         // Cap width at 1280px so thumbnails stay well under YouTube's 2 MB limit.
-        let out = new_command(&self.ffmpeg_bin)
-            .args([
-                "-y",
-                "-protocol_whitelist",
-                "file",
-                "-ss",
-                &format!("{:.3}", timestamp_sec.max(0.0)),
-                "-i",
-            ])
-            .arg(video_path)
-            .args([
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale='min(1280,iw)':-2",
-                "-q:v",
-                "3",
-            ])
-            .arg(output_jpg)
-            .output()
-            .map_err(|e| KanalCastError::Media(format!("FFmpeg thumbnail extract failed: {e}")))?;
+        let mut cmd = new_command(&self.ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-v",
+            "error",
+            "-nostats",
+            "-protocol_whitelist",
+            "file",
+            "-ss",
+            &format!("{:.3}", timestamp_sec.max(0.0)),
+            "-i",
+        ])
+        .arg(video_path)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-q:v",
+            "3",
+        ])
+        .arg(output_jpg);
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(60),
+            16 * 1024,
+            256 * 1024,
+            None,
+        )
+        .map_err(|e| KanalCastError::Media(format!("FFmpeg thumbnail extract failed: {e}")))?;
 
         if !out.status.success() {
             return Err(KanalCastError::Media(format!(
@@ -728,13 +749,27 @@ impl MediaEngine {
         if let Some(parent) = output_mp3.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let out = new_command(&self.ffmpeg_bin)
-            .args(["-y", "-protocol_whitelist", "file", "-i"])
-            .arg(video_path)
-            .args(["-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k"])
-            .arg(output_mp3)
-            .output()
-            .map_err(|e| KanalCastError::Media(format!("FFmpeg audio extract failed: {e}")))?;
+        let mut cmd = new_command(&self.ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-v",
+            "error",
+            "-nostats",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(video_path)
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k"])
+        .arg(output_mp3);
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(600),
+            16 * 1024,
+            256 * 1024,
+            None,
+        )
+        .map_err(|e| KanalCastError::Media(format!("FFmpeg audio extract failed: {e}")))?;
 
         if !out.status.success() {
             return Err(KanalCastError::Media(format!(
@@ -755,13 +790,27 @@ impl MediaEngine {
         if let Some(parent) = output_wav.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let out = new_command(&self.ffmpeg_bin)
-            .args(["-y", "-protocol_whitelist", "file", "-i"])
-            .arg(video_path)
-            .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
-            .arg(output_wav)
-            .output()
-            .map_err(|e| KanalCastError::Media(format!("FFmpeg WAV extract failed: {e}")))?;
+        let mut cmd = new_command(&self.ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-v",
+            "error",
+            "-nostats",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(video_path)
+        .args(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le"])
+        .arg(output_wav);
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(600),
+            16 * 1024,
+            256 * 1024,
+            None,
+        )
+        .map_err(|e| KanalCastError::Media(format!("FFmpeg WAV extract failed: {e}")))?;
 
         if !out.status.success() {
             return Err(KanalCastError::Media(format!(
@@ -785,31 +834,62 @@ impl MediaEngine {
         std::fs::create_dir_all(out_dir)?;
         let pattern = out_dir.join(format!("{prefix}_%03d.mp3"));
         let seg_str = segment_sec.max(60).to_string();
-        let out = new_command(&self.ffmpeg_bin)
-            .args([
-                "-y",
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-i",
-            ])
-            .arg(input_mp3)
-            .args([
-                "-f",
-                "segment",
-                "-segment_time",
-                &seg_str,
-                "-c",
-                "copy",
-                "-reset_timestamps",
-                "1",
-            ])
-            .arg(&pattern)
-            .output()
-            .map_err(|e| KanalCastError::Media(format!("FFmpeg audio split failed: {e}")))?;
+        let mut cmd = new_command(&self.ffmpeg_bin);
+        cmd.args([
+            "-y",
+            "-v",
+            "error",
+            "-nostats",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(input_mp3)
+        .args([
+            "-f",
+            "segment",
+            "-segment_time",
+            &seg_str,
+            "-c",
+            "copy",
+            "-reset_timestamps",
+            "1",
+        ])
+        .arg(&pattern);
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(300),
+            16 * 1024,
+            256 * 1024,
+            None,
+        );
+
+        let out = match out {
+            Ok(o) => o,
+            Err(e) => {
+                for idx in 0..1000usize {
+                    let candidate = out_dir.join(format!("{prefix}_{idx:03}.mp3"));
+                    if candidate.is_file() {
+                        let _ = std::fs::remove_file(&candidate);
+                    } else {
+                        break;
+                    }
+                }
+                return Err(KanalCastError::Media(format!(
+                    "FFmpeg audio split failed: {e}"
+                )));
+            }
+        };
 
         if !out.status.success() {
+            for idx in 0..1000usize {
+                let candidate = out_dir.join(format!("{prefix}_{idx:03}.mp3"));
+                if candidate.is_file() {
+                    let _ = std::fs::remove_file(&candidate);
+                } else {
+                    break;
+                }
+            }
             return Err(KanalCastError::Media(format!(
                 "Audio splitting failed: {}",
                 tail_lines(&String::from_utf8_lossy(&out.stderr), 10)
@@ -836,20 +916,26 @@ impl MediaEngine {
     /// Probes the duration (in seconds) of an audio-only file without requiring a video stream.
     pub fn probe_audio_duration(&self, audio_path: &Path) -> Result<f64> {
         validate_local_video_path(audio_path)?;
-        let out = new_command(&self.ffprobe_bin)
-            .args([
-                "-v",
-                "error",
-                "-protocol_whitelist",
-                "file",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-            ])
-            .arg(audio_path)
-            .output()
-            .map_err(|e| KanalCastError::Media(format!("ffprobe audio failed: {e}")))?;
+        let mut cmd = new_command(&self.ffprobe_bin);
+        cmd.args([
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+        ])
+        .arg(audio_path);
+        let out = crate::process_guard::run_command_bounded_output(
+            &mut cmd,
+            Duration::from_secs(30),
+            64 * 1024,
+            128 * 1024,
+            None,
+        )
+        .map_err(|e| KanalCastError::Media(format!("ffprobe audio failed: {e}")))?;
         if !out.status.success() {
             return Err(KanalCastError::Media(format!(
                 "ffprobe audio failed: {}",

@@ -59,14 +59,31 @@ import { onDestroy } from 'svelte';
   };
   let activeSafeBounds = $derived(SAFE_ZONE_BOUNDS[safeZonePreset]);
 
-  function releaseVideoDecoder() {
-    if (!videoEl) return;
-    if (!videoEl.paused) {
-      videoEl.pause();
+  function releaseVideoEl(el: HTMLVideoElement | null) {
+    if (!el) return;
+    if (!el.paused) {
+      el.pause();
     }
-    videoEl.removeAttribute('src');
-    videoEl.load();
+    el.removeAttribute('src');
+    el.load();
   }
+
+  function releaseVideoDecoder() {
+    releaseVideoEl(videoEl);
+  }
+
+  function releaseOnDestroy(node: HTMLVideoElement) {
+    return {
+      destroy() {
+        releaseVideoEl(node);
+      },
+    };
+  }
+
+  $effect(() => {
+    void videoUrl;
+    pendingPlay = false;
+  });
 
   $effect(() => {
     if (!isActive) {
@@ -215,6 +232,7 @@ import { onDestroy } from 'svelte';
         {#if videoUrl}
           <video
             bind:this={videoEl}
+            use:releaseOnDestroy
             src={isActive ? videoUrl : undefined}
             preload={lazyPreload ? 'none' : 'metadata'}
             poster={thumbUrl ?? undefined}
@@ -229,7 +247,7 @@ import { onDestroy } from 'svelte';
             <track kind="captions" />
           </video>
       {:else if thumbUrl}
-        <img src={thumbUrl} alt="Vertical preview" class="phone-img" width="180" height="320" />
+        <img src={thumbUrl} alt={i18n.t.studio.verticalPreviewAlt} class="phone-img" width="180" height="320" />
       {:else}
         <div class="phone-empty">
           <Icon name="film" size={20} />
@@ -328,7 +346,7 @@ import { onDestroy } from 'svelte';
           <span class="tag tag-accent">{i18n.t.studio.wordSyncBadge}</span>
         {/if}
         {#if renderedClip && (renderedClip.silence_removed_sec ?? 0) > 0}
-          <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}s dead air</span>
+          <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}{i18n.t.studio.deadAirRemovedSuffix}</span>
         {/if}
         {#if renderedClip?.voice_enhanced}
           <span class="tag tag-neutral">Voice DSP</span>

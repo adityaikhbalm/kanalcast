@@ -5,11 +5,13 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
-    "dialog:default",
+    "dialog:allow-open",
+    "dialog:allow-save",
     {
       "identifier": "opener:allow-open-url",
       "allow": [
-        { "url": "https://github.com/adityaikhbalm/kanalcast*" },
+        { "url": "https://github.com/adityaikhbalm/kanalcast" },
+        { "url": "https://github.com/adityaikhbalm/kanalcast/*" },
         { "url": "https://youtube.com/*" },
         { "url": "https://*.youtube.com/*" },
         { "url": "https://youtu.be/*" },

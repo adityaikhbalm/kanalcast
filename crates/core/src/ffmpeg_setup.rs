@@ -56,7 +56,7 @@ fn extract_ffmpeg_binaries_from_zip(zip_path: &Path, target_dir: &Path) -> Resul
         let mut entry = archive
             .by_index(i)
             .map_err(|e| KanalCastError::Media(format!("FFmpeg zip read error: {e}")))?;
-        if entry.is_dir() {
+        if entry.is_dir() || entry.is_symlink() {
             continue;
         }
         let raw_name = entry
@@ -85,7 +85,8 @@ fn extract_ffmpeg_binaries_from_zip(zip_path: &Path, target_dir: &Path) -> Resul
             )));
         }
 
-        let tmp_out = target_dir.join(format!("{target_name}.tmp"));
+        let tmp_out = target_dir.join(format!("{target_name}.{}.tmp", uuid::Uuid::new_v4()));
+        let mut tmp_guard = crate::path_safety::TempFileGuard::new(tmp_out.clone());
         let final_out = target_dir.join(target_name);
         {
             let mut out = std::fs::File::create(&tmp_out)?;
@@ -99,7 +100,6 @@ fn extract_ffmpeg_binaries_from_zip(zip_path: &Path, target_dir: &Path) -> Resul
                 written += n as u64;
                 if written > 260 * 1024 * 1024 {
                     drop(out);
-                    let _ = std::fs::remove_file(&tmp_out);
                     return Err(KanalCastError::Media(format!(
                         "Extracted '{target_name}' exceeded safety size limit."
                     )));
@@ -108,10 +108,8 @@ fn extract_ffmpeg_binaries_from_zip(zip_path: &Path, target_dir: &Path) -> Resul
             }
             out.sync_all()?;
         }
-        if final_out.exists() {
-            let _ = std::fs::remove_file(&final_out);
-        }
-        std::fs::rename(&tmp_out, &final_out)?;
+        crate::config::atomic_rename_with_retry(&tmp_out, &final_out)?;
+        tmp_guard.disarm();
 
         if target_name == "ffmpeg.exe" {
             extracted_ffmpeg = Some(final_out);
@@ -150,6 +148,7 @@ where
         let _permit = BackgroundConcurrency::global().acquire_network_io().await;
         let bin_dir = managed_ffmpeg_dir()?;
         let part_zip = bin_dir.join(format!("ffmpeg-essentials-{}.zip.part", uuid::Uuid::new_v4()));
+        let _part_zip_guard = crate::path_safety::TempFileGuard::new(part_zip.clone());
         const MAX_FFMPEG_DOWNLOAD_BYTES: u64 = 300 * 1024 * 1024;
 
         on_progress(FfmpegDownloadProgress {
@@ -241,10 +240,10 @@ where
         let ff_save = ffmpeg_str.clone();
         let fp_save = ffprobe_str.clone();
         tokio::task::spawn_blocking(move || {
-            let mut cfg = AppConfig::load()?;
-            cfg.ffmpeg_bin = ff_save;
-            cfg.ffprobe_bin = fp_save;
-            cfg.save()
+            AppConfig::update(|cfg| {
+                cfg.ffmpeg_bin = ff_save;
+                cfg.ffprobe_bin = fp_save;
+            })
         })
         .await
         .map_err(|e| KanalCastError::Config(format!("Config save join error: {e}")))??;

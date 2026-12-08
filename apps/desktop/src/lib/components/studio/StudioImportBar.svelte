@@ -72,6 +72,11 @@
     onOpenAiSettings,
     onCancelRender,
   }: Props = $props();
+  const RECENT_INITIAL_CAP = 8;
+  let showAllRecent = $state(false);
+  let visibleRecentProjects = $derived(
+    showAllRecent ? recentProjects : recentProjects.slice(0, RECENT_INITIAL_CAP),
+  );
 </script>
 
 <!-- Source Import Bar -->
@@ -194,7 +199,7 @@
     <div class="recent-bar">
       <span class="recent-label">{i18n.t.studio.recentProjectsLabel}</span>
       <div class="recent-list">
-        {#each recentProjects as rp (rp.id)}
+        {#each visibleRecentProjects as rp (rp.id)}
           <div class="recent-pill {project?.id === rp.id ? 'active' : ''}">
             <button
               type="button"
@@ -217,6 +222,17 @@
             </button>
           </div>
         {/each}
+        {#if recentProjects.length > RECENT_INITIAL_CAP}
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={() => (showAllRecent = !showAllRecent)}
+          >
+            {showAllRecent
+              ? i18n.t.chrome.showLessBtn
+              : `${i18n.t.chrome.showMoreBtn} (+${recentProjects.length - RECENT_INITIAL_CAP})`}
+          </button>
+        {/if}
       </div>
     </div>
   {/if}
