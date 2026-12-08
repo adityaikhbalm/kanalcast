@@ -13,8 +13,85 @@ export type JobStatus =
   | 'scheduled_queue'
   | 'publishing'
   | 'published'
+  | 'needs_review'
   | 'failed'
   | 'cancelled';
+
+export type PublishErrorCategory =
+  | 'auth_expired'
+  | 'rate_limited'
+  | 'media_invalid'
+  | 'network_ambiguous'
+  | 'quota_exceeded'
+  | 'permission_denied'
+  | 'unknown';
+
+export type PreflightStatus = 'ready' | 'needs_attention' | 'blocked';
+
+export interface JobAttemptRecord {
+  id: string;
+  job_id: string;
+  profile_id?: string;
+  attempt_no: number;
+  attempted_at: string;
+  http_status: number | null;
+  error_category: PublishErrorCategory | null;
+  message: string;
+  outcome: 'ok' | 'needs_review' | 'failed' | string;
+}
+
+export interface PreflightCheckItem {
+  id: string;
+  status: PreflightStatus;
+  title: string;
+  detail: string;
+  action?: string | null;
+}
+
+export interface PreflightReport {
+  platform: Platform;
+  overall_status: PreflightStatus;
+  checks: PreflightCheckItem[];
+}
+
+export interface AutoQcSpan {
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+}
+
+export interface AutoQcReport {
+  video_path: string;
+  status: PreflightStatus;
+  mean_volume_db: number | null;
+  max_volume_db: number | null;
+  clipping_risk: boolean;
+  too_quiet: boolean;
+  black_segments: AutoQcSpan[];
+  freeze_segments: AutoQcSpan[];
+  issues: string[];
+}
+
+export interface FfmpegDownloadProgress {
+  stage: string;
+  percent: number;
+  downloaded_mb: number;
+  total_mb: number;
+}
+
+export interface StorageCategoryStat {
+  id: string;
+  label: string;
+  path: string;
+  bytes: number;
+  file_count: number;
+  clearable: boolean;
+}
+
+export interface StorageBreakdown {
+  total_bytes: number;
+  categories: StorageCategoryStat[];
+}
 
 export interface AppConfig {
   ffmpeg_bin: string;
@@ -54,6 +131,7 @@ export interface AppConfig {
   vision_subject_mode?: 'auto' | 'human_animal' | 'anime_character' | string;
   vision_model_tier?: 'light' | 'medium' | 'heavy' | string;
   auto_whisper_on_import?: boolean;
+  alert_webhook_url?: string;
 }
 
 export interface PlatformCredentialStatus {
@@ -427,6 +505,7 @@ export interface StudioWorkspaceSnapshot {
   th_attach_video: boolean;
   th_topic_tag: string;
   th_reply_control: string;
+  th_is_made_with_ai?: boolean;
 }
 
 export interface YoutubePayload {
@@ -487,6 +566,7 @@ export interface ThreadsPayload {
   topic_tag: string | null;
   reply_control: string;
   extra_posts?: string[];
+  is_made_with_ai?: boolean;
 }
 
 export type PlatformPayload =
@@ -507,6 +587,7 @@ export interface ScheduleRequest {
 export interface ScheduledJob {
   id: string;
   project_id: string | null;
+  profile_id?: string;
   platform: Platform;
   status: JobStatus;
   scheduled_for: string;
@@ -517,6 +598,8 @@ export interface ScheduledJob {
   remote_post_id: string | null;
   release_url: string | null;
   error_message: string | null;
+  error_category?: PublishErrorCategory | null;
+  idempotency_key?: string | null;
   attempts: number;
   created_at: string;
   updated_at: string;

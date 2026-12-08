@@ -101,6 +101,7 @@ pub fn run() {
             commands::studio::cancel_render_cmd,
             commands::studio::render_vertical_clip_cmd,
             commands::studio::validate_video_cmd,
+            commands::studio::run_video_auto_qc_cmd,
             commands::analytics::schedule_job_cmd,
             commands::analytics::list_jobs_cmd,
             commands::analytics::cancel_job_cmd,
@@ -112,9 +113,18 @@ pub fn run() {
             commands::analytics::get_algorithm_report_cmd,
             commands::analytics::fetch_trend_radar_cmd,
             commands::analytics::analyze_trends_ai_cmd,
+            commands::analytics::list_job_attempts_cmd,
+            commands::analytics::resolve_needs_review_job_cmd,
+            commands::analytics::export_publishing_logs_cmd,
+            commands::analytics::run_preflight_cmd,
             commands::system::list_templates_cmd,
             commands::system::save_template_cmd,
             commands::system::delete_template_cmd,
+            commands::system::download_ffmpeg_cmd,
+            commands::system::get_storage_breakdown_cmd,
+            commands::system::clear_storage_category_cmd,
+            commands::system::export_workspace_backup_cmd,
+            commands::system::import_workspace_backup_cmd,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

@@ -1,4 +1,5 @@
 mod filters;
+mod qc;
 mod render;
 mod validation;
 
@@ -7,6 +8,7 @@ pub use filters::{
     build_vertical_filter, build_vertical_filter_advanced, extract_silence_spans_from_rms,
     extract_top_audio_peaks, parse_silencedetect_log,
 };
+pub use qc::parse_auto_qc_stderr;
 pub use validation::{validate_for_platform, validate_for_platform_with_short};
 
 use filters::{parse_fraction, tail_lines};

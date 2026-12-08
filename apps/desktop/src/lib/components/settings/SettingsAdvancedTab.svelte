@@ -4,7 +4,12 @@
   import { i18n, type Locale } from '../../i18n/index.svelte';
   import { GH_SECRET_COMMANDS, SECRET_OPTIONS } from '../../settingsConfig';
   import { theme, type ThemeMode } from '../../theme.svelte';
-  import type { AppConfig, SystemStatus } from '../../types';
+  import type {
+    AppConfig,
+    FfmpegDownloadProgress,
+    StorageBreakdown,
+    SystemStatus,
+  } from '../../types';
 
   interface Props {
     status: SystemStatus | null;
@@ -24,8 +29,20 @@
     vaultKeySaved: boolean;
     vaultCanRevealSaved: boolean;
     copiedGh: boolean;
+    installingFfmpeg: boolean;
+    ffmpegProgress: FfmpegDownloadProgress | null;
+    storageBreakdown: StorageBreakdown | null;
+    clearingStorageId: string | null;
+    confirmClearStorageId: string | null;
+    backupPassphrase: string;
+    backingUp: boolean;
+    restoringBackup: boolean;
     onChangeLanguage: (next: Locale) => Promise<void>;
     onBrowseBinary: (field: 'ffmpeg_bin' | 'ffprobe_bin') => Promise<void> | void;
+    onInstallFfmpeg: () => Promise<void> | void;
+    onClearStorageCategory: (categoryId: string) => Promise<void> | void;
+    onExportBackup: () => Promise<void> | void;
+    onImportBackup: () => Promise<void> | void;
     onDiscoverMetaIds: () => Promise<void> | void;
     onInlineSecretChange: (key: string, value: string) => void;
     onSaveSecret: (key: string, value: string) => Promise<void> | void;
@@ -53,8 +70,20 @@
     vaultKeySaved,
     vaultCanRevealSaved,
     copiedGh,
+    installingFfmpeg,
+    ffmpegProgress,
+    storageBreakdown,
+    clearingStorageId,
+    confirmClearStorageId,
+    backupPassphrase = $bindable(),
+    backingUp,
+    restoringBackup,
     onChangeLanguage,
     onBrowseBinary,
+    onInstallFfmpeg,
+    onClearStorageCategory,
+    onExportBackup,
+    onImportBackup,
     onDiscoverMetaIds,
     onInlineSecretChange,
     onSaveSecret,
@@ -74,6 +103,13 @@
 
   function countSavedSecrets(keys: string[]): number {
     return keys.filter((k) => savedSecretSet.has(k)).length;
+  }
+
+  function formatBytes(bytes: number): string {
+    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+    return `${bytes} B`;
   }
 </script>
 
@@ -133,6 +169,31 @@
       {#if status?.ffmpeg_version}
         <p class="ffmpeg-ver-line mono">{status.ffmpeg_version}</p>
       {/if}
+      <div class="ffmpeg-install-bar mt-12">
+        <button
+          type="button"
+          class="btn btn-sm btn-primary"
+          disabled={installingFfmpeg}
+          onclick={() => void onInstallFfmpeg()}
+        >
+          <Icon name="save" size={14} />
+          <span>
+            {installingFfmpeg
+              ? i18n.t.settings.ffmpegInstallingBtn
+              : i18n.t.settings.ffmpegInstallBtn}
+          </span>
+        </button>
+        {#if installingFfmpeg && ffmpegProgress}
+          <div class="ff-prog-wrap">
+            <div class="ff-prog-track">
+              <div class="ff-prog-fill" style={`width: ${ffmpegProgress.percent}%`}></div>
+            </div>
+            <span class="mono ff-prog-txt">
+              {ffmpegProgress.stage} ({ffmpegProgress.percent}%)
+            </span>
+          </div>
+        {/if}
+      </div>
       <div class="form mt-12">
         <div>
           <label class="field-label" for="cfg-ff">{i18n.t.settings.ffmpegPathLabel}</label>
@@ -199,6 +260,49 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head-row">
+        <div>
+          <h2 class="section-title">{i18n.t.settings.storageHeading}</h2>
+          <p class="sub-note">{i18n.t.settings.storageDesc}</p>
+        </div>
+        {#if storageBreakdown}
+          <span class="tag tag-neutral mono">
+            {i18n.t.settings.storageTotalLabel}: {formatBytes(storageBreakdown.total_bytes)}
+          </span>
+        {/if}
+      </div>
+
+      {#if storageBreakdown}
+        <div class="storage-list">
+          {#each storageBreakdown.categories as cat (cat.id)}
+            <div class="storage-row">
+              <div class="storage-meta">
+                <strong>{cat.label}</strong>
+                <span class="mono storage-size">
+                  {formatBytes(cat.bytes)} · {cat.file_count} files
+                </span>
+              </div>
+              {#if cat.clearable}
+                <button
+                  type="button"
+                  class="btn btn-sm {confirmClearStorageId === cat.id ? 'btn-danger' : ''}"
+                  disabled={clearingStorageId === cat.id || cat.bytes === 0}
+                  onclick={() => void onClearStorageCategory(cat.id)}
+                >
+                  {confirmClearStorageId === cat.id
+                    ? i18n.t.settings.storageConfirmClearBtn
+                    : i18n.t.settings.storageClearBtn}
+                </button>
+              {:else}
+                <span class="tag tag-neutral">{i18n.t.settings.storageProtectedBadge}</span>
+              {/if}
+            </div>
+          {/each}
+        </div>
+      {/if}
     </section>
   </div>
 
@@ -335,6 +439,61 @@
           <pre class="code mono">{GH_SECRET_COMMANDS}</pre>
         </div>
       </details>
+    </section>
+
+    <section class="panel">
+      <h2 class="section-title">{i18n.t.settings.alertWebhookHeading}</h2>
+      <p class="sub-note">{i18n.t.settings.alertWebhookDesc}</p>
+      <div class="form mt-12">
+        <div>
+          <label class="field-label" for="cfg-webhook">{i18n.t.settings.alertWebhookLabel}</label>
+          <input
+            id="cfg-webhook"
+            class="input mono"
+            type="url"
+            placeholder={i18n.t.settings.alertWebhookPlaceholder}
+            bind:value={draft.alert_webhook_url}
+          />
+        </div>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2 class="section-title">{i18n.t.settings.backupHeading}</h2>
+      <p class="sub-note">{i18n.t.settings.backupDesc}</p>
+      <div class="form mt-12">
+        <div>
+          <label class="field-label" for="bkp-pass">{i18n.t.settings.backupPassphraseLabel}</label>
+          <input
+            id="bkp-pass"
+            class="input"
+            type="password"
+            autocomplete="new-password"
+            placeholder={i18n.t.settings.backupPassphrasePlaceholder}
+            bind:value={backupPassphrase}
+          />
+        </div>
+        <div class="backup-actions">
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            disabled={backingUp || restoringBackup}
+            onclick={() => void onExportBackup()}
+          >
+            <Icon name="save" size={14} />
+            <span>{i18n.t.settings.backupExportBtn}</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={backingUp || restoringBackup}
+            onclick={() => void onImportBackup()}
+          >
+            <Icon name="folder" size={14} />
+            <span>{i18n.t.settings.backupImportBtn}</span>
+          </button>
+        </div>
+      </div>
     </section>
   </div>
 </div>
@@ -487,6 +646,73 @@
     font-size: 11.5px;
     color: var(--text-muted);
     word-break: break-word;
+  }
+
+  .ffmpeg-install-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    align-items: flex-start;
+  }
+
+  .ff-prog-wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .ff-prog-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bg-inset);
+    overflow: hidden;
+  }
+
+  .ff-prog-fill {
+    height: 100%;
+    background: var(--accent);
+    transition: width 150ms ease;
+  }
+
+  .ff-prog-txt {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .storage-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .storage-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+
+  .storage-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-size: 12.5px;
+  }
+
+  .storage-size {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .backup-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
   }
 
   @media (max-width: 1120px) {

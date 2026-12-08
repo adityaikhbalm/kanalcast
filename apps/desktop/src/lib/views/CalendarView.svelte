@@ -1,25 +1,40 @@
 <script lang="ts">
-  import { api, isTauriRuntime, openExternalUrl } from '../api';
+  import { api, isTauriRuntime, openExternalUrl, saveLogExportDialog } from '../api';
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
   import { i18n } from '../i18n/index.svelte';
-  import type { JobStatus, QueueRunSummary, ScheduledJob } from '../types';
+  import type {
+    JobAttemptRecord,
+    JobStatus,
+    PublishErrorCategory,
+    QueueRunSummary,
+    ScheduledJob,
+  } from '../types';
 
   interface Props {
     jobs: ScheduledJob[];
     onRefresh: () => Promise<void>;
     onOpenStudio: () => void;
     onScheduleDate?: (dateKey: string) => void;
+    onOpenSettings?: (subTab: 'accounts' | 'advanced') => void;
   }
 
-  let { jobs, onRefresh, onOpenStudio, onScheduleDate }: Props = $props();
+  let { jobs, onRefresh, onOpenStudio, onScheduleDate, onOpenSettings }: Props = $props();
 
   let viewMode = $state<'list' | 'week' | 'calendar'>('list');
   let filterPlatform = $state<string>('all');
-  let filterStatus = $state<'all' | 'scheduled' | 'published' | 'failed'>('all');
+  let filterStatus = $state<'all' | 'scheduled' | 'published' | 'needs_review' | 'failed'>('all');
   let selectedDateKey = $state<string | null>(null);
   let currentMonthDate = $state.raw(new Date(new Date().getFullYear(), new Date().getMonth(), 1));
   let currentWeekStart = $state.raw(startOfIsoWeek(new Date()));
+  let draggedJobId = $state<string | null>(null);
+  let dropTargetDay = $state<string | null>(null);
+  let exportingLogs = $state(false);
+  let inspectedJob = $state<ScheduledJob | null>(null);
+  let inspectedAttempts = $state<JobAttemptRecord[]>([]);
+  let loadingAttempts = $state(false);
+  let resolveUrlInput = $state('');
+  let resolvingJob = $state(false);
 
   function startOfIsoWeek(base: Date): Date {
     const d = new Date(base.getFullYear(), base.getMonth(), base.getDate());
@@ -71,6 +86,8 @@
         }
       } else if (filterStatus === 'published' && j.status !== 'published') {
         return false;
+      } else if (filterStatus === 'needs_review' && j.status !== 'needs_review') {
+        return false;
       } else if (filterStatus === 'failed' && j.status !== 'failed') {
         return false;
       }
@@ -95,6 +112,7 @@
   let statsAndCounts = $derived.by(() => {
     let scheduled = 0;
     let published = 0;
+    let needsReview = 0;
     let failed = 0;
     const byPlatform: Record<string, number> = {
       all: jobs.length,
@@ -114,6 +132,8 @@
         scheduled++;
       } else if (j.status === 'published') {
         published++;
+      } else if (j.status === 'needs_review') {
+        needsReview++;
       } else if (j.status === 'failed') {
         failed++;
       }
@@ -123,10 +143,193 @@
       byPlatform[j.platform] = (byPlatform[j.platform] ?? 0) + 1;
     }
     return {
-      stats: { total: jobs.length, scheduled, published, failed },
+      stats: { total: jobs.length, scheduled, published, needsReview, failed },
       byPlatform,
     };
   });
+
+  // Detect active scheduled slots on the same platform within 120 minutes of each other.
+  let conflictJobIds = $derived.by(() => {
+    const conflicts = new Set<string>();
+    const active = jobs.filter(
+      (j) =>
+        j.status === 'scheduled_native' ||
+        j.status === 'scheduled_queue' ||
+        j.status === 'publishing',
+    );
+    const TWO_HOURS_MS = 120 * 60 * 1000;
+    for (let i = 0; i < active.length; i++) {
+      const a = active[i];
+      const ta = new Date(a.scheduled_for).getTime();
+      if (!Number.isFinite(ta)) continue;
+      for (let k = i + 1; k < active.length; k++) {
+        const b = active[k];
+        if (a.platform !== b.platform) continue;
+        const tb = new Date(b.scheduled_for).getTime();
+        if (!Number.isFinite(tb)) continue;
+        if (Math.abs(ta - tb) < TWO_HOURS_MS) {
+          conflicts.add(a.id);
+          conflicts.add(b.id);
+        }
+      }
+    }
+    return conflicts;
+  });
+
+  function isJobDraggable(job: ScheduledJob): boolean {
+    return job.status === 'scheduled_queue' || job.status === 'failed';
+  }
+
+  function projectColorHue(projectId: string): number {
+    let hash = 0;
+    for (let i = 0; i < projectId.length; i++) {
+      hash = (hash * 31 + projectId.charCodeAt(i)) % 360;
+    }
+    return Math.abs(hash);
+  }
+
+  function handleJobDragStart(e: DragEvent, job: ScheduledJob) {
+    if (!isJobDraggable(job)) {
+      e.preventDefault();
+      return;
+    }
+    draggedJobId = job.id;
+    e.dataTransfer?.setData('text/plain', job.id);
+    if (e.dataTransfer) e.dataTransfer.effectAllowed = 'move';
+  }
+
+  function handleDayDragOver(e: DragEvent, dayKey: string) {
+    if (!draggedJobId) return;
+    e.preventDefault();
+    dropTargetDay = dayKey;
+  }
+
+  async function handleDayDrop(e: DragEvent, targetDayKey: string) {
+    e.preventDefault();
+    const id = draggedJobId || e.dataTransfer?.getData('text/plain') || null;
+    draggedJobId = null;
+    dropTargetDay = null;
+    if (!id) return;
+    if (targetDayKey < todayKey) {
+      toast = { kind: 'err', text: i18n.t.calendar.dragPastBlocked };
+      return;
+    }
+    const job = jobs.find((j) => j.id === id);
+    if (!job || !isJobDraggable(job)) return;
+    if (localDateKey(job.scheduled_for) === targetDayKey) return;
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const orig = new Date(job.scheduled_for);
+    const [yr, mo, da] = targetDayKey.split('-').map(Number);
+    const moved = new Date(yr, mo - 1, da, orig.getHours(), orig.getMinutes(), 0, 0);
+    try {
+      await api.rescheduleJob(job.id, moved.toISOString());
+      await onRefresh();
+      toast = { kind: 'ok', text: i18n.t.calendar.rescheduleSuccess };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    }
+  }
+
+  async function handleExportLogs(format: 'json' | 'csv') {
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const dest = await saveLogExportDialog(format);
+    if (!dest) return;
+    exportingLogs = true;
+    try {
+      await api.exportPublishingLogs(dest, format);
+      toast = { kind: 'ok', text: `${i18n.t.calendar.exportLogsSuccess} ${dest}` };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      exportingLogs = false;
+    }
+  }
+
+  async function openInspectModal(job: ScheduledJob) {
+    inspectedJob = job;
+    resolveUrlInput = job.release_url ?? '';
+    inspectedAttempts = [];
+    if (!isTauriRuntime()) return;
+    loadingAttempts = true;
+    try {
+      inspectedAttempts = await api.listJobAttempts(job.id);
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      loadingAttempts = false;
+    }
+  }
+
+  async function handleResolveNeedsReview(markPublished: boolean) {
+    if (!inspectedJob) return;
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    resolvingJob = true;
+    try {
+      const updated = await api.resolveNeedsReviewJob(
+        inspectedJob.id,
+        markPublished,
+        markPublished ? resolveUrlInput.trim() || null : null,
+      );
+      inspectedJob = updated;
+      inspectedAttempts = await api.listJobAttempts(updated.id);
+      await onRefresh();
+      toast = {
+        kind: 'ok',
+        text: markPublished
+          ? i18n.t.calendar.resolvedPublishedMsg
+          : i18n.t.calendar.resolvedUnlockedMsg,
+      };
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      resolvingJob = false;
+    }
+  }
+
+  function remediationHintFor(cat: PublishErrorCategory | null | undefined): string {
+    if (cat === 'auth_expired') {
+      return i18n.locale === 'en'
+        ? 'Reconnect OAuth token in Settings -> Accounts.'
+        : 'Sambungkan ulang token OAuth di Pengaturan -> Akun & OAuth.';
+    }
+    if (cat === 'rate_limited') {
+      return i18n.locale === 'en'
+        ? 'Spread scheduled slots further apart and wait before retrying.'
+        : 'Beri jarak waktu lebih longgar antar jadwal lalu ulangi nanti.';
+    }
+    if (cat === 'media_invalid') {
+      return i18n.locale === 'en'
+        ? 'Verify video codec (H.264), duration, aspect ratio, or file path.'
+        : 'Periksa codec video (H.264), durasi, rasio layar, atau keberadaan file.';
+    }
+    if (cat === 'network_ambiguous') {
+      return i18n.locale === 'en'
+        ? 'Check the platform first to verify whether the post went live before retrying.'
+        : 'Cek platform tujuan terlebih dahulu apakah post sudah tayang sebelum retry.';
+    }
+    if (cat === 'quota_exceeded') {
+      return i18n.locale === 'en'
+        ? 'Rolling 24h API quota reached; reschedule to the next window.'
+        : 'Kuota API 24 jam tercapai; pindahkan jadwal ke jendela waktu berikutnya.';
+    }
+    if (cat === 'permission_denied') {
+      return i18n.locale === 'en'
+        ? 'Check platform API permissions, privacy lock, or app audit status.'
+        : 'Periksa izin API platform, kunci privasi, atau status audit aplikasi.';
+    }
+    return i18n.locale === 'en'
+      ? 'Inspect the attempt log details below and retry when ready.'
+      : 'Periksa detail riwayat percobaan di bawah lalu ulangi jika siap.';
+  }
 
   let stats = $derived(statsAndCounts.stats);
 
@@ -329,7 +532,7 @@
   function statusClass(st: JobStatus): string {
     if (st === 'published') return 'tag-emerald';
     if (st === 'scheduled_native') return 'tag-accent';
-    if (st === 'scheduled_queue' || st === 'publishing') return 'tag-amber';
+    if (st === 'scheduled_queue' || st === 'publishing' || st === 'needs_review') return 'tag-amber';
     if (st === 'failed') return 'tag-danger';
     return 'tag-neutral';
   }
@@ -418,6 +621,23 @@
         </button>
       </div>
 
+      <button
+        type="button"
+        class="btn btn-sm"
+        disabled={exportingLogs}
+        onclick={() => void handleExportLogs('json')}
+      >
+        <span>{i18n.t.calendar.exportJsonBtn}</span>
+      </button>
+      <button
+        type="button"
+        class="btn btn-sm"
+        disabled={exportingLogs}
+        onclick={() => void handleExportLogs('csv')}
+      >
+        <span>{i18n.t.calendar.exportCsvBtn}</span>
+      </button>
+
       <button type="button" class="btn btn-primary" onclick={runNow} disabled={running}>
         <Icon name="send" size={14} />
         <span>{running ? i18n.t.calendar.runningBtn : i18n.t.calendar.runDueBtn}</span>
@@ -437,6 +657,10 @@
     <div class="panel summary-item">
       <span class="sum-label">{i18n.t.calendar.summaryPublished}</span>
       <strong class="sum-val num emerald">{stats.published}</strong>
+    </div>
+    <div class="panel summary-item">
+      <span class="sum-label">{i18n.t.calendar.summaryNeedsReview}</span>
+      <strong class="sum-val num amber">{stats.needsReview}</strong>
     </div>
     <div class="panel summary-item">
       <span class="sum-label">{i18n.t.calendar.summaryFailed}</span>
@@ -488,11 +712,19 @@
         </div>
         <h2 class="section-title month-title">{weekRangeTitle}</h2>
       </div>
+      <p class="drag-hint">{i18n.t.calendar.dragHint}</p>
 
       <div class="week-grid">
         {#each weekDays as day (day.key)}
           <div
-            class="week-col {day.isToday ? 'today' : ''} {selectedDateKey === day.key ? 'selected' : ''}"
+            class="week-col {day.isToday ? 'today' : ''} {selectedDateKey === day.key ? 'selected' : ''} {dropTargetDay === day.key ? 'drop-hover' : ''}"
+            ondragover={(e) => handleDayDragOver(e, day.key)}
+            ondragleave={() => {
+              if (dropTargetDay === day.key) dropTargetDay = null;
+            }}
+            ondrop={(e) => void handleDayDrop(e, day.key)}
+            role="region"
+            aria-label={day.label}
           >
             <button
               type="button"
@@ -510,12 +742,21 @@
               {#each day.jobs as wj (wj.id)}
                 <button
                   type="button"
-                  class="week-job-chip {statusClass(wj.status)}"
+                  draggable={isJobDraggable(wj)}
+                  ondragstart={(e) => handleJobDragStart(e, wj)}
+                  ondragend={() => {
+                    draggedJobId = null;
+                    dropTargetDay = null;
+                  }}
+                  class="week-job-chip {statusClass(wj.status)} {isJobDraggable(wj) ? 'draggable-chip' : ''}"
                   onclick={() => (selectedDateKey = day.key)}
                   title={jobTitle(wj)}
                 >
                   <span class="week-job-plat">{jobShortPlatform(wj)}</span>
                   <span class="week-job-title">{jobTitle(wj)}</span>
+                  {#if conflictJobIds.has(wj.id)}
+                    <span class="conflict-dot" title={i18n.t.calendar.conflictWarningTitle}>!</span>
+                  {/if}
                 </button>
               {/each}
             </div>
@@ -571,13 +812,27 @@
 
       <div class="month-grid">
         {#each calendarCells as cell (cell.key)}
-          <button
-            type="button"
+          <div
             class="day-cell {cell.inMonth ? '' : 'out-month'} {cell.isToday
               ? 'today'
-              : ''} {selectedDateKey === cell.key ? 'selected' : ''}"
+              : ''} {selectedDateKey === cell.key ? 'selected' : ''} {dropTargetDay === cell.key
+              ? 'drop-hover'
+              : ''}"
+            role="button"
+            tabindex="0"
             aria-pressed={selectedDateKey === cell.key}
             onclick={() => (selectedDateKey = selectedDateKey === cell.key ? null : cell.key)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectedDateKey = selectedDateKey === cell.key ? null : cell.key;
+              }
+            }}
+            ondragover={(e) => handleDayDragOver(e, cell.key)}
+            ondragleave={() => {
+              if (dropTargetDay === cell.key) dropTargetDay = null;
+            }}
+            ondrop={(e) => void handleDayDrop(e, cell.key)}
           >
             <div class="day-top">
               <span class="day-num mono">{cell.day}</span>
@@ -587,12 +842,21 @@
             </div>
             <div class="day-pills">
               {#each cell.jobs.slice(0, 3) as cj}
-                <span class="day-pill {statusClass(cj.status)}">
+                <span
+                  class="day-pill {statusClass(cj.status)} {isJobDraggable(cj) ? 'draggable-chip' : ''}"
+                  draggable={isJobDraggable(cj)}
+                  role="listitem"
+                  ondragstart={(e) => handleJobDragStart(e, cj)}
+                  ondragend={() => {
+                    draggedJobId = null;
+                    dropTargetDay = null;
+                  }}
+                >
                   {jobShortPlatform(cj)}
                 </span>
               {/each}
             </div>
-          </button>
+          </div>
         {/each}
       </div>
     </section>
@@ -649,6 +913,7 @@
           <option value="all">{i18n.t.calendar.statusAll}</option>
           <option value="scheduled">{i18n.t.calendar.summaryScheduled}</option>
           <option value="published">{i18n.t.calendar.summaryPublished}</option>
+          <option value="needs_review">{i18n.t.calendar.summaryNeedsReview}</option>
           <option value="failed">{i18n.t.calendar.summaryFailed}</option>
         </select>
       </div>
@@ -728,7 +993,26 @@
                   <span class="tag tag-neutral">{jobPlatformLabel(job)}</span>
                 </td>
                 <td>
-                  <div class="title-cell">{jobTitle(job)}</div>
+                  <div class="title-cell">
+                    <span>{jobTitle(job)}</span>
+                    {#if job.project_id}
+                      <span
+                        class="proj-pill mono"
+                        style={`--proj-hue: ${projectColorHue(job.project_id)}`}
+                        title={`${i18n.t.calendar.projectGroupBadgePrefix}: ${job.project_id}`}
+                      >
+                        {job.project_id.slice(0, 6)}
+                      </span>
+                    {/if}
+                    {#if conflictJobIds.has(job.id)}
+                      <span
+                        class="tag tag-amber conflict-badge"
+                        title={i18n.t.calendar.conflictWarningTitle}
+                      >
+                        {i18n.t.calendar.conflictWarningBadge}
+                      </span>
+                    {/if}
+                  </div>
                   {#if job.error_message}
                     <div class="note-txt">{job.error_message}</div>
                   {/if}
@@ -786,6 +1070,16 @@
                         <span>{i18n.t.calendar.rescheduleBtn}</span>
                       </button>
                     {/if}
+                    {#if job.status === 'needs_review' || job.status === 'failed' || job.attempts > 0}
+                      <button
+                        type="button"
+                        class="btn btn-sm {job.status === 'needs_review' ? 'btn-amber' : ''}"
+                        onclick={() => void openInspectModal(job)}
+                      >
+                        <Icon name="shield" size={13} />
+                        <span>{i18n.t.calendar.inspectJobBtn}</span>
+                      </button>
+                    {/if}
                     {#if job.status === 'failed' || job.status === 'publishing'}
                       <button
                         type="button"
@@ -812,7 +1106,7 @@
                           : i18n.t.calendar.cancelBtn}
                       </button>
                     {/if}
-                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native' || job.status === 'publishing'}
+                    {#if job.status === 'failed' || job.status === 'cancelled' || job.status === 'published' || job.status === 'scheduled_native' || job.status === 'publishing' || job.status === 'needs_review'}
                       <button
                         type="button"
                         class="btn btn-sm {confirmingDeleteId === job.id
@@ -836,6 +1130,116 @@
       </div>
     {/if}
   </section>
+
+  {#if inspectedJob}
+    <div class="inspect-backdrop" role="dialog" aria-modal="true" aria-label={i18n.t.calendar.inspectModalTitle}>
+      <div class="inspect-card panel">
+        <div class="inspect-head">
+          <div>
+            <h3 class="section-title">{i18n.t.calendar.inspectModalTitle}</h3>
+            <p class="inspect-sub">
+              {jobPlatformLabel(inspectedJob)} · {jobTitle(inspectedJob)}
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={() => (inspectedJob = null)}
+            aria-label="Close"
+          >
+            <Icon name="close" size={15} />
+          </button>
+        </div>
+
+        {#if inspectedJob.status === 'needs_review'}
+          <div class="banner banner-amber">
+            <div>
+              <strong>{i18n.t.calendar.statusLabels.needs_review}</strong>
+              <p class="inspect-note">{i18n.t.calendar.needsReviewBanner}</p>
+              <div class="resolve-form">
+                <input
+                  class="input mono"
+                  bind:value={resolveUrlInput}
+                  placeholder={i18n.t.calendar.releaseUrlOptionalPlaceholder}
+                />
+                <div class="resolve-btns">
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    disabled={resolvingJob}
+                    onclick={() => void handleResolveNeedsReview(true)}
+                  >
+                    {i18n.t.calendar.markPublishedBtn}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-amber"
+                    disabled={resolvingJob}
+                    onclick={() => void handleResolveNeedsReview(false)}
+                  >
+                    {i18n.t.calendar.unlockRetryBtn}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        {/if}
+
+        {#if inspectedJob.error_category || inspectedJob.error_message}
+          <div class="remediation-box">
+            <div class="remediation-head">
+              <strong>{i18n.t.calendar.remediationLabel}</strong>
+              {#if inspectedJob.error_category}
+                <span class="tag tag-danger mono">{inspectedJob.error_category}</span>
+              {/if}
+            </div>
+            <p class="inspect-note">{remediationHintFor(inspectedJob.error_category)}</p>
+            {#if inspectedJob.error_category === 'auth_expired' && onOpenSettings}
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                onclick={() => {
+                  inspectedJob = null;
+                  onOpenSettings?.('accounts');
+                }}
+              >
+                {i18n.t.calendar.openAccountsSettingsBtn}
+              </button>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="attempts-section">
+          <h4 class="attempts-title">{i18n.t.calendar.attemptsHeading}</h4>
+          {#if loadingAttempts}
+            <p class="inspect-note">...</p>
+          {:else if inspectedAttempts.length === 0}
+            <p class="inspect-note">{i18n.t.calendar.attemptsEmpty}</p>
+          {:else}
+            <div class="attempts-list">
+              {#each inspectedAttempts as att (att.id)}
+                <div class="attempt-row">
+                  <div class="attempt-top mono">
+                    <span>#{att.attempt_no} · {i18n.formatDateTime(att.attempted_at)}</span>
+                    <span
+                      class="tag {att.outcome === 'ok'
+                        ? 'tag-emerald'
+                        : att.outcome === 'needs_review'
+                          ? 'tag-amber'
+                          : 'tag-danger'}"
+                    >
+                      {att.outcome}{att.http_status ? ` (${att.http_status})` : ''}
+                    </span>
+                  </div>
+                  <p class="attempt-msg">{att.message}</p>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {/if}
 
   {#if toast}
     <FloatingToast kind={toast.kind} text={toast.text} onDismiss={() => (toast = null)} />
@@ -887,8 +1291,168 @@
 
   .summary-strip {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 12px;
+  }
+
+  .drag-hint {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .drop-hover {
+    outline: 2px dashed var(--accent);
+    outline-offset: -2px;
+    background: var(--accent-soft) !important;
+  }
+
+  .draggable-chip {
+    cursor: grab;
+  }
+
+  .conflict-dot {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 999px;
+    background: var(--amber);
+    color: #0b0e14;
+    font-size: 10px;
+    font-weight: 800;
+    flex-shrink: 0;
+  }
+
+  .proj-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    margin-left: 6px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    background: hsla(var(--proj-hue, 210), 65%, 52%, 0.16);
+    border: 1px solid hsla(var(--proj-hue, 210), 65%, 52%, 0.42);
+    color: var(--text-secondary);
+  }
+
+  .conflict-badge {
+    margin-left: 6px;
+    font-size: 10.5px;
+  }
+
+  .inspect-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 95;
+    background: rgba(6, 9, 14, 0.72);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+
+  .inspect-card {
+    width: min(640px, 100%);
+    max-height: 88vh;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .inspect-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .inspect-sub {
+    margin: 4px 0 0 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .inspect-note {
+    margin: 5px 0 0 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+    line-height: 1.45;
+  }
+
+  .resolve-form {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .resolve-btns {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .remediation-box {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 11px 12px;
+    border-radius: var(--radius-md);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+  }
+
+  .remediation-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+  }
+
+  .attempts-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .attempts-title {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 700;
+  }
+
+  .attempts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .attempt-row {
+    padding: 9px 11px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-inset);
+    border: 1px solid var(--border);
+  }
+
+  .attempt-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .attempt-msg {
+    margin: 5px 0 0 0;
+    font-size: 12px;
+    color: var(--text-secondary);
+    word-break: break-word;
   }
 
   .summary-item {

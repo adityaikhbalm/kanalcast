@@ -44,8 +44,20 @@ import { onDestroy } from 'svelte';
   }: Props = $props();
 
   let showOverlay = $state(true);
+  let safeZonePreset = $state<'all' | 'shorts' | 'tiktok' | 'reels'>('all');
   let videoEl: HTMLVideoElement | null = $state(null);
   let pendingPlay = false;
+
+  const SAFE_ZONE_BOUNDS: Record<
+    'all' | 'shorts' | 'tiktok' | 'reels',
+    { top: number; bottom: number; right: number }
+  > = {
+    all: { top: 14, bottom: 26, right: 16 },
+    shorts: { top: 12, bottom: 24, right: 15 },
+    tiktok: { top: 13, bottom: 26, right: 16 },
+    reels: { top: 14, bottom: 23, right: 14 },
+  };
+  let activeSafeBounds = $derived(SAFE_ZONE_BOUNDS[safeZonePreset]);
 
   function releaseVideoDecoder() {
     if (!videoEl) return;
@@ -71,6 +83,15 @@ import { onDestroy } from 'svelte';
   export function pause() {
     pendingPlay = false;
     if (videoEl && !videoEl.paused) {
+      videoEl.pause();
+    }
+  }
+
+  export function togglePlay() {
+    if (!videoEl) return;
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+    } else {
       videoEl.pause();
     }
   }
@@ -181,6 +202,27 @@ import { onDestroy } from 'svelte';
       {/if}
 
       {#if showOverlay}
+        <div
+          class="sz-mask sz-top"
+          style={`height: ${activeSafeBounds.top}%;`}
+          aria-hidden="true"
+        ></div>
+        <div
+          class="sz-mask sz-right"
+          style={`width: ${activeSafeBounds.right}%; top: ${activeSafeBounds.top}%; bottom: ${activeSafeBounds.bottom}%;`}
+          aria-hidden="true"
+        ></div>
+        <div
+          class="sz-mask sz-bottom"
+          style={`height: ${activeSafeBounds.bottom}%;`}
+          aria-hidden="true"
+        ></div>
+        <div
+          class="sz-safe-rect"
+          style={`top: ${activeSafeBounds.top}%; bottom: ${activeSafeBounds.bottom}%; right: ${activeSafeBounds.right}%; left: 4%;`}
+          aria-hidden="true"
+        ></div>
+
         <div class="phone-top mono">
           <span>{platformLabel}</span>
           <span>{formatDuration(durationSec)}</span>
@@ -269,6 +311,38 @@ import { onDestroy } from 'svelte';
         <input type="checkbox" bind:checked={showOverlay} />
         <span>{i18n.t.studio.safeZoneToggle}</span>
       </label>
+      {#if showOverlay}
+        <div class="sz-preset-row" role="group" aria-label={i18n.t.studio.safeZonePresetLabel}>
+          <button
+            type="button"
+            class="sz-pill {safeZonePreset === 'all' ? 'active' : ''}"
+            onclick={() => (safeZonePreset = 'all')}
+          >
+            {i18n.t.studio.safeZoneAll}
+          </button>
+          <button
+            type="button"
+            class="sz-pill {safeZonePreset === 'shorts' ? 'active' : ''}"
+            onclick={() => (safeZonePreset = 'shorts')}
+          >
+            {i18n.t.studio.safeZoneShorts}
+          </button>
+          <button
+            type="button"
+            class="sz-pill {safeZonePreset === 'tiktok' ? 'active' : ''}"
+            onclick={() => (safeZonePreset = 'tiktok')}
+          >
+            {i18n.t.studio.safeZoneTiktok}
+          </button>
+          <button
+            type="button"
+            class="sz-pill {safeZonePreset === 'reels' ? 'active' : ''}"
+            onclick={() => (safeZonePreset = 'reels')}
+          >
+            {i18n.t.studio.safeZoneReels}
+          </button>
+        </div>
+      {/if}
       {#if renderedClip && onUseForPublish}
         <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
           <Icon name="send" size={13} />
@@ -414,6 +488,57 @@ import { onDestroy } from 'svelte';
     padding: 3px 6px;
     border-radius: 5px;
     pointer-events: none;
+  }
+
+  .sz-mask {
+    position: absolute;
+    background: rgba(239, 68, 68, 0.22);
+    pointer-events: none;
+  }
+
+  .sz-top {
+    top: 0;
+    left: 0;
+    right: 0;
+  }
+
+  .sz-bottom {
+    bottom: 0;
+    left: 0;
+    right: 0;
+  }
+
+  .sz-right {
+    right: 0;
+  }
+
+  .sz-safe-rect {
+    position: absolute;
+    border: 1px dashed rgba(52, 211, 153, 0.85);
+    border-radius: 4px;
+    pointer-events: none;
+  }
+
+  .sz-preset-row {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .sz-pill {
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+
+  .sz-pill.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--accent-ink);
   }
 
   .phone-hook {

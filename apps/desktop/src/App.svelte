@@ -715,6 +715,7 @@
             onRefresh={refreshAll}
             onOpenStudio={() => selectTab('studio')}
             onScheduleDate={handlePickCalendarDate}
+            onOpenSettings={(sub) => openSettings(sub)}
           />
         {/if}
       {:else if activeTab === 'settings'}
@@ -754,6 +755,7 @@
             trendIdeaSeq={trendIdeaSeq}
             onJobCreated={refreshAll}
             onOpenAiSettings={() => openSettings('ai')}
+            onOpenSettings={(sub) => openSettings(sub)}
           />
         </div>
       {/if}

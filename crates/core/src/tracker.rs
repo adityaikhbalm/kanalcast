@@ -2,6 +2,7 @@ use crate::captions::TimeRemapper;
 use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
 use crate::models::{FaceTrackKeyframe, FaceTrackResult};
+use crate::process_guard::ChildKillGuard;
 use crate::vision::{self, DetectionKind, VisionDetection, VisionSession};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, ErrorKind, Read};
@@ -120,34 +121,36 @@ pub fn analyze_subject_trajectory_with_cancel(
     };
 
     let duration = (end_sec - start_sec).clamp(0.5, 600.0);
-    let mut child = new_command(ffmpeg_bin)
-        .args([
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-ss",
-            &format!("{:.3}", start_sec.max(0.0)),
-            "-t",
-            &format!("{:.3}", duration),
-            "-i",
-        ])
-        .arg(video_path)
-        .args([
-            "-vf",
-            &format!("fps={SAMPLE_FPS},scale={sample_w}:{sample_h}:flags=fast_bilinear"),
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| KanalCastError::Media(format!("FFmpeg face-track sampling failed: {e}")))?;
+    let mut child = ChildKillGuard::new(
+        new_command(ffmpeg_bin)
+            .args([
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-ss",
+                &format!("{:.3}", start_sec.max(0.0)),
+                "-t",
+                &format!("{:.3}", duration),
+                "-i",
+            ])
+            .arg(video_path)
+            .args([
+                "-vf",
+                &format!("fps={SAMPLE_FPS},scale={sample_w}:{sample_h}:flags=fast_bilinear"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| KanalCastError::Media(format!("FFmpeg face-track sampling failed: {e}")))?,
+    );
 
-    let stderr_handle = child.stderr.take().map(|err| {
+    let stderr_handle = child.as_mut().and_then(|c| c.stderr.take()).map(|err| {
         std::thread::spawn(move || {
             let mut ring: VecDeque<String> = VecDeque::with_capacity(32);
             for line in BufReader::new(err).lines().map_while(std::result::Result::ok) {
@@ -159,9 +162,8 @@ pub fn analyze_subject_trajectory_with_cancel(
             ring.into_iter().collect::<Vec<_>>().join("\n")
         })
     });
-    let stdout = child.stdout.take().ok_or_else(|| {
-        let _ = child.kill();
-        let _ = child.wait();
+    let stdout = child.as_mut().and_then(|c| c.stdout.take()).ok_or_else(|| {
+        child.kill_and_wait();
         KanalCastError::Media("FFmpeg face-track stdout pipe was unavailable.".into())
     })?;
 
@@ -189,8 +191,7 @@ pub fn analyze_subject_trajectory_with_cancel(
     loop {
         if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
             drop(reader);
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_and_wait();
             if let Some(h) = stderr_handle {
                 let _ = h.join();
             }
@@ -240,8 +241,7 @@ pub fn analyze_subject_trajectory_with_cancel(
             }
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                child.kill_and_wait();
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }

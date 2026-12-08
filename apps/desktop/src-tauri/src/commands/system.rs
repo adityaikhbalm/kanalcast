@@ -3,13 +3,18 @@ use crate::security::{
     validate_binary_name, validate_local_ipc_path,
 };
 use crate::state::{DbState, ServicesState, SystemStatus};
-use kanalcast_core::config::{url_origin_key, AppConfig, SecretKey, SecretStore};
+use kanalcast_core::config::{
+    export_workspace_backup, import_workspace_backup, url_origin_key, validate_alert_webhook_url,
+    AppConfig, SecretKey, SecretStore,
+};
+use kanalcast_core::ffmpeg_setup::download_and_install_ffmpeg;
 use kanalcast_core::http::{validate_https_redirect_uri, validate_outbound_api_base_url};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
-    ContentTemplate, EncoderCapabilities, PlatformCredentialStatus, VisionStatus, WhisperStatus,
-    WordTimestamp,
+    ContentTemplate, EncoderCapabilities, PlatformCredentialStatus, StorageBreakdown,
+    VisionStatus, WhisperStatus, WordTimestamp,
 };
+use kanalcast_core::storage_stats::{clear_storage_category, inspect_storage_breakdown};
 use kanalcast_core::vision::{
     delete_vision_model, download_vision_pack, inspect_vision_status, normalize_model_tier,
     normalize_subject_mode,
@@ -86,6 +91,9 @@ pub async fn save_app_config(
     }
     if !config.oauth_https_redirect_uri.trim().is_empty() {
         validate_https_redirect_uri(&config.oauth_https_redirect_uri).map_err(map_err)?;
+    }
+    if !config.alert_webhook_url.trim().is_empty() {
+        validate_alert_webhook_url(&config.alert_webhook_url).map_err(map_err)?;
     }
     let svc = services.0.clone();
     tokio::task::spawn_blocking(move || {
@@ -415,4 +423,74 @@ pub async fn delete_template_cmd(
     tokio::task::spawn_blocking(move || db.delete_template(&template_id).map_err(map_err))
         .await
         .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn download_ffmpeg_cmd(
+    app: tauri::AppHandle,
+    services: tauri::State<'_, ServicesState>,
+) -> Result<SystemStatus, String> {
+    download_and_install_ffmpeg(|progress| {
+        let _ = app.emit("ffmpeg-download-progress", progress);
+    })
+    .await
+    .map_err(map_err)?;
+
+    let svc = services.0.clone();
+    tokio::task::spawn_blocking(move || {
+        svc.load_system_telemetry(env!("CARGO_PKG_VERSION"))
+            .map(SystemStatus::from)
+            .map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn get_storage_breakdown_cmd() -> Result<StorageBreakdown, String> {
+    tokio::task::spawn_blocking(|| inspect_storage_breakdown().map_err(map_err))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn clear_storage_category_cmd(category_id: String) -> Result<StorageBreakdown, String> {
+    tokio::task::spawn_blocking(move || clear_storage_category(&category_id).map_err(map_err))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn export_workspace_backup_cmd(
+    db_state: tauri::State<'_, DbState>,
+    output_path: String,
+    passphrase: Option<String>,
+) -> Result<Vec<String>, String> {
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(output_path.trim());
+        reject_unsafe_ipc_path(p, "workspace backup", true)?;
+        if is_inside_data_dir(p) {
+            return Err("Refusing to write backup inside KanalCast config directory.".into());
+        }
+        validate_allowed_extension(p, &["zip", "kcbkp"], "workspace backup")?;
+        export_workspace_backup(&db, p, passphrase.as_deref()).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn import_workspace_backup_cmd(
+    input_path: String,
+    passphrase: Option<String>,
+) -> Result<Vec<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(input_path.trim());
+        validate_local_ipc_path(p, "workspace backup", true)?;
+        validate_allowed_extension(p, &["zip", "kcbkp"], "workspace backup")?;
+        import_workspace_backup(p, passphrase.as_deref()).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)?
 }

@@ -263,6 +263,9 @@ impl ThreadsClient {
         if !opts.reply_control.is_empty() {
             params.push(("reply_control".into(), opts.reply_control.clone()));
         }
+        if opts.is_made_with_ai {
+            params.push(("is_made_with_ai".into(), "true".to_string()));
+        }
 
         // Step 1: Create Threads media container
         let create_resp: serde_json::Value = self

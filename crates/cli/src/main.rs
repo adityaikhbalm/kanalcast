@@ -814,6 +814,7 @@ async fn main() -> Result<()> {
                         topic_tag,
                         reply_control,
                         extra_posts,
+                        is_made_with_ai: false,
                     })
                 }
             };

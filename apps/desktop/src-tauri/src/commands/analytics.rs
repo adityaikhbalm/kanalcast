@@ -1,17 +1,22 @@
-use crate::security::{map_err, validate_local_ipc_path};
+use crate::security::{
+    is_inside_data_dir, map_err, reject_unsafe_ipc_path, validate_allowed_extension,
+    validate_local_ipc_path,
+};
 use crate::state::{DbState, ServicesState};
 use chrono::{DateTime, Utc};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::domain::{Draft, ScheduleJobRequest};
+use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
-    AlgorithmReport, JobStatus, PlatformPayload, ScheduledJob, TrendRadarReport,
-    YoutubeTrendingPulse, YoutubeTrendingSample,
+    AlgorithmReport, JobAttemptRecord, JobStatus, PlatformPayload, PreflightReport, ScheduledJob,
+    TrendRadarReport, YoutubeTrendingPulse, YoutubeTrendingSample,
 };
+use kanalcast_core::preflight::run_publishing_preflight;
 use std::path::Path;
 use kanalcast_core::scheduler::{
-    reschedule_job, retry_job, run_due_queue, schedule_job, sync_all_analytics,
-    sync_queue_with_r2, validate_r2_media_key, AnalyticsSyncSummary, QueueRunSummary,
-    ScheduleRequest,
+    reschedule_job, resolve_needs_review_job, retry_job, run_due_queue, schedule_job,
+    sync_all_analytics, sync_queue_with_r2, validate_r2_media_key, AnalyticsSyncSummary,
+    QueueRunSummary, ScheduleRequest,
 };
 use kanalcast_core::storage::R2Client;
 use kanalcast_core::trends::{analyze_trends_with_ai, fetch_trend_radar};
@@ -272,4 +277,102 @@ pub async fn get_algorithm_report_cmd(
     tokio::task::spawn_blocking(move || svc.build_algorithm_report().map_err(map_err))
         .await
         .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn list_job_attempts_cmd(
+    db_state: tauri::State<'_, DbState>,
+    job_id: String,
+) -> Result<Vec<JobAttemptRecord>, String> {
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || db.list_job_attempts(&job_id).map_err(map_err))
+        .await
+        .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn resolve_needs_review_job_cmd(
+    db_state: tauri::State<'_, DbState>,
+    job_id: String,
+    mark_published: bool,
+    release_url: Option<String>,
+) -> Result<ScheduledJob, String> {
+    let cfg = tokio::task::spawn_blocking(AppConfig::load)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
+    resolve_needs_review_job(&db_state.0, &cfg, &job_id, mark_published, release_url)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+pub async fn export_publishing_logs_cmd(
+    db_state: tauri::State<'_, DbState>,
+    output_path: String,
+    format: String,
+) -> Result<String, String> {
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(output_path.trim());
+        reject_unsafe_ipc_path(p, "publishing log export", true)?;
+        if is_inside_data_dir(p) {
+            return Err("Refusing to write export inside KanalCast config directory.".into());
+        }
+        let fmt = format.trim().to_ascii_lowercase();
+        let body = match fmt.as_str() {
+            "csv" => {
+                validate_allowed_extension(p, &["csv"], "publishing log export")?;
+                db.export_publishing_logs_csv().map_err(map_err)?
+            }
+            "json" => {
+                validate_allowed_extension(p, &["json"], "publishing log export")?;
+                db.export_publishing_logs_json().map_err(map_err)?
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported export format '{other}'. Expected 'json' or 'csv'."
+                ));
+            }
+        };
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).map_err(map_err)?;
+        }
+        std::fs::write(p, body).map_err(map_err)?;
+        Ok(output_path)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn run_preflight_cmd(
+    db_state: tauri::State<'_, DbState>,
+    request: ScheduleRequest,
+    srt_content: Option<String>,
+) -> Result<PreflightReport, String> {
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let vpath_trim = request.local_video_path.trim();
+        let probe = if !vpath_trim.is_empty() {
+            let vp = Path::new(vpath_trim);
+            if validate_local_ipc_path(vp, "preflight video", true).is_ok() && vp.is_file() {
+                MediaEngine::from_config(&cfg).probe(vp).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(run_publishing_preflight(
+            &request,
+            &cfg,
+            &db,
+            srt_content.as_deref(),
+            probe.as_ref(),
+        ))
+    })
+    .await
+    .map_err(map_err)?
 }

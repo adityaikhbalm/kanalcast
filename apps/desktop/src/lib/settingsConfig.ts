@@ -168,6 +168,7 @@ export const SETTINGS_TAB_FIELD_GROUPS: Record<SettingsSubTab, (keyof AppConfig)
     'tiktok_open_id',
     'r2_account_id',
     'r2_bucket',
+    'alert_webhook_url',
   ],
 };
 
@@ -224,6 +225,7 @@ export function normalizeConfig(cfg: AppConfig): AppConfig {
     vision_subject_mode: cfg.vision_subject_mode || 'auto',
     vision_model_tier: cfg.vision_model_tier || 'light',
     auto_whisper_on_import: cfg.auto_whisper_on_import ?? true,
+    alert_webhook_url: cfg.alert_webhook_url ?? '',
   };
 }
 

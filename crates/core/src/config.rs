@@ -117,6 +117,9 @@ pub struct AppConfig {
     /// When true, importing a video in Studio automatically runs Whisper if no .SRT exists yet.
     #[serde(default = "default_auto_whisper_on_import")]
     pub auto_whisper_on_import: bool,
+    /// Optional SSRF-safe webhook URL (Discord, Slack, or Telegram Bot API) alerted when a scheduled publish fails or needs review.
+    #[serde(default)]
+    pub alert_webhook_url: String,
 }
 
 impl Default for AppConfig {
@@ -159,24 +162,243 @@ impl Default for AppConfig {
             vision_subject_mode: default_vision_subject_mode(),
             vision_model_tier: default_vision_model_tier(),
             auto_whisper_on_import: default_auto_whisper_on_import(),
+            alert_webhook_url: String::new(),
         }
     }
 }
 
 fn detect_default_binary(name: &str) -> String {
+    let exe_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
     if let Ok(path_var) = std::env::var("PATH") {
-        let exe_name = if cfg!(windows) {
-            format!("{name}.exe")
-        } else {
-            name.to_string()
-        };
         for dir in std::env::split_paths(&path_var) {
             if dir.join(&exe_name).is_file() {
                 return name.to_string();
             }
         }
     }
+    if let Ok(dir) = data_dir() {
+        let managed = dir.join("bin").join(&exe_name);
+        if managed.is_file() {
+            return managed.to_string_lossy().into_owned();
+        }
+    }
     name.to_string()
+}
+
+/// Validates optional publish-failure alert webhook URL against an explicit allowlist of
+/// Discord, Slack, and Telegram HTTPS endpoints (anti-SSRF).
+pub fn validate_alert_webhook_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    const ALLOWED_WEBHOOK_HOSTS: &[&str] = &[
+        "discord.com",
+        "discordapp.com",
+        "hooks.slack.com",
+        "api.telegram.org",
+    ];
+    let parsed = crate::http::validate_https_url_hosts(
+        trimmed,
+        ALLOWED_WEBHOOK_HOSTS,
+        "alert webhook URL",
+    )?;
+    Ok(parsed.to_string())
+}
+
+const BACKUP_MAGIC: &[u8; 6] = b"KCBKP1";
+const BACKUP_KDF_ROUNDS: u32 = 50_000;
+
+fn derive_backup_key(passphrase: &str, salt: &[u8; 16]) -> [u8; 32] {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+    // PBKDF2-HMAC-SHA256 single 32-byte block (RFC 2898) using existing hmac + sha2 crates.
+    let mut mac = <HmacSha256 as Mac>::new_from_slice(passphrase.as_bytes())
+        .expect("HMAC accepts any key length");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u: [u8; 32] = mac.finalize().into_bytes().into();
+    let mut out = u;
+    for _ in 1..BACKUP_KDF_ROUNDS {
+        let mut step = <HmacSha256 as Mac>::new_from_slice(passphrase.as_bytes())
+            .expect("HMAC accepts any key length");
+        step.update(&u);
+        u = step.finalize().into_bytes().into();
+        for i in 0..32 {
+            out[i] ^= u[i];
+        }
+    }
+    out
+}
+
+/// Exports `config.toml` and `kanalcast.db` (NEVER secrets or OAuth tokens) into a portable
+/// `.zip` archive, optionally encrypted with AES-256-GCM using `passphrase`.
+pub fn export_workspace_backup(
+    db: &crate::db::Database,
+    dest_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<Vec<String>> {
+    db.checkpoint_for_backup()?;
+    let cfg_dir = data_dir()?;
+    export_workspace_backup_from_dir(&cfg_dir, dest_path, passphrase)
+}
+
+fn export_workspace_backup_from_dir(
+    cfg_dir: &Path,
+    dest_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<Vec<String>> {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    use rand::RngCore;
+    use zip::write::SimpleFileOptions;
+
+    let mut zip_buf = std::io::Cursor::new(Vec::<u8>::new());
+    let mut included = Vec::new();
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        let opts = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for name in ["config.toml", "kanalcast.db"] {
+            let src = cfg_dir.join(name);
+            if src.is_file() {
+                let bytes = std::fs::read(&src)?;
+                zw.start_file(name, opts)
+                    .map_err(|e| KanalCastError::Config(format!("Backup zip failed: {e}")))?;
+                zw.write_all(&bytes)?;
+                included.push(name.to_string());
+            }
+        }
+        zw.finish()
+            .map_err(|e| KanalCastError::Config(format!("Backup zip finish failed: {e}")))?;
+    }
+    let plain_zip = zip_buf.into_inner();
+    let pass = passphrase.map(str::trim).filter(|s| !s.is_empty());
+    let final_bytes = if let Some(pw) = pass {
+        let mut salt = [0u8; 16];
+        let mut nonce_bytes = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut salt);
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let key = Zeroizing::new(derive_backup_key(pw, &salt));
+        let cipher = Aes256Gcm::new_from_slice(&*key)
+            .map_err(|e| KanalCastError::Crypto(e.to_string()))?;
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), plain_zip.as_slice())
+            .map_err(|e| KanalCastError::Crypto(format!("Backup encryption failed: {e}")))?;
+        let mut out = Vec::with_capacity(6 + 16 + 12 + ct.len());
+        out.extend_from_slice(BACKUP_MAGIC);
+        out.extend_from_slice(&salt);
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        out
+    } else {
+        plain_zip
+    };
+
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(dest_path, final_bytes)?;
+    Ok(included)
+}
+
+/// Restores `config.toml` and/or `kanalcast.db` from a backup archive created by
+/// `export_workspace_backup`, strictly allowlisting filenames and validating TOML/SQLite headers.
+pub fn import_workspace_backup(
+    src_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<Vec<String>> {
+    let cfg_dir = data_dir()?;
+    import_workspace_backup_into_dir(&cfg_dir, src_path, passphrase)
+}
+
+fn import_workspace_backup_into_dir(
+    cfg_dir: &Path,
+    src_path: &Path,
+    passphrase: Option<&str>,
+) -> Result<Vec<String>> {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    use std::io::Read;
+
+    let meta = std::fs::metadata(src_path)?;
+    if meta.len() > 256 * 1024 * 1024 {
+        return Err(KanalCastError::Validation(
+            "Backup file exceeds 256 MB safety limit.".into(),
+        ));
+    }
+    let raw = std::fs::read(src_path)?;
+    let zip_bytes = if raw.starts_with(BACKUP_MAGIC) {
+        if raw.len() < 6 + 16 + 12 + 16 {
+            return Err(KanalCastError::Crypto("Malformed encrypted backup file.".into()));
+        }
+        let pw = passphrase
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                KanalCastError::Crypto("This backup is encrypted; enter its passphrase to restore.".into())
+            })?;
+        let mut salt = [0u8; 16];
+        salt.copy_from_slice(&raw[6..22]);
+        let nonce = Nonce::from_slice(&raw[22..34]);
+        let key = Zeroizing::new(derive_backup_key(pw, &salt));
+        let cipher = Aes256Gcm::new_from_slice(&*key)
+            .map_err(|e| KanalCastError::Crypto(e.to_string()))?;
+        cipher
+            .decrypt(nonce, &raw[34..])
+            .map_err(|_| KanalCastError::Crypto("Wrong backup passphrase or corrupted archive.".into()))?
+    } else {
+        raw
+    };
+
+    let mut zr = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes))
+        .map_err(|e| KanalCastError::Validation(format!("Invalid backup zip archive: {e}")))?;
+    let mut restored = Vec::new();
+    for i in 0..zr.len() {
+        let mut entry = zr
+            .by_index(i)
+            .map_err(|e| KanalCastError::Validation(format!("Backup read error: {e}")))?;
+        let name = entry
+            .name()
+            .map_err(|e| KanalCastError::Validation(format!("Invalid backup entry name: {e}")))?
+            .to_string();
+        if name != "config.toml" && name != "kanalcast.db" {
+            continue;
+        }
+        if entry.size() > 200 * 1024 * 1024 {
+            return Err(KanalCastError::Validation(format!(
+                "Backup entry '{name}' exceeds safety size limit."
+            )));
+        }
+        let mut buf = Vec::with_capacity(entry.size().min(16 * 1024 * 1024) as usize);
+        entry.read_to_end(&mut buf)?;
+        if name == "config.toml" {
+            let txt = String::from_utf8(buf.clone())
+                .map_err(|_| KanalCastError::Validation("Backup config.toml is not valid UTF-8.".into()))?;
+            let _: AppConfig = toml::from_str(&txt)
+                .map_err(|e| KanalCastError::Validation(format!("Invalid backup config.toml: {e}")))?;
+        } else if name == "kanalcast.db" && !buf.starts_with(b"SQLite format 3\0") {
+            return Err(KanalCastError::Validation(
+                "Backup kanalcast.db does not have a valid SQLite header.".into(),
+            ));
+        }
+        let target = cfg_dir.join(&name);
+        atomic_write_file(&target, &buf, false)?;
+        if name == "kanalcast.db" {
+            let _ = std::fs::remove_file(cfg_dir.join("kanalcast.db-wal"));
+            let _ = std::fs::remove_file(cfg_dir.join("kanalcast.db-shm"));
+        }
+        restored.push(name);
+    }
+    if restored.is_empty() {
+        return Err(KanalCastError::Validation(
+            "Backup archive contains neither config.toml nor kanalcast.db.".into(),
+        ));
+    }
+    Ok(restored)
 }
 
 fn atomic_write_file(path: &Path, content: &[u8], restrict_unix_0600: bool) -> Result<()> {
@@ -1341,5 +1563,60 @@ mod tests {
         assert_eq!(desktop_loaded.llm_model, "ali/deepseek-v4-flash-0731");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alert_webhook_validation_enforces_https_allowlist() {
+        assert_eq!(validate_alert_webhook_url("").unwrap(), "");
+        assert!(validate_alert_webhook_url("https://discord.com/api/webhooks/123/abc").is_ok());
+        assert!(validate_alert_webhook_url("https://hooks.slack.com/services/T0/B0/XYZ").is_ok());
+        assert!(validate_alert_webhook_url("https://api.telegram.org/bot123:abc/sendMessage").is_ok());
+
+        // Block HTTP, private/arbitrary hosts, and embedded credentials.
+        assert!(validate_alert_webhook_url("http://discord.com/api/webhooks/123/abc").is_err());
+        assert!(validate_alert_webhook_url("https://evil.example.com/webhook").is_err());
+        assert!(validate_alert_webhook_url("https://127.0.0.1/webhook").is_err());
+        assert!(validate_alert_webhook_url("https://user:pass@discord.com/api/webhooks/1/a").is_err());
+    }
+
+    #[test]
+    fn encrypted_workspace_backup_roundtrips_and_rejects_wrong_passphrase() {
+        let src_dir = std::env::temp_dir().join(format!("kanalcast-bkp-src-{}", Uuid::new_v4()));
+        let dst_dir = std::env::temp_dir().join(format!("kanalcast-bkp-dst-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let cfg = AppConfig {
+            timezone: "Asia/Tokyo".to_string(),
+            ..AppConfig::default()
+        };
+        std::fs::write(
+            src_dir.join("config.toml"),
+            toml::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        // Create a valid minimal SQLite database so header validation passes.
+        let _db = crate::db::Database::open(&src_dir.join("kanalcast.db")).unwrap();
+        drop(_db);
+
+        let archive = src_dir.join("workspace.kcbkp.zip");
+        let included =
+            export_workspace_backup_from_dir(&src_dir, &archive, Some("secret-pass-42")).unwrap();
+        assert_eq!(included.len(), 2);
+
+        // Wrong or missing passphrase must be rejected.
+        assert!(import_workspace_backup_into_dir(&dst_dir, &archive, None).is_err());
+        assert!(import_workspace_backup_into_dir(&dst_dir, &archive, Some("wrong-pass")).is_err());
+
+        // Correct passphrase restores both files cleanly.
+        let restored =
+            import_workspace_backup_into_dir(&dst_dir, &archive, Some("secret-pass-42")).unwrap();
+        assert_eq!(restored.len(), 2);
+        let loaded = AppConfig::load_from_path(&dst_dir.join("config.toml"), false).unwrap();
+        assert_eq!(loaded.timezone, "Asia/Tokyo");
+        assert!(dst_dir.join("kanalcast.db").is_file());
+
+        let _ = std::fs::remove_dir_all(&src_dir);
+        let _ = std::fs::remove_dir_all(&dst_dir);
     }
 }

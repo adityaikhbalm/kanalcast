@@ -6,6 +6,7 @@ use crate::captions::{
 use crate::error::{KanalCastError, Result};
 use crate::http::kanalcast_temp_dir;
 use crate::models::{ClipPreset, ClipResult, FaceTrackKeyframe, RenderProgressEvent, VerticalCropMode, WordTimestamp};
+use crate::process_guard::ChildKillGuard;
 use crate::seo::sanitize_montage_segments;
 use crate::tracker::{analyze_subject_trajectory_with_cancel, remap_keyframes, TrackOptions};
 use crate::whisper::load_words_sidecar;
@@ -704,11 +705,11 @@ impl MediaEngine {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = ChildKillGuard::new(cmd.spawn().map_err(|e| {
             KanalCastError::Media(format!("Failed to execute FFmpeg clip render: {e}"))
-        })?;
+        })?);
 
-        let stderr_pipe = child.stderr.take();
+        let stderr_pipe = child.as_mut().and_then(|c| c.stderr.take());
         let stderr_handle = std::thread::spawn(move || {
             let mut ring: VecDeque<String> = VecDeque::with_capacity(32);
             if let Some(pipe) = stderr_pipe {
@@ -725,7 +726,7 @@ impl MediaEngine {
         let mut last_pct: u8 = 12;
         let mut cur_speed = String::new();
         let mut cancelled_during_run = false;
-        if let Some(stdout) = child.stdout.take() {
+        if let Some(stdout) = child.as_mut().and_then(|c| c.stdout.take()) {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(std::result::Result::ok) {
                 if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
@@ -759,8 +760,7 @@ impl MediaEngine {
         if cancelled_during_run
             || cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            child.kill_and_wait();
             let _ = stderr_handle.join();
             let _ = std::fs::remove_file(output_path);
             return Err(KanalCastError::Validation("Render cancelled by user.".into()));

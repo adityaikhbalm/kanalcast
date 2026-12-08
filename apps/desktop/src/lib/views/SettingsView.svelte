@@ -4,10 +4,13 @@
     api,
     buildBrowserPreviewVisionStatus,
     isTauriRuntime,
+    onFfmpegDownloadProgress,
     onVisionDownloadProgress,
     onWhisperDownloadProgress,
     openExternalUrl,
+    pickBackupFile,
     pickExecutable,
+    saveBackupFileDialog,
   } from '../api';
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
@@ -30,7 +33,9 @@
   import { requiredVisionModelsFor } from '../studioWorkspace';
   import type {
     AppConfig,
+    FfmpegDownloadProgress,
     OAuthManualStart,
+    StorageBreakdown,
     SystemStatus,
     VisionDownloadProgress,
     VisionStatus,
@@ -104,6 +109,17 @@
   let visionProgress = $state<VisionDownloadProgress | null>(null);
   let unlistenVision: (() => void) | null = null;
 
+  // Phase 1C: 1-Click FFmpeg Installer, Storage Breakdown, and Backup/Restore state
+  let installingFfmpeg = $state(false);
+  let ffmpegProgress = $state<FfmpegDownloadProgress | null>(null);
+  let unlistenFfmpeg: (() => void) | null = null;
+  let storageBreakdown = $state<StorageBreakdown | null>(null);
+  let clearingStorageId = $state<string | null>(null);
+  let confirmClearStorageId = $state<string | null>(null);
+  let backupPassphrase = $state('');
+  let backingUp = $state(false);
+  let restoringBackup = $state(false);
+
   // Direct GUI OAuth state
   let oauthLocalBusy = $state<'youtube' | 'meta' | null>(null);
   let httpsRedirectUri = $state('');
@@ -150,18 +166,39 @@
     }
     unlistenVision = vUnlisten;
 
+    const fUnlisten = await onFfmpegDownloadProgress((p) => {
+      ffmpegProgress = p;
+    });
+    if (!settingsMounted) {
+      fUnlisten();
+      return;
+    }
+    unlistenFfmpeg = fUnlisten;
+
     if (isTauriRuntime()) {
       try {
-        const st = await api.getVisionStatus();
-        if (settingsMounted) visionStatus = st;
+        const [st, sb] = await Promise.all([api.getVisionStatus(), api.getStorageBreakdown()]);
+        if (settingsMounted) {
+          visionStatus = st;
+          storageBreakdown = sb;
+        }
       } catch {
-        // Non-fatal if vision catalog status check fails on startup
+        // Non-fatal if startup status checks fail
       }
     } else {
       visionStatus = buildBrowserPreviewVisionStatus(
         draft?.vision_subject_mode ?? 'auto',
         draft?.vision_model_tier ?? 'light',
       );
+      storageBreakdown = {
+        total_bytes: 0,
+        categories: [
+          { id: 'whisper', label: 'Whisper Offline Models', path: '', bytes: 0, file_count: 0, clearable: true },
+          { id: 'vision', label: 'Vision ONNX Models', path: '', bytes: 0, file_count: 0, clearable: true },
+          { id: 'temp_cache', label: 'Temp Render & Preview Cache', path: '', bytes: 0, file_count: 0, clearable: true },
+          { id: 'app_data', label: 'Database, Config & Managed Binaries', path: '', bytes: 0, file_count: 0, clearable: false },
+        ],
+      };
     }
   });
 
@@ -172,6 +209,7 @@
     }
     unlistenWhisper?.();
     unlistenVision?.();
+    unlistenFfmpeg?.();
     if (vaultAutoHideTimer) {
       clearTimeout(vaultAutoHideTimer);
       vaultAutoHideTimer = null;
@@ -899,6 +937,91 @@
     }
   }
 
+  async function handleInstallFfmpeg() {
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    installingFfmpeg = true;
+    ffmpegProgress = { stage: 'Connecting...', percent: 1, downloaded_mb: 0, total_mb: 114 };
+    msg = null;
+    try {
+      await api.downloadFfmpeg();
+      await onRefresh();
+      storageBreakdown = await api.getStorageBreakdown();
+      msg = { kind: 'ok', text: i18n.t.settings.ffmpegInstallDoneMsg };
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+    } finally {
+      installingFfmpeg = false;
+    }
+  }
+
+  async function handleClearStorageCategory(categoryId: string) {
+    if (confirmClearStorageId !== categoryId) {
+      confirmClearStorageId = categoryId;
+      return;
+    }
+    confirmClearStorageId = null;
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    clearingStorageId = categoryId;
+    msg = null;
+    try {
+      storageBreakdown = await api.clearStorageCategory(categoryId);
+      if (categoryId === 'vision') {
+        visionStatus = await api.getVisionStatus();
+      }
+      await onRefresh();
+      msg = { kind: 'ok', text: i18n.t.settings.storageClearedMsg };
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+    } finally {
+      clearingStorageId = null;
+    }
+  }
+
+  async function handleExportBackup() {
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const dest = await saveBackupFileDialog();
+    if (!dest) return;
+    backingUp = true;
+    msg = null;
+    try {
+      await api.exportWorkspaceBackup(dest, backupPassphrase.trim() || null);
+      msg = { kind: 'ok', text: `${i18n.t.settings.backupExportOk} ${dest}` };
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+    } finally {
+      backingUp = false;
+    }
+  }
+
+  async function handleImportBackup() {
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const src = await pickBackupFile();
+    if (!src) return;
+    restoringBackup = true;
+    msg = null;
+    try {
+      await api.importWorkspaceBackup(src, backupPassphrase.trim() || null);
+      await onRefresh();
+      msg = { kind: 'ok', text: i18n.t.settings.backupImportOk };
+    } catch (e) {
+      msg = { kind: 'err', text: String(e) };
+    } finally {
+      restoringBackup = false;
+    }
+  }
+
   async function handleTestAi() {
     if (!isTauriRuntime()) {
       msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
@@ -1061,8 +1184,20 @@
       {vaultKeySaved}
       {vaultCanRevealSaved}
       {copiedGh}
+      {installingFfmpeg}
+      {ffmpegProgress}
+      {storageBreakdown}
+      {clearingStorageId}
+      {confirmClearStorageId}
+      bind:backupPassphrase
+      {backingUp}
+      {restoringBackup}
       {onChangeLanguage}
       onBrowseBinary={browseBinary}
+      onInstallFfmpeg={handleInstallFfmpeg}
+      onClearStorageCategory={handleClearStorageCategory}
+      onExportBackup={handleExportBackup}
+      onImportBackup={handleImportBackup}
       onDiscoverMetaIds={handleDiscoverMetaIds}
       onInlineSecretChange={handleInlineSecretChange}
       onSaveSecret={saveNamedSecret}
