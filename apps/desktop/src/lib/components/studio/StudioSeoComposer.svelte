@@ -2,13 +2,17 @@
   import Icon from '../Icon.svelte';
   import StudioBatchDrawer from '../StudioBatchDrawer.svelte';
   import TemplateLibraryDrawer from '../TemplateLibraryDrawer.svelte';
+  import StudioPreflightPanel from './StudioPreflightPanel.svelte';
+  import YoutubeFeedPreviewModal from './YoutubeFeedPreviewModal.svelte';
   import { formatDuration } from '../../api';
   import { i18n } from '../../i18n/index.svelte';
   import type { ResolvedTargetMedia } from '../../studioWorkspace';
   import type {
     AppConfig,
+    AutoQcReport,
     ClipResult,
     ContentTemplate,
+    PreflightReport,
     ProjectImport,
     SeoPackage,
     StudioTarget,
@@ -66,6 +70,11 @@
     thAttachVideo: boolean;
     thTopicTag: string;
     thReplyControl: string;
+    thIsMadeWithAi: boolean;
+    preflightReport: PreflightReport | null;
+    runningPreflight: boolean;
+    autoQcReport: AutoQcReport | null;
+    runningAutoQc: boolean;
     renderedClips: ClipResult[];
     renderedClip: ClipResult | null;
     publishMediaOverrides: Partial<Record<StudioTarget, string>>;
@@ -96,6 +105,9 @@
     onApplyCampaignPreset: () => void;
     onDispatchBatch: () => Promise<void>;
     onDispatchDripCampaign: (intervalDays: number, hourLocal: number) => Promise<void>;
+    onRunPreflight: () => Promise<void> | void;
+    onRunAutoQc: () => Promise<void> | void;
+    onOpenSettings?: (subTab: 'accounts' | 'advanced') => void;
   }
 
   let {
@@ -149,6 +161,11 @@
     thAttachVideo = $bindable(),
     thTopicTag = $bindable(),
     thReplyControl = $bindable(),
+    thIsMadeWithAi = $bindable(),
+    preflightReport,
+    runningPreflight,
+    autoQcReport,
+    runningAutoQc,
     renderedClips,
     renderedClip = $bindable(),
     publishMediaOverrides = $bindable(),
@@ -179,7 +196,12 @@
     onApplyCampaignPreset,
     onDispatchBatch,
     onDispatchDripCampaign,
+    onRunPreflight,
+    onRunAutoQc,
+    onOpenSettings,
   }: Props = $props();
+
+  let ytFeedModalOpen = $state(false);
 </script>
 
 <!-- Right Column: Multi-Platform Composer (6 Targets) & SEO Optimizer -->
@@ -413,7 +435,17 @@
 
         <div class="grid-2">
           <div>
-            <label class="field-label" for="yt-thumb">{i18n.t.studio.ytThumbLabel}</label>
+            <div class="label-row">
+              <label class="field-label" for="yt-thumb">{i18n.t.studio.ytThumbLabel}</label>
+              <button
+                type="button"
+                class="btn btn-sm btn-ghost"
+                onclick={() => (ytFeedModalOpen = true)}
+              >
+                <Icon name="eye" size={13} />
+                <span>{i18n.t.studio.ytFeedPreviewBtn}</span>
+              </button>
+            </div>
             <div class="input-with-btn">
               <input
                 id="yt-thumb"
@@ -734,6 +766,10 @@
           <input type="checkbox" bind:checked={thAttachVideo} />
           <span>{i18n.t.studio.thAttachVideo}</span>
         </label>
+        <label class="studio-check">
+          <input type="checkbox" bind:checked={thIsMadeWithAi} />
+          <span>{i18n.t.studio.thMadeWithAiLabel}</span>
+        </label>
         <div class="grid-2">
           <div>
             <label class="field-label" for="th-topic">{i18n.t.studio.thTopicTagLabel}</label>
@@ -857,6 +893,17 @@
       </div>
     {/if}
 
+    <StudioPreflightPanel
+      {preflightReport}
+      {runningPreflight}
+      {autoQcReport}
+      {runningAutoQc}
+      hasActiveVideo={Boolean(activeVideoPath)}
+      {onRunPreflight}
+      {onRunAutoQc}
+      {onOpenSettings}
+    />
+
     <div class="publish-bar">
       <div class="sched-field">
         <label class="field-label" for="sched-time">{i18n.t.studio.scheduleTimeLabel}</label>
@@ -946,6 +993,14 @@
       />
     {/if}
   </section>
+
+  <YoutubeFeedPreviewModal
+    open={ytFeedModalOpen}
+    title={ytTitle}
+    thumbUrl={ytThumbPreviewUrl}
+    durationSec={project?.probe?.duration_sec ?? 600}
+    onClose={() => (ytFeedModalOpen = false)}
+  />
 </div>
 
 <style>

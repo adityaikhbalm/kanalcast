@@ -8,8 +8,9 @@ use kanalcast_core::config::AppConfig;
 use kanalcast_core::domain::{Draft, RenderRequest};
 use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
 use kanalcast_core::models::{
-    AudioPeak, ClipPreset, ClipResult, Platform, ProjectImport,
+    AudioPeak, AutoQcReport, ClipPreset, ClipResult, Platform, ProjectImport,
 };
+use kanalcast_core::process_guard::BackgroundConcurrency;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -291,6 +292,7 @@ pub async fn render_vertical_clip_cmd(
         .and_then(RenderRequest::validate)
         .map_err(map_err)?;
 
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let cancel_flag = Arc::clone(&cancel_state.0);
     cancel_flag.store(false, Ordering::Relaxed);
 
@@ -359,6 +361,27 @@ pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>
         let cfg = AppConfig::load().map_err(map_err)?;
         let env = scan_or_load_audio_envelope_blocking(&vp, &cfg)?;
         Ok(env.0)
+    })
+    .await
+    .map_err(map_err)?
+}
+
+#[tauri::command]
+pub async fn run_video_auto_qc_cmd(
+    cancel_state: tauri::State<'_, RenderCancelState>,
+    video_path: String,
+) -> Result<AutoQcReport, String> {
+    let vp = PathBuf::from(video_path.trim());
+    validate_local_ipc_path(&vp, "auto-qc media", true)?;
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
+    let cancel_flag = Arc::clone(&cancel_state.0);
+    cancel_flag.store(false, Ordering::Relaxed);
+    tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let media = MediaEngine::from_config(&cfg);
+        media
+            .run_video_auto_qc(&vp, Some(cancel_flag.as_ref()))
+            .map_err(map_err)
     })
     .await
     .map_err(map_err)?

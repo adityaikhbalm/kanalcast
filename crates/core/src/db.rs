@@ -1,6 +1,7 @@
 use crate::error::{KanalCastError, Result};
 use crate::models::{
-    ContentTemplate, JobStatus, Platform, ProjectImport, ScheduledJob, VideoMetricSnapshot,
+    ContentTemplate, JobAttemptRecord, JobStatus, Platform, ProjectImport, PublishErrorCategory,
+    ScheduledJob, VideoMetricSnapshot,
 };
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
@@ -8,6 +9,8 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 
 fn normalize_path_key(raw: &str) -> String {
     let trimmed = raw.trim().replace('\\', "/");
@@ -52,7 +55,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
         };
-        db.migrate()?;
+        db.migrate(Some(path))?;
         Ok(db)
     }
 
@@ -62,7 +65,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
         };
-        db.migrate()?;
+        db.migrate(None)?;
         Ok(db)
     }
 
@@ -72,8 +75,70 @@ impl Database {
             .map_err(|_| KanalCastError::Config("Database mutex was poisoned.".into()))
     }
 
-    fn migrate(&self) -> Result<()> {
+    pub fn schema_version(&self) -> Result<i32> {
         let conn = self.lock_conn()?;
+        let ver: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(ver)
+    }
+
+    /// Flushes WAL frames into the primary SQLite file before exporting a backup archive.
+    pub fn checkpoint_for_backup(&self) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
+
+    fn backup_before_migration(db_path: &Path, from_version: i32) {
+        let Ok(meta) = std::fs::metadata(db_path) else {
+            return;
+        };
+        if meta.len() == 0 {
+            return;
+        }
+        let stem = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("kanalcast.db");
+        let bak_path = db_path.with_file_name(format!("{stem}.v{from_version}.bak"));
+        if !bak_path.exists() {
+            let _ = std::fs::copy(db_path, &bak_path);
+        }
+    }
+
+    fn ensure_column_exists(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        alter_sql: &str,
+    ) -> Result<()> {
+        let mut found = false;
+        {
+            let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for col in rows {
+                if col? == column {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            conn.execute(alter_sql, [])?;
+        }
+        Ok(())
+    }
+
+    fn migrate(&self, db_path: Option<&Path>) -> Result<()> {
+        let conn = self.lock_conn()?;
+        let current_ver: i32 =
+            conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if current_ver < CURRENT_SCHEMA_VERSION {
+            if let Some(p) = db_path {
+                let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+                Self::backup_before_migration(p, current_ver);
+            }
+        }
+
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS projects (
@@ -81,6 +146,7 @@ impl Database {
                 name TEXT NOT NULL,
                 root_dir TEXT NOT NULL,
                 source_key TEXT,
+                profile_id TEXT NOT NULL DEFAULT 'default',
                 data_json TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
@@ -88,6 +154,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS scheduled_jobs (
                 id TEXT PRIMARY KEY,
                 project_id TEXT,
+                profile_id TEXT NOT NULL DEFAULT 'default',
                 platform TEXT NOT NULL,
                 status TEXT NOT NULL,
                 scheduled_for TEXT NOT NULL,
@@ -98,6 +165,24 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_jobs_status_time
                 ON scheduled_jobs (status, scheduled_for);
+
+            CREATE INDEX IF NOT EXISTS idx_jobs_platform_status_time
+                ON scheduled_jobs (platform, status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS job_attempts (
+                id TEXT PRIMARY KEY,
+                job_id TEXT NOT NULL,
+                profile_id TEXT NOT NULL DEFAULT 'default',
+                attempt_no INTEGER NOT NULL,
+                attempted_at TEXT NOT NULL,
+                http_status INTEGER,
+                error_category TEXT,
+                message TEXT NOT NULL,
+                outcome TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_job_attempts_job
+                ON job_attempts (job_id, attempted_at DESC);
 
             CREATE TABLE IF NOT EXISTS video_metrics (
                 id TEXT PRIMARY KEY,
@@ -119,6 +204,7 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS content_templates (
                 id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL DEFAULT 'default',
                 name TEXT NOT NULL,
                 category TEXT NOT NULL,
                 data_json TEXT NOT NULL,
@@ -127,6 +213,7 @@ impl Database {
 
             CREATE TABLE IF NOT EXISTS studio_workspaces (
                 project_id TEXT PRIMARY KEY,
+                profile_id TEXT NOT NULL DEFAULT 'default',
                 state_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
@@ -136,6 +223,33 @@ impl Database {
             "#,
         )?;
         Self::ensure_projects_source_key(&conn)?;
+        if current_ver < 2 {
+            Self::ensure_column_exists(
+                &conn,
+                "projects",
+                "profile_id",
+                "ALTER TABLE projects ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+            )?;
+            Self::ensure_column_exists(
+                &conn,
+                "scheduled_jobs",
+                "profile_id",
+                "ALTER TABLE scheduled_jobs ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+            )?;
+            Self::ensure_column_exists(
+                &conn,
+                "content_templates",
+                "profile_id",
+                "ALTER TABLE content_templates ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+            )?;
+            Self::ensure_column_exists(
+                &conn,
+                "studio_workspaces",
+                "profile_id",
+                "ALTER TABLE studio_workspaces ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+            )?;
+            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+        }
         Ok(())
     }
 
@@ -581,6 +695,156 @@ impl Database {
         conn.execute("DELETE FROM content_templates WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn record_job_attempt(&self, rec: &JobAttemptRecord) -> Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO job_attempts (id, job_id, profile_id, attempt_no, attempted_at, http_status, error_category, message, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                rec.id,
+                rec.job_id,
+                rec.profile_id,
+                rec.attempt_no,
+                rec.attempted_at.to_rfc3339(),
+                rec.http_status.map(i64::from),
+                rec.error_category.map(|c| c.as_str().to_string()),
+                rec.message,
+                rec.outcome,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_job_attempts(&self, job_id: &str) -> Result<Vec<JobAttemptRecord>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, profile_id, attempt_no, attempted_at, http_status, error_category, message, outcome
+             FROM job_attempts
+             WHERE job_id = ?1
+             ORDER BY attempted_at DESC, attempt_no DESC",
+        )?;
+        let rows = stmt.query_map(params![job_id], Self::map_attempt_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_all_job_attempts(&self, limit: usize) -> Result<Vec<JobAttemptRecord>> {
+        let conn = self.lock_conn()?;
+        let cap = limit.clamp(1, 2000) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, job_id, profile_id, attempt_no, attempted_at, http_status, error_category, message, outcome
+             FROM job_attempts
+             ORDER BY attempted_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![cap], Self::map_attempt_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    fn map_attempt_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobAttemptRecord> {
+        let ts_raw: String = row.get(4)?;
+        let attempted_at = DateTime::parse_from_rfc3339(&ts_raw)
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        let http_status: Option<i64> = row.get(5)?;
+        let cat_raw: Option<String> = row.get(6)?;
+        Ok(JobAttemptRecord {
+            id: row.get(0)?,
+            job_id: row.get(1)?,
+            profile_id: row.get(2)?,
+            attempt_no: row.get::<_, u32>(3)?,
+            attempted_at,
+            http_status: http_status.and_then(|v| u16::try_from(v).ok()),
+            error_category: cat_raw.as_deref().map(PublishErrorCategory::from_str_lossy),
+            message: row.get(7)?,
+            outcome: row.get(8)?,
+        })
+    }
+
+    /// Counts jobs for `platform` that were published or natively scheduled since `since`
+    /// (used by Smart Preflight to warn before hitting 24-hour platform API volume caps).
+    pub fn count_recent_published_jobs(
+        &self,
+        platform: Platform,
+        since: DateTime<Utc>,
+    ) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_jobs
+             WHERE platform = ?1
+               AND status IN ('published', 'scheduled_native')
+               AND updated_at >= ?2",
+            params![platform.as_str(), since.to_rfc3339()],
+            |row| row.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
+    pub fn export_publishing_logs_json(&self) -> Result<String> {
+        let jobs = self.list_jobs(None)?;
+        let attempts = self.list_all_job_attempts(1000)?;
+        let payload = serde_json::json!({
+            "exported_at": Utc::now().to_rfc3339(),
+            "jobs": jobs,
+            "attempts": attempts,
+        });
+        Ok(serde_json::to_string_pretty(&payload)?)
+    }
+
+    pub fn export_publishing_logs_csv(&self) -> Result<String> {
+        let jobs = self.list_jobs(None)?;
+        let attempts = self.list_all_job_attempts(1000)?;
+        let mut out = String::from(
+            "record_type,timestamp,job_id,platform,status_or_outcome,attempt_no,http_status,error_category,release_url,message\n",
+        );
+        let csv_cell = |raw: &str| -> String {
+            let safe = raw.replace(['\r', '\n'], " ");
+            // Guard against spreadsheet formula injection (=, +, -, @, tab).
+            let prefixed = if matches!(
+                safe.as_bytes().first(),
+                Some(b'=' | b'+' | b'-' | b'@' | b'\t')
+            ) {
+                format!("'{safe}")
+            } else {
+                safe
+            };
+            format!("\"{}\"", prefixed.replace('"', "\"\""))
+        };
+        for job in &jobs {
+            out.push_str(&format!(
+                "job,{},{},{},{},{},,{},{},{}\n",
+                csv_cell(&job.updated_at.to_rfc3339()),
+                csv_cell(&job.id),
+                csv_cell(job.platform.as_str()),
+                csv_cell(job.status.as_str()),
+                job.attempts,
+                csv_cell(job.error_category.map(|c| c.as_str()).unwrap_or("")),
+                csv_cell(job.release_url.as_deref().unwrap_or("")),
+                csv_cell(job.error_message.as_deref().unwrap_or("")),
+            ));
+        }
+        for att in &attempts {
+            out.push_str(&format!(
+                "attempt,{},{},,{},{},{},{},,{}\n",
+                csv_cell(&att.attempted_at.to_rfc3339()),
+                csv_cell(&att.job_id),
+                csv_cell(&att.outcome),
+                att.attempt_no,
+                att.http_status.map(|s| s.to_string()).unwrap_or_default(),
+                csv_cell(att.error_category.map(|c| c.as_str()).unwrap_or("")),
+                csv_cell(&att.message),
+            ));
+        }
+        Ok(out)
+    }
 }
 
 #[cfg(test)]
@@ -596,6 +860,7 @@ mod tests {
         let job = ScheduledJob {
             id: "job-1".into(),
             project_id: None,
+            profile_id: "default".into(),
             platform: Platform::Youtube,
             status: JobStatus::ScheduledQueue,
             scheduled_for: now - chrono::Duration::minutes(5),
@@ -622,6 +887,8 @@ mod tests {
             remote_post_id: None,
             release_url: None,
             error_message: None,
+            error_category: None,
+            idempotency_key: Some("idem-1".into()),
             attempts: 0,
             created_at: now,
             updated_at: now,
@@ -630,6 +897,28 @@ mod tests {
         let due = db.list_due_queue_jobs(now).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, "job-1");
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        let att = JobAttemptRecord {
+            id: "att-1".into(),
+            job_id: "job-1".into(),
+            profile_id: "default".into(),
+            attempt_no: 1,
+            attempted_at: now,
+            http_status: Some(429),
+            error_category: Some(PublishErrorCategory::RateLimited),
+            message: "Too many requests".into(),
+            outcome: "failed".into(),
+        };
+        db.record_job_attempt(&att).unwrap();
+        let list = db.list_job_attempts("job-1").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].http_status, Some(429));
+        assert_eq!(list[0].error_category, Some(PublishErrorCategory::RateLimited));
+
+        let csv = db.export_publishing_logs_csv().unwrap();
+        assert!(csv.contains("job-1"));
+        assert!(csv.contains("rate_limited"));
     }
 
     #[test]

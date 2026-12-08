@@ -570,6 +570,9 @@ pub struct ThreadsOptions {
     /// Optional follow-up replies published sequentially as a thread chain (`reply_to_id`).
     #[serde(default)]
     pub extra_posts: Vec<String>,
+    /// Marks the Threads post/video as AI-generated (`is_made_with_ai=true` on Threads API).
+    #[serde(default)]
+    pub is_made_with_ai: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -594,6 +597,10 @@ impl PlatformPayload {
     }
 }
 
+fn default_profile_id() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JobStatus {
@@ -604,6 +611,9 @@ pub enum JobStatus {
     ScheduledQueue,
     Publishing,
     Published,
+    /// Ambiguous outcome (network timeout or abrupt crash while publishing).
+    /// Requires user verification on the target platform before retrying to prevent duplicate posts.
+    NeedsReview,
     Failed,
     Cancelled,
 }
@@ -616,16 +626,84 @@ impl JobStatus {
             JobStatus::ScheduledQueue => "scheduled_queue",
             JobStatus::Publishing => "publishing",
             JobStatus::Published => "published",
+            JobStatus::NeedsReview => "needs_review",
             JobStatus::Failed => "failed",
             JobStatus::Cancelled => "cancelled",
         }
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishErrorCategory {
+    AuthExpired,
+    RateLimited,
+    MediaInvalid,
+    NetworkAmbiguous,
+    QuotaExceeded,
+    PermissionDenied,
+    Unknown,
+}
+
+impl PublishErrorCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            PublishErrorCategory::AuthExpired => "auth_expired",
+            PublishErrorCategory::RateLimited => "rate_limited",
+            PublishErrorCategory::MediaInvalid => "media_invalid",
+            PublishErrorCategory::NetworkAmbiguous => "network_ambiguous",
+            PublishErrorCategory::QuotaExceeded => "quota_exceeded",
+            PublishErrorCategory::PermissionDenied => "permission_denied",
+            PublishErrorCategory::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auth_expired" => PublishErrorCategory::AuthExpired,
+            "rate_limited" => PublishErrorCategory::RateLimited,
+            "media_invalid" => PublishErrorCategory::MediaInvalid,
+            "network_ambiguous" => PublishErrorCategory::NetworkAmbiguous,
+            "quota_exceeded" => PublishErrorCategory::QuotaExceeded,
+            "permission_denied" => PublishErrorCategory::PermissionDenied,
+            _ => PublishErrorCategory::Unknown,
+        }
+    }
+
+    pub fn remediation_hint(&self) -> &'static str {
+        match self {
+            PublishErrorCategory::AuthExpired => "Reconnect OAuth token in Settings -> Accounts.",
+            PublishErrorCategory::RateLimited => "Wait before retrying or spread schedule slots further apart.",
+            PublishErrorCategory::MediaInvalid => "Verify video codec, duration, aspect ratio, or file existence.",
+            PublishErrorCategory::NetworkAmbiguous => "Check the platform first to confirm whether the post went live before retrying.",
+            PublishErrorCategory::QuotaExceeded => "Daily platform API quota reached; reschedule to the next quota window.",
+            PublishErrorCategory::PermissionDenied => "Check platform API permissions, privacy lock, or app audit status.",
+            PublishErrorCategory::Unknown => "Inspect the attempt log details and retry when ready.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JobAttemptRecord {
+    pub id: String,
+    pub job_id: String,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
+    pub attempt_no: u32,
+    pub attempted_at: DateTime<Utc>,
+    pub http_status: Option<u16>,
+    pub error_category: Option<PublishErrorCategory>,
+    pub message: String,
+    /// `"ok"` | `"needs_review"` | `"failed"`
+    pub outcome: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduledJob {
     pub id: String,
     pub project_id: Option<String>,
+    #[serde(default = "default_profile_id")]
+    pub profile_id: String,
     pub platform: Platform,
     pub status: JobStatus,
     pub scheduled_for: DateTime<Utc>,
@@ -638,9 +716,82 @@ pub struct ScheduledJob {
     pub remote_post_id: Option<String>,
     pub release_url: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub error_category: Option<PublishErrorCategory>,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
     pub attempts: u32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightStatus {
+    Ready,
+    NeedsAttention,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightCheckItem {
+    pub id: String,
+    pub status: PreflightStatus,
+    pub title: String,
+    pub detail: String,
+    #[serde(default)]
+    pub action: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreflightReport {
+    pub platform: Platform,
+    pub overall_status: PreflightStatus,
+    pub checks: Vec<PreflightCheckItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoQcSpan {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoQcReport {
+    pub video_path: String,
+    pub status: PreflightStatus,
+    pub mean_volume_db: Option<f64>,
+    pub max_volume_db: Option<f64>,
+    pub clipping_risk: bool,
+    pub too_quiet: bool,
+    pub black_segments: Vec<AutoQcSpan>,
+    pub freeze_segments: Vec<AutoQcSpan>,
+    pub issues: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FfmpegDownloadProgress {
+    pub stage: String,
+    pub percent: u8,
+    pub downloaded_mb: f64,
+    pub total_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageCategoryStat {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub bytes: u64,
+    pub file_count: usize,
+    pub clearable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageBreakdown {
+    pub total_bytes: u64,
+    pub categories: Vec<StorageCategoryStat>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

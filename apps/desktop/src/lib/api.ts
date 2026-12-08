@@ -9,6 +9,7 @@ import type {
   AnalyticsSyncSummary,
   AppConfig,
   AudioPeak,
+  AutoQcReport,
   ChapterMarker,
   ClipPreset,
   ClipResult,
@@ -17,17 +18,21 @@ import type {
   ExcludedMontageHint,
   ExcludedRange,
   FaceTrackResult,
+  FfmpegDownloadProgress,
+  JobAttemptRecord,
   MetaDiscoveryResponse,
   OAuthCompleteResult,
   OAuthManualStart,
   Platform,
   PlatformCredentialStatus,
+  PreflightReport,
   ProjectImport,
   QueueRunSummary,
   RenderProgressEvent,
   ScheduledJob,
   ScheduleRequest,
   SeoPackage,
+  StorageBreakdown,
   SystemStatus,
   LocalSrtLookup,
   MontagePlan,
@@ -134,6 +139,36 @@ export async function saveProjectFileDialog(defaultName: string): Promise<string
   return typeof selected === 'string' ? selected : null;
 }
 
+export async function saveLogExportDialog(format: 'json' | 'csv'): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const stamp = new Date().toISOString().slice(0, 10);
+  const selected = await saveDialog({
+    defaultPath: `kanalcast-publishing-logs-${stamp}.${format}`,
+    filters: [{ name: format.toUpperCase(), extensions: [format] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function saveBackupFileDialog(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const stamp = new Date().toISOString().slice(0, 10);
+  const selected = await saveDialog({
+    defaultPath: `kanalcast-workspace-backup-${stamp}.zip`,
+    filters: [{ name: 'KanalCast Backup', extensions: ['zip', 'kcbkp'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function pickBackupFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await openDialog({
+    directory: false,
+    multiple: false,
+    filters: [{ name: 'KanalCast Backup', extensions: ['zip', 'kcbkp'] }],
+  });
+  return typeof selected === 'string' ? selected : null;
+}
+
 export function srtToPlainText(raw: string): string {
   const lines: string[] = [];
   for (const line of raw.split(/\r?\n/)) {
@@ -169,6 +204,15 @@ export async function onClipRenderProgress(
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   return listen<RenderProgressEvent>('clip-render-progress', (ev) => {
+    handler(ev.payload);
+  });
+}
+
+export async function onFfmpegDownloadProgress(
+  handler: (progress: FfmpegDownloadProgress) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<FfmpegDownloadProgress>('ffmpeg-download-progress', (ev) => {
     handler(ev.payload);
   });
 }
@@ -337,6 +381,41 @@ export const api = {
   saveTemplate: (template: ContentTemplate) =>
     invoke<ContentTemplate>('save_template_cmd', { template }),
   deleteTemplate: (templateId: string) => invoke<void>('delete_template_cmd', { templateId }),
+  listJobAttempts: (jobId: string) =>
+    invoke<JobAttemptRecord[]>('list_job_attempts_cmd', { jobId }),
+  resolveNeedsReviewJob: (
+    jobId: string,
+    markPublished: boolean,
+    releaseUrl?: string | null,
+  ) =>
+    invoke<ScheduledJob>('resolve_needs_review_job_cmd', {
+      jobId,
+      markPublished,
+      releaseUrl: releaseUrl ?? null,
+    }),
+  exportPublishingLogs: (outputPath: string, format: 'json' | 'csv') =>
+    invoke<string>('export_publishing_logs_cmd', { outputPath, format }),
+  runPreflight: (request: ScheduleRequest, srtContent?: string | null) =>
+    invoke<PreflightReport>('run_preflight_cmd', {
+      request,
+      srtContent: srtContent ?? null,
+    }),
+  runVideoAutoQc: (videoPath: string) =>
+    invoke<AutoQcReport>('run_video_auto_qc_cmd', { videoPath }),
+  downloadFfmpeg: () => invoke<SystemStatus>('download_ffmpeg_cmd'),
+  getStorageBreakdown: () => invoke<StorageBreakdown>('get_storage_breakdown_cmd'),
+  clearStorageCategory: (categoryId: string) =>
+    invoke<StorageBreakdown>('clear_storage_category_cmd', { categoryId }),
+  exportWorkspaceBackup: (outputPath: string, passphrase?: string | null) =>
+    invoke<string[]>('export_workspace_backup_cmd', {
+      outputPath,
+      passphrase: passphrase ?? null,
+    }),
+  importWorkspaceBackup: (inputPath: string, passphrase?: string | null) =>
+    invoke<string[]>('import_workspace_backup_cmd', {
+      inputPath,
+      passphrase: passphrase ?? null,
+    }),
 };
 
 export function formatDuration(sec: number): string {
@@ -360,7 +439,7 @@ export function buildBrowserPreviewState(): {
   );
 
   const status: SystemStatus = {
-    version: '0.3.6',
+    version: '0.4.0',
     ffmpeg_version: null,
     ffmpeg_error: 'Browser preview mode (Tauri backend unavailable)',
     config: {
@@ -401,6 +480,7 @@ export function buildBrowserPreviewState(): {
       vision_subject_mode: 'auto',
       vision_model_tier: 'light',
       auto_whisper_on_import: true,
+      alert_webhook_url: '',
     },
     whisper_status: {
       mode: 'offline',

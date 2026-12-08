@@ -51,6 +51,13 @@
     updateMontagePlanMeta,
   } from '../studioReducer';
   import {
+    createStudioHistory,
+    pushStudioHistory,
+    redoStudioHistory,
+    undoStudioHistory,
+    type StudioEditSnapshot,
+  } from '../studioHistory';
+  import {
     computeMontageDurationSec,
     parseWorkspaceSnapshot,
     requiredVisionModelsFor,
@@ -60,6 +67,7 @@
   import type {
     AppConfig,
     AudioPeak,
+    AutoQcReport,
     ChapterMarker,
     ClipBuilderMode,
     ClipPreset,
@@ -73,6 +81,7 @@
     MontageSegment,
     Platform,
     PlatformPayload,
+    PreflightReport,
     ProjectImport,
     RenderProgressEvent,
     SeoPackage,
@@ -99,6 +108,7 @@
     trendIdeaSeq: number;
     onJobCreated: () => Promise<void>;
     onOpenAiSettings: () => void;
+    onOpenSettings?: (subTab: 'accounts' | 'advanced') => void;
   }
 
   let {
@@ -112,6 +122,7 @@
     trendIdeaSeq,
     onJobCreated,
     onOpenAiSettings,
+    onOpenSettings,
   }: Props = $props();
 
   const studioTargets: readonly StudioTarget[] = [
@@ -313,6 +324,125 @@
   let thAttachVideo = $state(false);
   let thTopicTag = $state('');
   let thReplyControl = $state('everyone');
+  let thIsMadeWithAi = $state(false);
+
+  // Phase 1B/1D: Smart Preflight & Auto-QC state
+  let preflightReport = $state.raw<PreflightReport | null>(null);
+  let runningPreflight = $state(false);
+  let autoQcReport = $state.raw<AutoQcReport | null>(null);
+  let runningAutoQc = $state(false);
+
+  // Phase 1E: Undo/Redo history stack for clip/framing/montage edits
+  let historyStack = $state.raw(createStudioHistory());
+  let canUndo = $derived(historyStack.past.length > 0);
+  let canRedo = $derived(historyStack.future.length > 0);
+
+  function captureEditSnapshot(): StudioEditSnapshot {
+    return {
+      clipStart,
+      clipEnd,
+      clipPanX,
+      clipCropMode,
+      montageSegments,
+      recommendedClips: project?.recommended_clips ?? [],
+    };
+  }
+
+  function recordHistoryBeforeEdit() {
+    if (hydratingWorkspace) return;
+    historyStack = pushStudioHistory(historyStack, captureEditSnapshot());
+  }
+
+  function applyEditSnapshot(snap: StudioEditSnapshot) {
+    clipStart = snap.clipStart;
+    clipEnd = snap.clipEnd;
+    clipPanX = snap.clipPanX;
+    clipCropMode = snap.clipCropMode;
+    montageSegments = snap.montageSegments;
+    if (project) {
+      project = { ...project, recommended_clips: snap.recommendedClips };
+    }
+    trackKeyframes = [];
+    manualFocusCount = 0;
+  }
+
+  function handleUndo() {
+    const res = undoStudioHistory(historyStack, captureEditSnapshot());
+    if (!res.restored) return;
+    historyStack = res.stack;
+    applyEditSnapshot(res.restored);
+  }
+
+  function handleRedo() {
+    const res = redoStudioHistory(historyStack, captureEditSnapshot());
+    if (!res.restored) return;
+    historyStack = res.stack;
+    applyEditSnapshot(res.restored);
+  }
+
+  function handleStudioKeydown(e: KeyboardEvent) {
+    if (!isActive || !project) return;
+    const target = e.target as HTMLElement | null;
+    const tag = target?.tagName;
+    if (
+      tag === 'INPUT' ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      target?.isContentEditable
+    ) {
+      return;
+    }
+
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      handleUndo();
+      return;
+    }
+    if (mod && (e.key.toLowerCase() === 'y' || (e.shiftKey && e.key.toLowerCase() === 'z'))) {
+      e.preventDefault();
+      handleRedo();
+      return;
+    }
+    if (mod || e.altKey) return;
+
+    const maxDur = project.probe?.duration_sec ?? 60;
+    const lower = e.key.toLowerCase();
+    if (e.code === 'Space') {
+      e.preventDefault();
+      if (previewStageMode === 'clip') {
+        verticalPreviewRef?.togglePlay();
+      } else {
+        videoPreviewRef?.togglePlay();
+      }
+    } else if (lower === 'k') {
+      e.preventDefault();
+      videoPreviewRef?.pause();
+      verticalPreviewRef?.pause();
+    } else if (lower === 'j') {
+      e.preventDefault();
+      videoPreviewRef?.seekBy(-5);
+    } else if (lower === 'l') {
+      e.preventDefault();
+      videoPreviewRef?.seekBy(5);
+    } else if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      videoPreviewRef?.seekBy(-1);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      videoPreviewRef?.seekBy(1);
+    } else if (lower === 'i') {
+      e.preventDefault();
+      const t = videoPreviewRef?.getCurrentTime() ?? clipStart;
+      recordHistoryBeforeEdit();
+      clipStart = Math.max(0, Math.min(t, Math.max(0, clipEnd - 0.5)));
+    } else if (lower === 'o') {
+      e.preventDefault();
+      const t = videoPreviewRef?.getCurrentTime() ?? clipEnd;
+      recordHistoryBeforeEdit();
+      clipEnd = Math.min(maxDur, Math.max(clipStart + 0.5, t));
+    }
+  }
 
   // Reusable Hook / Template library
   let templatesOpen = $state(false);
@@ -1358,6 +1488,7 @@
   }
 
   function handleCropChange(mode: VerticalCropMode, offset: number) {
+    recordHistoryBeforeEdit();
     clipCropMode = mode;
     clipPanX = offset;
     if (mode !== 'crop' && autoTrackFace) {
@@ -2841,8 +2972,71 @@
         topic_tag: cleanTag || null,
         reply_control: thReplyControl,
         extra_posts: thParts.slice(1),
+        is_made_with_ai: thIsMadeWithAi,
       },
     };
+  }
+
+  async function runStudioPreflight() {
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const built = buildTargetDispatch(activeTarget);
+    if ('error' in built) {
+      toast = { kind: 'err', text: built.error };
+      return;
+    }
+    const targetProjectId = project?.id ?? null;
+    const reqTarget = activeTarget;
+    let scheduledIso = new Date().toISOString();
+    if (scheduleLocal.trim()) {
+      const parsedMs = new Date(scheduleLocal).getTime();
+      if (Number.isFinite(parsedMs)) scheduledIso = new Date(parsedMs).toISOString();
+    }
+    runningPreflight = true;
+    try {
+      const rep = await api.runPreflight(
+        {
+          project_id: targetProjectId,
+          local_video_path: built.localVideoPath,
+          scheduled_for: scheduledIso,
+          payload: built.payload,
+          force_queue: false,
+        },
+        seo?.srt_subtitles || null,
+      );
+      if (studioMounted && (project?.id ?? null) === targetProjectId && activeTarget === reqTarget) {
+        preflightReport = rep;
+      }
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      runningPreflight = false;
+    }
+  }
+
+  async function runStudioAutoQc() {
+    if (!activeVideoPath) {
+      toast = { kind: 'err', text: i18n.t.studio.errNoProject };
+      return;
+    }
+    if (!isTauriRuntime()) {
+      toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    const targetPath = activeVideoPath;
+    runningAutoQc = true;
+    try {
+      const rep = await api.runVideoAutoQc(targetPath);
+      if (studioMounted && activeVideoPath === targetPath) {
+        autoQcReport = rep;
+      }
+    } catch (err) {
+      toast = { kind: 'err', text: String(err) };
+    } finally {
+      runningAutoQc = false;
+    }
   }
 
   async function dispatchPublish(immediate: boolean) {
@@ -3054,6 +3248,8 @@
   }
 </script>
 
+<svelte:window onkeydown={handleStudioKeydown} />
+
 <div class="studio view-enter">
   <header class="page-head">
     <div>
@@ -3152,6 +3348,24 @@
           <div class="head-btn-row">
             <button
               type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={handleUndo}
+              disabled={!canUndo}
+              title={`${i18n.t.studio.undoBtn} (Ctrl+Z) · ${i18n.t.studio.shortcutsHint}`}
+            >
+              {i18n.t.studio.undoBtn}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost"
+              onclick={handleRedo}
+              disabled={!canRedo}
+              title={`${i18n.t.studio.redoBtn} (Ctrl+Y)`}
+            >
+              {i18n.t.studio.redoBtn}
+            </button>
+            <button
+              type="button"
               class="btn btn-sm"
               onclick={runWhisperTranscribe}
               disabled={!project || Boolean(busyMessage)}
@@ -3202,6 +3416,7 @@
               {trackingBusy}
               {manualFocusCount}
               onRangeChange={(s, e) => {
+                recordHistoryBeforeEdit();
                 clipStart = s;
                 clipEnd = e;
                 trackKeyframes = [];
@@ -3549,6 +3764,11 @@
       bind:thAttachVideo
       bind:thTopicTag
       bind:thReplyControl
+      bind:thIsMadeWithAi
+      {preflightReport}
+      {runningPreflight}
+      {autoQcReport}
+      {runningAutoQc}
       {renderedClips}
       bind:renderedClip
       bind:publishMediaOverrides
@@ -3582,6 +3802,9 @@
       onApplyCampaignPreset={applyCampaignPreset}
       onDispatchBatch={dispatchBatch}
       onDispatchDripCampaign={dispatchDripCampaign}
+      onRunPreflight={runStudioPreflight}
+      onRunAutoQc={runStudioAutoQc}
+      {onOpenSettings}
     />
   </div>
 

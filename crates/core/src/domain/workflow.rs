@@ -371,6 +371,7 @@ mod tests {
                 topic_tag: None,
                 reply_control: "everyone".into(),
                 extra_posts: Vec::new(),
+                is_made_with_ai: false,
             }),
         };
         assert!(ScheduleJobRequest::new(text_only_threads).validate().is_ok());
@@ -386,6 +387,7 @@ mod tests {
                 topic_tag: None,
                 reply_control: "everyone".into(),
                 extra_posts: Vec::new(),
+                is_made_with_ai: false,
             }),
         };
         assert_eq!(

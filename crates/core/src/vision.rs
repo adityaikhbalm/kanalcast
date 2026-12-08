@@ -350,6 +350,15 @@ where
     Ok(installed_paths)
 }
 
+pub fn clear_vision_cache() {
+    if let Ok(mut cache) = model_cache().lock() {
+        cache.clear();
+    }
+    if let Ok(mut failed) = failed_model_cache().lock() {
+        failed.clear();
+    }
+}
+
 pub fn delete_vision_model(model_id: &str) -> Result<bool> {
     let spec = find_vision_model(model_id).ok_or_else(|| {
         KanalCastError::Config(format!("Unknown vision ONNX model '{model_id}'."))

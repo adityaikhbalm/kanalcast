@@ -289,6 +289,24 @@
     }
   }
 
+  export function togglePlay() {
+    if (!videoEl) return;
+    if (videoEl.paused) {
+      void videoEl.play().catch(() => {});
+    } else {
+      pause();
+    }
+  }
+
+  export function seekBy(deltaSec: number) {
+    const base = videoEl ? videoEl.currentTime : currentTime;
+    seekTo(base + deltaSec);
+  }
+
+  export function getCurrentTime(): number {
+    return videoEl ? videoEl.currentTime : currentTime;
+  }
+
   function handleLoadedMetadata() {
     if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
       videoNaturalW = videoEl.videoWidth;

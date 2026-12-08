@@ -1,10 +1,12 @@
-use crate::config::{data_dir, AppConfig};
+use crate::config::{data_dir, validate_alert_webhook_url, AppConfig};
 use crate::db::Database;
 use crate::error::{KanalCastError, Result};
-use crate::http::{kanalcast_temp_dir, sanitize_error_text, validate_https_url_hosts};
+use crate::http::{
+    api_client, kanalcast_temp_dir, sanitize_error_text, validate_https_url_hosts,
+};
 use crate::models::{
-    JobStatus, Platform, PlatformPayload, PublishOutcome, ScheduledJob, VideoMetricSnapshot,
-    YoutubeTrendingPulse, YoutubeTrendingSample,
+    JobAttemptRecord, JobStatus, Platform, PlatformPayload, PublishErrorCategory, PublishOutcome,
+    ScheduledJob, VideoMetricSnapshot, YoutubeTrendingPulse, YoutubeTrendingSample,
 };
 use crate::platforms::meta::{MediaSource, MetaClient};
 use crate::platforms::threads::ThreadsClient;
@@ -182,8 +184,148 @@ fn is_terminal_status(st: JobStatus) -> bool {
     )
 }
 
+/// Classifies publish errors into structured categories and extracts any HTTP status code
+/// so UI & schedulers can prevent duplicate posts on ambiguous network drops and suggest fixes.
+pub fn classify_publish_error(err: &KanalCastError) -> (PublishErrorCategory, Option<u16>, String) {
+    let raw = sanitize_error_text(&err.to_string(), 350);
+    let lower = raw.to_ascii_lowercase();
+    let http_status = extract_http_status_code(&lower);
+
+    let category = match err {
+        KanalCastError::Http(_) => PublishErrorCategory::NetworkAmbiguous,
+        KanalCastError::Media(_) | KanalCastError::Validation(_) => {
+            PublishErrorCategory::MediaInvalid
+        }
+        KanalCastError::Config(_) => PublishErrorCategory::AuthExpired,
+        _ => {
+            if http_status == Some(401)
+                || lower.contains("invalid_grant")
+                || lower.contains("token expired")
+                || lower.contains("session expired")
+                || lower.contains("error validating access token")
+                || lower.contains("sub:463")
+                || lower.contains("oauth") && lower.contains("expired")
+            {
+                PublishErrorCategory::AuthExpired
+            } else if http_status == Some(429)
+                || lower.contains("rate limit")
+                || lower.contains("too many requests")
+                || lower.contains("spam_risk_too_many_posts")
+            {
+                PublishErrorCategory::RateLimited
+            } else if lower.contains("quotaexceeded")
+                || lower.contains("quota exceeded")
+                || lower.contains("daily limit")
+                || lower.contains("limit reached")
+            {
+                PublishErrorCategory::QuotaExceeded
+            } else if http_status == Some(403)
+                || lower.contains("permission")
+                || lower.contains("unauthorized")
+                || lower.contains("audit")
+                || lower.contains("self_only")
+            {
+                PublishErrorCategory::PermissionDenied
+            } else if lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("connection reset")
+                || lower.contains("broken pipe")
+                || http_status.map(|c| c >= 500).unwrap_or(false)
+            {
+                PublishErrorCategory::NetworkAmbiguous
+            } else if lower.contains("codec")
+                || lower.contains("aspect ratio")
+                || lower.contains("duration")
+                || lower.contains("unsupported video")
+                || lower.contains("file is empty")
+            {
+                PublishErrorCategory::MediaInvalid
+            } else {
+                PublishErrorCategory::Unknown
+            }
+        }
+    };
+    (category, http_status, raw)
+}
+
+fn extract_http_status_code(lower: &str) -> Option<u16> {
+    for code in [400u16, 401, 403, 404, 413, 415, 422, 429, 500, 502, 503, 504] {
+        let needle_paren = format!("({code}");
+        let needle_space = format!(" {code} ");
+        let needle_slash = format!("{code}/");
+        if lower.contains(&needle_paren)
+            || lower.contains(&needle_space)
+            || lower.contains(&needle_slash)
+        {
+            return Some(code);
+        }
+    }
+    None
+}
+
+async fn send_failure_alert_webhook(
+    cfg: &AppConfig,
+    job: &ScheduledJob,
+    category: PublishErrorCategory,
+    safe_msg: &str,
+) {
+    let Ok(url) = validate_alert_webhook_url(&cfg.alert_webhook_url) else {
+        return;
+    };
+    if url.is_empty() {
+        return;
+    }
+    let summary = format!(
+        "[KanalCast] {} publish {} (job {}): [{}] {} | Hint: {}",
+        job.platform,
+        job.status.as_str(),
+        &job.id[..job.id.len().min(8)],
+        category.as_str(),
+        sanitize_error_text(safe_msg, 220),
+        category.remediation_hint(),
+    );
+    let client = api_client();
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("discord.com") || lower.contains("discordapp.com") {
+        let _ = client
+            .post(&url)
+            .json(&serde_json::json!({ "content": summary }))
+            .send()
+            .await;
+    } else if lower.contains("hooks.slack.com") || lower.contains("api.telegram.org") {
+        let _ = client
+            .post(&url)
+            .json(&serde_json::json!({ "text": summary }))
+            .send()
+            .await;
+    }
+}
+
+fn record_attempt_safe(
+    db: Option<&Database>,
+    job: &ScheduledJob,
+    http_status: Option<u16>,
+    error_category: Option<PublishErrorCategory>,
+    message: &str,
+    outcome: &str,
+) {
+    if let Some(database) = db {
+        let _ = database.record_job_attempt(&JobAttemptRecord {
+            id: Uuid::new_v4().to_string(),
+            job_id: job.id.clone(),
+            profile_id: job.profile_id.clone(),
+            attempt_no: job.attempts.max(1),
+            attempted_at: Utc::now(),
+            http_status,
+            error_category,
+            message: sanitize_error_text(message, 400),
+            outcome: outcome.to_string(),
+        });
+    }
+}
+
 /// Converts any jobs left stuck in `Publishing` (e.g. after an abrupt app close/crash) into
-/// `Failed` on startup so users can inspect/verify on the platform and retry safely.
+/// `NeedsReview` on startup so users can inspect/verify on the platform before retrying safely.
 pub fn recover_stuck_publishing_jobs(db: &Database) -> usize {
     let Ok(jobs) = db.list_jobs(Some(JobStatus::Publishing)) else {
         return 0;
@@ -192,15 +334,22 @@ pub fn recover_stuck_publishing_jobs(db: &Database) -> usize {
         return 0;
     }
     let now = Utc::now();
+    let msg = "Interrupted while publishing (app closed or crashed). Verify on the platform before retrying.";
     let updated: Vec<ScheduledJob> = jobs
         .into_iter()
         .map(|mut job| {
-            job.status = JobStatus::Failed;
-            job.error_message = Some(
-                "Interrupted while publishing (app closed or crashed). Verify on the platform before retrying."
-                    .into(),
-            );
+            job.status = JobStatus::NeedsReview;
+            job.error_category = Some(PublishErrorCategory::NetworkAmbiguous);
+            job.error_message = Some(msg.into());
             job.updated_at = now;
+            record_attempt_safe(
+                Some(db),
+                &job,
+                None,
+                Some(PublishErrorCategory::NetworkAmbiguous),
+                msg,
+                "needs_review",
+            );
             job
         })
         .collect();
@@ -351,6 +500,7 @@ pub async fn schedule_job(
     let mut job = ScheduledJob {
         id: Uuid::new_v4().to_string(),
         project_id: req.project_id,
+        profile_id: "default".into(),
         platform,
         status: JobStatus::Draft,
         scheduled_for: req.scheduled_for,
@@ -361,6 +511,8 @@ pub async fn schedule_job(
         remote_post_id: None,
         release_url: None,
         error_message: None,
+        error_category: None,
+        idempotency_key: Some(Uuid::new_v4().simple().to_string()),
         attempts: 0,
         created_at: now,
         updated_at: now,
@@ -380,6 +532,7 @@ pub async fn schedule_job(
         }
 
         job.status = JobStatus::Publishing;
+        job.attempts += 1;
         job.updated_at = Utc::now();
         db.upsert_job(&job)?;
 
@@ -392,20 +545,44 @@ pub async fn schedule_job(
                 } else {
                     JobStatus::Published
                 };
-                if !outcome.notes.is_empty() {
-                    job.error_message = Some(sanitize_error_text(&outcome.notes.join(" | "), 400));
-                }
+                job.error_category = None;
+                let note_msg = if outcome.notes.is_empty() {
+                    "Published successfully.".to_string()
+                } else {
+                    let s = sanitize_error_text(&outcome.notes.join(" | "), 400);
+                    job.error_message = Some(s.clone());
+                    s
+                };
                 cleanup_r2_if_any(cfg, &mut job).await;
                 job.updated_at = Utc::now();
                 db.upsert_job(&job)?;
+                record_attempt_safe(Some(db), &job, Some(200), None, &note_msg, "ok");
                 return Ok(job);
             }
             Err(err) => {
-                job.status = JobStatus::Failed;
-                job.attempts += 1;
-                job.error_message = Some(sanitize_error_text(&err.to_string(), 350));
+                let (cat, http_code, safe_err) = classify_publish_error(&err);
+                job.status = if cat == PublishErrorCategory::NetworkAmbiguous {
+                    JobStatus::NeedsReview
+                } else {
+                    JobStatus::Failed
+                };
+                job.error_category = Some(cat);
+                job.error_message = Some(safe_err.clone());
                 job.updated_at = Utc::now();
                 db.upsert_job(&job)?;
+                record_attempt_safe(
+                    Some(db),
+                    &job,
+                    http_code,
+                    Some(cat),
+                    &safe_err,
+                    if job.status == JobStatus::NeedsReview {
+                        "needs_review"
+                    } else {
+                        "failed"
+                    },
+                );
+                send_failure_alert_webhook(cfg, &job, cat, &safe_err).await;
                 return Err(err);
             }
         }
@@ -512,6 +689,7 @@ pub async fn run_due_queue_with_options(
                 } else {
                     JobStatus::Published
                 };
+                job.error_category = None;
                 job.error_message = if outcome.notes.is_empty() {
                     None
                 } else {
@@ -519,6 +697,14 @@ pub async fn run_due_queue_with_options(
                 };
                 job.updated_at = Utc::now();
                 cleanup_r2_if_any(cfg, job).await;
+                record_attempt_safe(
+                    db,
+                    job,
+                    Some(200),
+                    None,
+                    job.error_message.as_deref().unwrap_or("Published successfully."),
+                    "ok",
+                );
                 published += 1;
                 notes.push(format!(
                     "[OK] {} ({}) -> {}",
@@ -528,19 +714,49 @@ pub async fn run_due_queue_with_options(
                 ));
             }
             Err(err) => {
-                let safe_err = sanitize_error_text(&err.to_string(), 350);
+                let (cat, http_code, safe_err) = classify_publish_error(&err);
+                job.error_category = Some(cat);
                 job.error_message = Some(safe_err.clone());
-                job.status = if job.attempts >= 3 {
+                job.status = if cat == PublishErrorCategory::NetworkAmbiguous {
+                    // Never auto-retry ambiguous network failures to avoid duplicate posts.
+                    JobStatus::NeedsReview
+                } else if job.attempts >= 3
+                    || matches!(
+                        cat,
+                        PublishErrorCategory::AuthExpired
+                            | PublishErrorCategory::MediaInvalid
+                            | PublishErrorCategory::PermissionDenied
+                    )
+                {
                     cleanup_r2_if_any(cfg, job).await;
                     JobStatus::Failed
                 } else {
                     JobStatus::ScheduledQueue
                 };
                 job.updated_at = Utc::now();
+                record_attempt_safe(
+                    db,
+                    job,
+                    http_code,
+                    Some(cat),
+                    &safe_err,
+                    if job.status == JobStatus::NeedsReview {
+                        "needs_review"
+                    } else {
+                        "failed"
+                    },
+                );
+                if matches!(job.status, JobStatus::Failed | JobStatus::NeedsReview) {
+                    send_failure_alert_webhook(cfg, job, cat, &safe_err).await;
+                }
                 failed += 1;
                 notes.push(format!(
-                    "[ERR] {} ({}) attempt {}: {}",
-                    job.platform, job.id, job.attempts, safe_err
+                    "[ERR:{}] {} ({}) attempt {}: {}",
+                    cat.as_str(),
+                    job.platform,
+                    job.id,
+                    job.attempts,
+                    safe_err
                 ));
             }
         }
@@ -648,6 +864,7 @@ pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<S
 
     job.status = JobStatus::Publishing;
     job.error_message = None;
+    job.error_category = None;
     job.attempts += 1;
     job.updated_at = Utc::now();
     db.upsert_job(&job)?;
@@ -661,24 +878,105 @@ pub async fn retry_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<S
             } else {
                 JobStatus::Published
             };
+            job.error_category = None;
             if !outcome.notes.is_empty() {
                 job.error_message = Some(sanitize_error_text(&outcome.notes.join(" | "), 400));
             }
             cleanup_r2_if_any(cfg, &mut job).await;
             job.updated_at = Utc::now();
             db.upsert_job(&job)?;
+            record_attempt_safe(
+                Some(db),
+                &job,
+                Some(200),
+                None,
+                job.error_message.as_deref().unwrap_or("Retry published successfully."),
+                "ok",
+            );
             let _ = sync_queue_with_r2(db, cfg, &[]).await;
             Ok(job)
         }
         Err(err) => {
-            job.status = JobStatus::Failed;
-            job.error_message = Some(sanitize_error_text(&err.to_string(), 350));
+            let (cat, http_code, safe_err) = classify_publish_error(&err);
+            job.status = if cat == PublishErrorCategory::NetworkAmbiguous {
+                JobStatus::NeedsReview
+            } else {
+                JobStatus::Failed
+            };
+            job.error_category = Some(cat);
+            job.error_message = Some(safe_err.clone());
             job.updated_at = Utc::now();
             db.upsert_job(&job)?;
+            record_attempt_safe(
+                Some(db),
+                &job,
+                http_code,
+                Some(cat),
+                &safe_err,
+                if job.status == JobStatus::NeedsReview {
+                    "needs_review"
+                } else {
+                    "failed"
+                },
+            );
+            send_failure_alert_webhook(cfg, &job, cat, &safe_err).await;
             let _ = sync_queue_with_r2(db, cfg, &[]).await;
             Err(err)
         }
     }
+}
+
+/// Resolves a `NeedsReview` job after the user inspects the target platform:
+/// either confirms it is already live (`Published`) or marks it `Failed` so it can be retried.
+pub async fn resolve_needs_review_job(
+    db: &Database,
+    cfg: &AppConfig,
+    job_id: &str,
+    mark_published: bool,
+    release_url: Option<String>,
+) -> Result<ScheduledJob> {
+    let mut job = db
+        .get_job(job_id)?
+        .ok_or_else(|| KanalCastError::Validation(format!("Job '{job_id}' not found.")))?;
+    if job.status != JobStatus::NeedsReview {
+        return Err(KanalCastError::Validation(
+            "Only jobs in Needs Review status can be resolved here.".into(),
+        ));
+    }
+    if mark_published {
+        job.status = JobStatus::Published;
+        job.error_message = None;
+        job.error_category = None;
+        if let Some(ref url) = release_url {
+            if let Some(clean) = sanitize_release_url(url) {
+                job.release_url = Some(clean);
+            }
+        }
+        cleanup_r2_if_any(cfg, &mut job).await;
+        record_attempt_safe(
+            Some(db),
+            &job,
+            None,
+            None,
+            "Verified as published on platform by user.",
+            "ok",
+        );
+    } else {
+        job.status = JobStatus::Failed;
+        job.error_message = Some("Confirmed not published on platform; ready to retry.".into());
+        record_attempt_safe(
+            Some(db),
+            &job,
+            None,
+            job.error_category,
+            "Confirmed not live on platform by user; unlocked for retry.",
+            "failed",
+        );
+    }
+    job.updated_at = Utc::now();
+    db.upsert_job(&job)?;
+    let _ = sync_queue_with_r2(db, cfg, &[]).await;
+    Ok(job)
 }
 
 async fn execute_job_publish(
@@ -1017,6 +1315,7 @@ mod tests {
         let make = |status: JobStatus, updated_offset_secs: i64| ScheduledJob {
             id: "j1".into(),
             project_id: None,
+            profile_id: "default".into(),
             platform: Platform::Threads,
             status,
             scheduled_for: now,
@@ -1029,10 +1328,13 @@ mod tests {
                 topic_tag: None,
                 reply_control: "everyone".into(),
                 extra_posts: vec![],
+                is_made_with_ai: false,
             }),
             remote_post_id: None,
             release_url: None,
             error_message: None,
+            error_category: None,
+            idempotency_key: None,
             attempts: 0,
             created_at: now,
             updated_at: now + chrono::Duration::seconds(updated_offset_secs),
@@ -1069,6 +1371,7 @@ mod tests {
         let make = |status: JobStatus, updated_offset_secs: i64| ScheduledJob {
             id: "j_resched".into(),
             project_id: None,
+            profile_id: "default".into(),
             platform: Platform::Threads,
             status,
             scheduled_for: now,
@@ -1081,10 +1384,13 @@ mod tests {
                 topic_tag: None,
                 reply_control: "everyone".into(),
                 extra_posts: vec![],
+                is_made_with_ai: false,
             }),
             remote_post_id: None,
             release_url: None,
             error_message: None,
+            error_category: None,
+            idempotency_key: None,
             attempts: 0,
             created_at: now,
             updated_at: now + chrono::Duration::seconds(updated_offset_secs),
@@ -1098,13 +1404,14 @@ mod tests {
     }
 
     #[test]
-    fn recover_stuck_publishing_jobs_marks_interrupted_jobs_failed() {
+    fn recover_stuck_publishing_jobs_marks_interrupted_jobs_needs_review() {
         let tmp_db = kanalcast_temp_dir().join(format!("test_recover_{}.db", Uuid::new_v4()));
         let db = Database::open(&tmp_db).expect("open temp db");
         let now = Utc::now();
         let stuck = ScheduledJob {
             id: "j_stuck".into(),
             project_id: None,
+            profile_id: "default".into(),
             platform: Platform::Youtube,
             status: JobStatus::Publishing,
             scheduled_for: now,
@@ -1117,10 +1424,13 @@ mod tests {
                 topic_tag: None,
                 reply_control: "everyone".into(),
                 extra_posts: vec![],
+                is_made_with_ai: false,
             }),
             remote_post_id: None,
             release_url: None,
             error_message: None,
+            error_category: None,
+            idempotency_key: Some("idem-stuck".into()),
             attempts: 1,
             created_at: now,
             updated_at: now,
@@ -1129,9 +1439,34 @@ mod tests {
         let count = recover_stuck_publishing_jobs(&db);
         assert_eq!(count, 1);
         let reloaded = db.get_job("j_stuck").expect("get").expect("present");
-        assert_eq!(reloaded.status, JobStatus::Failed);
+        assert_eq!(reloaded.status, JobStatus::NeedsReview);
+        assert_eq!(reloaded.error_category, Some(PublishErrorCategory::NetworkAmbiguous));
         assert!(reloaded.error_message.unwrap_or_default().contains("Interrupted"));
+        assert_eq!(db.list_job_attempts("j_stuck").unwrap().len(), 1);
         let _ = std::fs::remove_file(&tmp_db);
+    }
+
+    #[test]
+    fn classify_publish_error_maps_auth_rate_quota_and_network() {
+        let auth_err = KanalCastError::PlatformApi {
+            platform: "meta".into(),
+            message: "Error validating access token (401) sub:463".into(),
+        };
+        assert_eq!(classify_publish_error(&auth_err).0, PublishErrorCategory::AuthExpired);
+        assert_eq!(classify_publish_error(&auth_err).1, Some(401));
+
+        let rate_err = KanalCastError::PlatformApi {
+            platform: "tiktok".into(),
+            message: "Request failed (429): spam_risk_too_many_posts".into(),
+        };
+        assert_eq!(classify_publish_error(&rate_err).0, PublishErrorCategory::RateLimited);
+        assert_eq!(classify_publish_error(&rate_err).1, Some(429));
+
+        let quota_err = KanalCastError::PlatformApi {
+            platform: "youtube".into(),
+            message: "403/quotaExceeded daily limit".into(),
+        };
+        assert_eq!(classify_publish_error(&quota_err).0, PublishErrorCategory::QuotaExceeded);
     }
 
     #[test]
@@ -1140,6 +1475,7 @@ mod tests {
         let remote_job = ScheduledJob {
             id: "j_remote_evil".into(),
             project_id: None,
+            profile_id: "default".into(),
             platform: Platform::Youtube,
             status: JobStatus::ScheduledQueue,
             scheduled_for: now,
@@ -1166,6 +1502,8 @@ mod tests {
             remote_post_id: None,
             release_url: None,
             error_message: None,
+            error_category: None,
+            idempotency_key: None,
             attempts: 0,
             created_at: now,
             updated_at: now,
