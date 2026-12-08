@@ -1,11 +1,20 @@
-use crate::config::{data_dir, AppConfig};
+use crate::config::data_dir;
+#[cfg(target_os = "windows")]
+use crate::config::AppConfig;
 use crate::error::{KanalCastError, Result};
+#[cfg(target_os = "windows")]
 use crate::http::download_client;
 use crate::models::FfmpegDownloadProgress;
+#[cfg(target_os = "windows")]
 use crate::process_guard::BackgroundConcurrency;
+#[cfg(target_os = "windows")]
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "windows", test))]
 use std::io::Read;
-use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "windows", test))]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(target_os = "windows")]
 use tokio::io::AsyncWriteExt;
 
 pub const FFMPEG_WINDOWS_VERSION: &str = "9.1";
@@ -13,6 +22,7 @@ pub const FFMPEG_WINDOWS_ZIP_URL: &str =
     "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip";
 pub const FFMPEG_WINDOWS_ZIP_SHA256: &str =
     "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd";
+#[cfg(target_os = "windows")]
 const FFMPEG_WINDOWS_FALLBACK_SIZE: u64 = 119_467_219;
 
 pub fn managed_ffmpeg_dir() -> Result<PathBuf> {
@@ -32,6 +42,7 @@ pub fn managed_ffmpeg_paths() -> Result<(PathBuf, PathBuf)> {
 
 /// Safely extracts ONLY `ffmpeg.exe` and `ffprobe.exe` from a verified FFmpeg essentials `.zip`
 /// into `target_dir`, ignoring all other entries and neutralizing any Zip Slip path segments.
+#[cfg(any(target_os = "windows", test))]
 fn extract_ffmpeg_binaries_from_zip(zip_path: &Path, target_dir: &Path) -> Result<(PathBuf, PathBuf)> {
     std::fs::create_dir_all(target_dir)?;
     let file = std::fs::File::open(zip_path)?;
@@ -129,9 +140,9 @@ where
     #[cfg(not(target_os = "windows"))]
     {
         let _ = &mut on_progress;
-        return Err(KanalCastError::Config(
+        Err(KanalCastError::Config(
             "One-click FFmpeg installer currently targets Windows builds; install ffmpeg via your OS package manager.".into(),
-        ));
+        ))
     }
 
     #[cfg(target_os = "windows")]
