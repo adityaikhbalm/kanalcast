@@ -41,10 +41,15 @@ jobs:
       - name: Cache Cargo
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Verify FFmpeg availability
+      - name: Ensure FFmpeg is available
         run: |
-          set -o pipefail
-          ffmpeg -version | head -n 1
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg_out="$(ffmpeg -version)"
+          printf '%s\n' "${ffmpeg_out%%$'\n'*}"
 
       - name: Run Rust clippy lints (core with vision-onnx)
         run: cargo clippy --locked -p kanalcast-core --all-targets -- -D warnings
