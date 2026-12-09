@@ -345,4 +345,23 @@ async fn scheduler_guards_needs_review_publishing_and_clears_native_timestamps()
     } else {
         panic!("expected youtube payload");
     }
+
+    // fb.watch short Facebook video URLs are accepted as valid release URLs.
+    assert!(sanitize_release_url("https://fb.watch/abc123XYZ/").is_some());
+
+    // Boot-time cutoff protects freshly started Publishing jobs from startup recovery.
+    let boot = now + chrono::Duration::seconds(10);
+    let mut fresh_pub = mk_job("j_fresh_pub", JobStatus::Publishing);
+    fresh_pub.updated_at = boot + chrono::Duration::seconds(5);
+    db.upsert_job(&fresh_pub).unwrap();
+    let recovered = recover_stuck_publishing_jobs_before(&db, Some(boot));
+    assert_eq!(recovered, 1);
+    assert_eq!(
+        db.get_job("j_pub").unwrap().unwrap().status,
+        JobStatus::NeedsReview
+    );
+    assert_eq!(
+        db.get_job("j_fresh_pub").unwrap().unwrap().status,
+        JobStatus::Publishing
+    );
 }

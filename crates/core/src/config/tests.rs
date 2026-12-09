@@ -294,3 +294,37 @@ fn binary_path_validator_rejects_sibling_bin_prefix_bypass() {
         "bin_evil sibling prefix must never satisfy managed bin directory check"
     );
 }
+
+#[test]
+fn partial_config_toml_deserializes_and_cross_machine_backup_resets_ffmpeg_path() {
+    let partial: AppConfig = toml::from_str("timezone = \"Asia/Singapore\"\n").unwrap();
+    assert_eq!(partial.timezone, "Asia/Singapore");
+    assert_eq!(partial.tiktok_post_mode, "UPLOAD");
+
+    let src_dir = std::env::temp_dir().join(format!("kanalcast-cross-src-{}", Uuid::new_v4()));
+    let dst_dir = std::env::temp_dir().join(format!("kanalcast-cross-dst-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&dst_dir).unwrap();
+
+    let cfg = AppConfig {
+        timezone: "Asia/Jakarta".to_string(),
+        ffmpeg_bin: r"C:\Users\Alice\AppData\Roaming\kanalcast\bin\ffmpeg.exe".to_string(),
+        ffprobe_bin: r"C:\Users\Alice\AppData\Roaming\kanalcast\bin\ffprobe.exe".to_string(),
+        ..AppConfig::default()
+    };
+    std::fs::write(
+        src_dir.join("config.toml"),
+        toml::to_string_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+    let archive = src_dir.join("cross_machine.kcbkp.zip");
+    export_workspace_backup_from_dir(&src_dir, &archive, None).unwrap();
+
+    import_workspace_backup_into_dir(&dst_dir, &archive, None).unwrap();
+    let restored = AppConfig::load_from_path(&dst_dir.join("config.toml"), false).unwrap();
+    assert_eq!(restored.ffmpeg_bin, detect_default_binary("ffmpeg"));
+    assert_eq!(restored.ffprobe_bin, detect_default_binary("ffprobe"));
+
+    let _ = std::fs::remove_dir_all(&src_dir);
+    let _ = std::fs::remove_dir_all(&dst_dir);
+}

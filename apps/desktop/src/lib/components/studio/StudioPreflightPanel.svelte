@@ -11,6 +11,7 @@
     hasActiveVideo: boolean;
     onRunPreflight: () => Promise<void> | void;
     onRunAutoQc: () => Promise<void> | void;
+    onCancelAutoQc?: () => Promise<void> | void;
     onOpenSettings?: (subTab: 'accounts' | 'advanced') => void;
   }
 
@@ -22,6 +23,7 @@
     hasActiveVideo,
     onRunPreflight,
     onRunAutoQc,
+    onCancelAutoQc,
     onOpenSettings,
   }: Props = $props();
 
@@ -80,6 +82,16 @@
           {runningAutoQc ? i18n.t.studio.autoQcRunningBtn : i18n.t.studio.autoQcBtn}
         </span>
       </button>
+      {#if runningAutoQc && onCancelAutoQc}
+        <button
+          type="button"
+          class="btn btn-sm btn-danger"
+          onclick={() => void onCancelAutoQc()}
+        >
+          <Icon name="close" size={13} />
+          <span>{i18n.t.studio.autoQcCancelBtn}</span>
+        </button>
+      {/if}
     </div>
   </div>
 

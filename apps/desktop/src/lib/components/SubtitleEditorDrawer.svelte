@@ -30,7 +30,6 @@
     cues = parseSrtBlocks(srtContent);
     editedByIndex.clear();
     page = 0;
-    editVersion += 1;
   });
 
   let visibleCues = $derived.by(() => {

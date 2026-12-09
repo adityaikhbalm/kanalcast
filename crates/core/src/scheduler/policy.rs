@@ -16,6 +16,7 @@ const ALLOWED_RELEASE_HOSTS: &[&str] = &[
     "youtu.be",
     "instagram.com",
     "facebook.com",
+    "fb.watch",
     "threads.net",
     "threads.com",
     "tiktok.com",
@@ -297,17 +298,30 @@ pub(super) fn record_attempt_safe(
 }
 
 /// Converts any jobs left stuck in `Publishing` (e.g. after an abrupt app close/crash) into
-/// `NeedsReview` on startup so users can inspect/verify on the platform before retrying safely.
+/// `NeedsReview` so users can inspect/verify on the platform before retrying safely.
 pub fn recover_stuck_publishing_jobs(db: &Database) -> usize {
+    recover_stuck_publishing_jobs_before(db, None)
+}
+
+/// Converts stuck `Publishing` jobs whose `updated_at < started_before` (when provided) into
+/// `NeedsReview`, preventing startup recovery from interrupting a publish triggered right after boot.
+pub fn recover_stuck_publishing_jobs_before(
+    db: &Database,
+    started_before: Option<chrono::DateTime<Utc>>,
+) -> usize {
     let Ok(jobs) = db.list_jobs(Some(JobStatus::Publishing)) else {
         return 0;
     };
-    if jobs.is_empty() {
+    let stuck: Vec<ScheduledJob> = jobs
+        .into_iter()
+        .filter(|job| started_before.map(|cutoff| job.updated_at < cutoff).unwrap_or(true))
+        .collect();
+    if stuck.is_empty() {
         return 0;
     }
     let now = Utc::now();
     let msg = "Interrupted while publishing (app closed or crashed). Verify on the platform before retrying.";
-    let updated: Vec<ScheduledJob> = jobs
+    let updated: Vec<ScheduledJob> = stuck
         .into_iter()
         .map(|mut job| {
             job.status = JobStatus::NeedsReview;

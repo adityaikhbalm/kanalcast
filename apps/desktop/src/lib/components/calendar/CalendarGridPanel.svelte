@@ -114,8 +114,10 @@
         <div
           class="week-col {day.isToday ? 'today' : ''} {selectedDateKey === day.key ? 'selected' : ''} {dropTargetDay === day.key ? 'drop-hover' : ''}"
           ondragover={(e) => handleDayDragOver(e, day.key)}
-          ondragleave={() => {
-            if (dropTargetDay === day.key) dropTargetDay = null;
+          ondragleave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropTargetDay === day.key) {
+              dropTargetDay = null;
+            }
           }}
           ondrop={(e) => handleDayDrop(e, day.key)}
           role="region"
@@ -213,8 +215,10 @@
           role="region"
           aria-label={cell.key}
           ondragover={(e) => handleDayDragOver(e, cell.key)}
-          ondragleave={() => {
-            if (dropTargetDay === cell.key) dropTargetDay = null;
+          ondragleave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropTargetDay === cell.key) {
+              dropTargetDay = null;
+            }
           }}
           ondrop={(e) => handleDayDrop(e, cell.key)}
         >
@@ -229,12 +233,14 @@
               <span class="day-count mono">{cell.jobs.length}</span>
             {/if}
           </button>
-          <div class="day-pills" role="list">
-            {#each cell.jobs.slice(0, 3) as cj}
-              <span
+          <div class="day-pills">
+            {#each cell.jobs.slice(0, 3) as cj (cj.id)}
+              <button
+                type="button"
                 class="day-pill {statusTagClass(cj.status)} {isJobDraggable(cj) ? 'draggable-chip' : ''}"
                 draggable={isJobDraggable(cj)}
-                role="listitem"
+                title={jobDisplayTitle(cj)}
+                onclick={() => onSelectDate(cell.key)}
                 ondragstart={(e) => handleJobDragStart(e, cj)}
                 ondragend={() => {
                   draggedJobId = null;
@@ -242,7 +248,7 @@
                 }}
               >
                 {jobShortPlatform(cj)}
-              </span>
+              </button>
             {/each}
           </div>
         </div>

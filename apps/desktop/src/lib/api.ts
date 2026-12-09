@@ -45,7 +45,7 @@ import type {
   WhisperStatus,
 } from './types';
 
-export const APP_VERSION = '0.4.2';
+export const APP_VERSION = '0.4.3';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -217,6 +217,7 @@ export const api = {
       verifier,
     }),
   discoverMetaIds: () => invoke<MetaDiscoveryResponse>('discover_meta_ids_cmd'),
+  discoverThreadsId: () => invoke<OAuthCompleteResult>('discover_threads_id_cmd'),
   oauthRefreshThreads: () => invoke<OAuthCompleteResult>('oauth_refresh_threads_cmd'),
   testLlm: () => invoke<string>('test_llm_cmd'),
   fetchLlmModels: (provider: string, baseUrl: string | null, useWhisperKey = false) =>

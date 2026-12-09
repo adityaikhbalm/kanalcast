@@ -200,15 +200,11 @@ impl MetaClient {
     }
 
     /// Detailed lookup of the user's Facebook Page ID and linked Instagram Professional
-    /// (Business or Creator) Account ID via Graph API `me/accounts`.
-    /// Queries both `instagram_business_account` and `connected_instagram_account` and returns
-    /// an actionable diagnostic when Meta returns an error or empty page list.
-    pub async fn discover_page_and_ig_ids_detailed(
-        &self,
-        access_token: &str,
-    ) -> MetaDiscoveryResult {
-        let resp: serde_json::Value = match self
-            .http
+    /// (Business or Creator) Account ID via Graph API `me/accounts` using only an access token
+    /// (no `META_APP_ID` / `META_APP_SECRET` required).
+    pub async fn discover_page_and_ig_ids_with_token(access_token: &str) -> MetaDiscoveryResult {
+        let http = api_client();
+        let (status, text, resp) = match http
             .get(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/me/accounts"
             ))
@@ -221,7 +217,7 @@ impl MetaClient {
             .await
         {
             Ok(r) => match read_response_json_capped(r, MAX_META_JSON_BYTES, "meta").await {
-                Ok((_, _, _, v)) => v,
+                Ok((st, _, body, v)) => (st, body, v),
                 Err(e) => {
                     return MetaDiscoveryResult {
                         diagnostic: Some(format!(
@@ -242,7 +238,28 @@ impl MetaClient {
             }
         };
 
+        if !status.is_success() && !resp["error"].is_object() {
+            return MetaDiscoveryResult {
+                diagnostic: Some(format!(
+                    "Meta /me/accounts failed ({status}): {}",
+                    error_snippet(&text, 240)
+                )),
+                ..Default::default()
+            };
+        }
+
         parse_meta_discovery_json(&resp)
+    }
+
+    /// Detailed lookup of the user's Facebook Page ID and linked Instagram Professional
+    /// (Business or Creator) Account ID via Graph API `me/accounts`.
+    /// Queries both `instagram_business_account` and `connected_instagram_account` and returns
+    /// an actionable diagnostic when Meta returns an error or empty page list.
+    pub async fn discover_page_and_ig_ids_detailed(
+        &self,
+        access_token: &str,
+    ) -> MetaDiscoveryResult {
+        Self::discover_page_and_ig_ids_with_token(access_token).await
     }
 
     /// Best-effort lookup of the user's Facebook Page ID and linked Instagram Business Account ID

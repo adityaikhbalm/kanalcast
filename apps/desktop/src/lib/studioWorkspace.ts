@@ -38,6 +38,7 @@ export function parseWorkspaceSnapshot(
     if (typeof parsed.project.id !== 'string' || !parsed.project.id.trim()) return null;
     const project = {
       ...parsed.project,
+      root_dir: typeof parsed.project.root_dir === 'string' ? parsed.project.root_dir : '',
       chapters: Array.isArray(parsed.project.chapters) ? parsed.project.chapters : [],
       recommended_clips: Array.isArray(parsed.project.recommended_clips)
         ? parsed.project.recommended_clips

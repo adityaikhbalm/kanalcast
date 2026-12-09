@@ -167,6 +167,62 @@ describe('studioPayloads pure helpers', () => {
     assert.equal(preset.hook_banner_text, 'Hook Atas');
     assert.equal(preset.custom_track_keyframes?.length, 1);
 
+    // Explicit null hook_banner_text on base preset must clear the hook instead of leaking state.
+    const clearedHookPreset = buildStudioClipPresetPayload(
+      samplePro(),
+      { hook_banner_text: null },
+      'sub.srt',
+    );
+    assert.equal(clearedHookPreset.hook_banner_text, null);
+
+    // Platform AI/compliance disclosures propagate cleanly into dispatch payloads.
+    const fields = {
+      ...sampleComposer(),
+      ytMadeForKids: true,
+      ytContainsSyntheticMedia: true,
+      igIsAiGenerated: true,
+      igIsTrialReel: true,
+      ttIsAigc: true,
+    };
+    const ytDisp = buildStudioTargetDispatch({
+      target: 'youtube',
+      videoPath: 'D:\\video.mp4',
+      fields,
+      config: null,
+      errNoVideo: 'no-video',
+      errNoThreadsText: 'no-text',
+    });
+    assert.ok(!('error' in ytDisp) && ytDisp.payload.kind === 'youtube');
+    if (!('error' in ytDisp) && ytDisp.payload.kind === 'youtube') {
+      assert.equal(ytDisp.payload.made_for_kids, true);
+      assert.equal(ytDisp.payload.contains_synthetic_media, true);
+    }
+    const igDisp = buildStudioTargetDispatch({
+      target: 'instagram',
+      videoPath: 'D:\\clip.mp4',
+      fields,
+      config: null,
+      errNoVideo: 'no-video',
+      errNoThreadsText: 'no-text',
+    });
+    assert.ok(!('error' in igDisp) && igDisp.payload.kind === 'instagram');
+    if (!('error' in igDisp) && igDisp.payload.kind === 'instagram') {
+      assert.equal(igDisp.payload.is_ai_generated, true);
+      assert.equal(igDisp.payload.is_trial_reel, true);
+    }
+    const ttDisp = buildStudioTargetDispatch({
+      target: 'tiktok',
+      videoPath: 'D:\\clip.mp4',
+      fields,
+      config: null,
+      errNoVideo: 'no-video',
+      errNoThreadsText: 'no-text',
+    });
+    assert.ok(!('error' in ttDisp) && ttDisp.payload.kind === 'tiktok');
+    if (!('error' in ttDisp) && ttDisp.payload.kind === 'tiktok') {
+      assert.equal(ttDisp.payload.is_aigc, true);
+    }
+
     const copy = formatActivePlatformCopy('youtube', sampleComposer());
     assert.ok(copy.includes('Judul Utama'));
     assert.ok(copy.includes('Tags: edukasi, sains, sejarah'));

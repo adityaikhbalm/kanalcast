@@ -52,21 +52,43 @@
   let savingConfig = $state(false);
   let savingSecretKey = $state<string | null>(null);
   let discoveringMetaIds = $state(false);
+  let discoveringThreadsId = $state(false);
   let visionStatus = $state.raw<VisionStatus | null>(null);
   let storageBreakdown = $state.raw<StorageBreakdown | null>(null);
   let msg = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let settingsMounted = true;
+
+  const BACKEND_OWNED_OAUTH_KEYS = new Set<keyof AppConfig>([
+    'youtube_token_mode',
+    'youtube_token_expires_at',
+    'meta_token_expires_at',
+    'threads_token_expires_at',
+    'tiktok_token_expires_at',
+  ]);
 
   $effect(() => {
     if (status?.config) {
       const normalized = normalizeConfig(status.config);
       const nextJson = JSON.stringify(normalized);
       if (nextJson !== lastSyncedJson) {
-        const shouldPreserveDraft = untrack(() => draft !== null && hasUnsavedChanges);
+        const prevSynced = untrack(() => lastSyncedConfig);
+        const curDraft = untrack(() => draft);
         lastSyncedConfig = { ...normalized };
         lastSyncedJson = nextJson;
-        if (!shouldPreserveDraft) {
+        if (!curDraft || !prevSynced) {
           draft = normalized;
+        } else {
+          // Field-level 3-way merge: preserve unsaved user edits while always adopting fresh
+          // backend OAuth metadata and auto-detected platform IDs for untouched fields.
+          const merged = { ...curDraft } as Record<string, unknown>;
+          const prevRec = prevSynced as unknown as Record<string, unknown>;
+          const nextRec = normalized as unknown as Record<string, unknown>;
+          for (const key of Object.keys(nextRec) as (keyof AppConfig)[]) {
+            if (BACKEND_OWNED_OAUTH_KEYS.has(key) || merged[key] === prevRec[key]) {
+              merged[key] = nextRec[key];
+            }
+          }
+          draft = merged as unknown as AppConfig;
         }
       }
     }
@@ -140,7 +162,11 @@
       return hint && hint !== 'INVALID_URL' ? hint : null;
     }
     try {
-      return await api.revealSecret(key);
+      const val = await api.revealSecret(key);
+      if (val === null && savedSecretSet.has(key)) {
+        msg = { kind: 'err', text: i18n.t.settings.revealEnvOnlyHint };
+      }
+      return val;
     } catch (e) {
       msg = { kind: 'err', text: String(e) };
       return null;
@@ -256,18 +282,46 @@
     }
   }
 
+  async function deleteNamedSecret(key: string): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return false;
+    }
+    savingSecretKey = key;
+    msg = null;
+    try {
+      await api.saveSecret(key, '');
+      inlineSecrets = { ...inlineSecrets, [key]: '' };
+      await onRefresh();
+      msg = { kind: 'ok', text: `${i18n.t.settings.secretDeletedPrefix} ${key}` };
+      return true;
+    } catch (e) {
+      msg = { kind: 'err', text: `${i18n.t.settings.secretFailPrefix} ${String(e)}` };
+      return false;
+    } finally {
+      savingSecretKey = null;
+    }
+  }
+
   async function flushPendingAccountSecrets(keys: string[]) {
     const toSave = keys
       .map((k) => [k, (inlineSecrets[k] ?? '').trim()] as const)
       .filter(([, v]) => v.length > 0);
     if (toSave.length === 0) return;
     const nextInline = { ...inlineSecrets };
-    for (const [k, v] of toSave) {
-      await api.saveSecret(k, v);
-      nextInline[k] = '';
+    let savedAny = false;
+    try {
+      for (const [k, v] of toSave) {
+        await api.saveSecret(k, v);
+        nextInline[k] = '';
+        savedAny = true;
+      }
+    } finally {
+      if (savedAny) {
+        inlineSecrets = nextInline;
+        await onRefresh();
+      }
     }
-    inlineSecrets = nextInline;
-    await onRefresh();
   }
 
   async function handleDiscoverMetaIds() {
@@ -295,6 +349,24 @@
       msg = { kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` };
     } finally {
       discoveringMetaIds = false;
+    }
+  }
+
+  async function handleDiscoverThreadsId() {
+    if (!isTauriRuntime()) {
+      msg = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
+      return;
+    }
+    discoveringThreadsId = true;
+    msg = null;
+    try {
+      const res = await api.discoverThreadsId();
+      await onRefresh();
+      msg = { kind: 'ok', text: res.message };
+    } catch (e) {
+      msg = { kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` };
+    } finally {
+      discoveringThreadsId = false;
     }
   }
 
@@ -346,11 +418,13 @@
       {savedSecretHints}
       {savingSecretKey}
       {discoveringMetaIds}
+      {discoveringThreadsId}
       onInlineSecretChange={handleInlineSecretChange}
       onSaveSecret={saveNamedSecret}
       onFlushAccountSecrets={flushPendingAccountSecrets}
       onSyncRedirectUri={syncSavedRedirectUri}
       onDiscoverMetaIds={handleDiscoverMetaIds}
+      onDiscoverThreadsId={handleDiscoverThreadsId}
       {onRefresh}
       onToast={(t) => (msg = t)}
     />
@@ -384,12 +458,15 @@
       {savedSecretHints}
       {savingSecretKey}
       {discoveringMetaIds}
+      {discoveringThreadsId}
       bind:storageBreakdown
       bind:visionStatus
       {onChangeLanguage}
       onDiscoverMetaIds={handleDiscoverMetaIds}
+      onDiscoverThreadsId={handleDiscoverThreadsId}
       onInlineSecretChange={handleInlineSecretChange}
       onSaveSecret={saveNamedSecret}
+      onDeleteSecret={deleteNamedSecret}
       onRevealSavedSecret={revealSavedSecret}
       onResetAfterRestore={resetAfterBackupRestore}
       {onRefresh}

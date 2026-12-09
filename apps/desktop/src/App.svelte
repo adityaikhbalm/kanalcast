@@ -110,8 +110,9 @@
 
   const SOCIAL_PLATFORMS = ['youtube', 'instagram', 'facebook', 'threads', 'tiktok'];
   let connectedPlatformsCount = $derived(
-    status?.credentials.filter((c) => SOCIAL_PLATFORMS.includes(c.platform) && c.has_token).length ??
-      0,
+    status?.credentials.filter(
+      (c) => SOCIAL_PLATFORMS.includes(c.platform) && c.configured && c.has_token,
+    ).length ?? 0,
   );
   let ffmpegReady = $derived(Boolean(status?.ffmpeg_version));
   let aiOrWhisperReady = $derived(
@@ -245,7 +246,7 @@
   }
 
   async function installAvailableUpdate() {
-    if (updateState.downloading) return;
+    if (updateState.checking || updateState.downloading) return;
     updateState = {
       ...updateState,
       downloading: true,
@@ -256,6 +257,7 @@
       await downloadAndInstallSignedUpdate((pct) => {
         updateState = { ...updateState, downloadPercent: pct };
       });
+      updateState = { ...updateState, downloading: false };
     } catch (err) {
       updateState = {
         ...updateState,
@@ -269,13 +271,9 @@
     if (!status?.config) return;
     const nextCfg = { ...status.config, auto_update_enabled: enabled };
     if (isTauriRuntime()) {
-      try {
-        const updated = await api.saveConfig(nextCfg);
-        if (status) {
-          status = { ...status, config: updated };
-        }
-      } catch (err) {
-        loadError = String(err);
+      const updated = await api.saveConfig(nextCfg);
+      if (status) {
+        status = { ...status, config: updated };
       }
     } else {
       status = { ...status, config: nextCfg };
@@ -359,6 +357,18 @@
     selectTab('studio');
   }
 
+  function handleConsumeExternalSlot(seq: number) {
+    if (seq === suggestedSlotSeq) {
+      suggestedSlot = '';
+    }
+  }
+
+  function handleConsumeTrendIdea(seq: number) {
+    if (seq === trendIdeaSeq) {
+      trendIdeaTitle = '';
+    }
+  }
+
   function selectTab(tab: NavTab) {
     activeTab = tab;
   }
@@ -422,6 +432,9 @@
               {#if updateState.downloading}
                 <span class="mono">({updateState.downloadPercent}%)</span>
               {/if}
+              {#if updateState.error && activeTab !== 'about'}
+                <span class="update-banner-err"> - {updateState.error}</span>
+              {/if}
             </span>
           </div>
           <div class="update-banner-actions">
@@ -433,7 +446,7 @@
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              disabled={updateState.downloading}
+              disabled={updateState.checking || updateState.downloading}
               onclick={() => void installAvailableUpdate()}
             >
               {updateState.downloading
@@ -450,6 +463,22 @@
               <Icon name="close" size={14} />
             </button>
           </div>
+        </div>
+      {/if}
+
+      {#if loadError && !(activeTab === 'dashboard' && !report)}
+        <div class="banner banner-danger update-banner" role="alert">
+          <div class="update-banner-body">
+            <span>{loadError}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            aria-label={i18n.t.chrome.dismissNotice}
+            onclick={() => (loadError = null)}
+          >
+            <Icon name="close" size={14} />
+          </button>
         </div>
       {/if}
 
@@ -527,6 +556,8 @@
             trendIdeaTitle={trendIdeaTitle}
             trendIdeaIsShort={trendIdeaIsShort}
             trendIdeaSeq={trendIdeaSeq}
+            onConsumeExternalSlot={handleConsumeExternalSlot}
+            onConsumeTrendIdea={handleConsumeTrendIdea}
             onJobCreated={refreshJobs}
             onRefreshStatus={refreshStatusAndReport}
             onIdleStateChange={(canUnmount) => (studioCanUnmountWhenIdle = canUnmount)}

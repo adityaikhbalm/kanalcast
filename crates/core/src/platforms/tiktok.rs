@@ -237,12 +237,14 @@ impl TiktokClient {
             });
         }
 
-        // Persist rotated refresh_token under the single-flight lock so concurrent tasks never
-        // overwrite or lose a freshly rotated token.
+        // Persist rotated refresh_token and updated refresh expiry/open_id under the single-flight
+        // lock so concurrent tasks never lose a rotated token or hit false expiry blocks.
         let mut effective_refresh = refresh.clone();
+        let mut rotated_token = false;
         if let Some(rotated) = resp["refresh_token"].as_str() {
             if !rotated.is_empty() && rotated != refresh {
                 effective_refresh = rotated.to_string();
+                rotated_token = true;
                 if SecretStore::prefer_env_overrides() {
                     tracing::warn!(
                         "TikTok rotated its refresh_token while running in CI/env-override mode; update the TIKTOK_REFRESH_TOKEN secret if subsequent runs fail."
@@ -251,6 +253,31 @@ impl TiktokClient {
                     SecretStore::set_async(SecretKey::TiktokRefreshToken, rotated.to_string())
                         .await?;
                 }
+            }
+        }
+        if !SecretStore::prefer_env_overrides() {
+            let new_refresh_expires_at = resp["refresh_expires_in"].as_u64().map(|secs| {
+                (Utc::now() + chrono::Duration::seconds(secs as i64)).to_rfc3339()
+            });
+            let returned_open_id = resp["open_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            if rotated_token || new_refresh_expires_at.is_some() || returned_open_id.is_some() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = crate::config::AppConfig::update(|c| {
+                        if let Some(exp) = new_refresh_expires_at {
+                            c.tiktok_token_expires_at = Some(exp);
+                        }
+                        if c.tiktok_open_id.trim().is_empty() {
+                            if let Some(oid) = returned_open_id {
+                                c.tiktok_open_id = oid;
+                            }
+                        }
+                    });
+                })
+                .await;
             }
         }
 

@@ -36,6 +36,11 @@ export interface StudioComposerFields {
   thTopicTag: string;
   thReplyControl: string;
   thIsMadeWithAi: boolean;
+  ytMadeForKids?: boolean;
+  ytContainsSyntheticMedia?: boolean;
+  igIsAiGenerated?: boolean;
+  igIsTrialReel?: boolean;
+  ttIsAigc?: boolean;
 }
 
 export interface StudioProClipFields {
@@ -208,7 +213,9 @@ export function buildStudioClipPresetPayload(
   const resolvedCropMode: VerticalCropMode = state.autoTrackFace
     ? 'crop'
     : (base.crop_mode ?? state.clipCropMode);
-  const trimmedHook = (base.hook_banner_text ?? state.hookBannerText).trim();
+  const rawHook =
+    base.hook_banner_text !== undefined ? (base.hook_banner_text ?? '') : state.hookBannerText;
+  const trimmedHook = rawHook.trim();
   const safeHookSec =
     typeof state.hookBannerSec === 'number' && Number.isFinite(state.hookBannerSec)
       ? Math.min(8, Math.max(1, state.hookBannerSec))
@@ -294,8 +301,8 @@ export function buildStudioTargetDispatch(params: {
         category_id: config?.youtube_default_category_id ?? '27',
         default_language: config?.default_language ?? 'id',
         privacy_status: fields.ytPrivacy,
-        made_for_kids: false,
-        contains_synthetic_media: false,
+        made_for_kids: Boolean(fields.ytMadeForKids),
+        contains_synthetic_media: Boolean(fields.ytContainsSyntheticMedia),
         thumbnail_path: fields.ytThumbPath.trim() || null,
         caption_srt_path: fields.ytSrtPath.trim() || null,
         playlist_id: normalizePlaylistId(fields.ytPlaylistId) || null,
@@ -322,8 +329,8 @@ export function buildStudioTargetDispatch(params: {
         category_id: config?.youtube_default_category_id ?? '27',
         default_language: config?.default_language ?? 'id',
         privacy_status: fields.ytPrivacy,
-        made_for_kids: false,
-        contains_synthetic_media: false,
+        made_for_kids: Boolean(fields.ytMadeForKids),
+        contains_synthetic_media: Boolean(fields.ytContainsSyntheticMedia),
         thumbnail_path: null,
         caption_srt_path: null,
         playlist_id: normalizePlaylistId(fields.ytPlaylistId) || null,
@@ -344,8 +351,8 @@ export function buildStudioTargetDispatch(params: {
         share_to_feed: true,
         cover_url: null,
         thumb_offset_ms: 1500,
-        is_trial_reel: false,
-        is_ai_generated: false,
+        is_trial_reel: Boolean(fields.igIsTrialReel),
+        is_ai_generated: Boolean(fields.igIsAiGenerated),
         first_comment: fields.igFirstComment.trim() || null,
       },
     };
@@ -362,7 +369,7 @@ export function buildStudioTargetDispatch(params: {
         disable_duet: false,
         disable_comment: false,
         disable_stitch: false,
-        is_aigc: false,
+        is_aigc: Boolean(fields.ttIsAigc),
         cover_timestamp_ms: 1500,
       },
     };

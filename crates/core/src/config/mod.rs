@@ -48,6 +48,7 @@ fn default_auto_whisper_on_import() -> bool {
 /// Non-secret user preferences stored in `%APPDATA%/kanalcast/config.toml` (or XDG config dir).
 /// Secrets (client secrets, access/refresh tokens, R2 keys, LLM keys) are NEVER written here.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppConfig {
     pub ffmpeg_bin: String,
     pub ffprobe_bin: String,
@@ -169,7 +170,7 @@ impl Default for AppConfig {
     }
 }
 
-fn detect_default_binary(name: &str) -> String {
+pub(super) fn detect_default_binary(name: &str) -> String {
     let exe_name = if cfg!(windows) {
         format!("{name}.exe")
     } else {
@@ -261,7 +262,7 @@ pub fn validate_alert_webhook_url(raw: &str) -> Result<String> {
     Ok(parsed.to_string())
 }
 
-fn validate_config_binary_field(bin: &str, expected_stem: &str, strict_backup: bool) -> Result<()> {
+pub(super) fn validate_config_binary_field(bin: &str, expected_stem: &str, strict_backup: bool) -> Result<()> {
     let trimmed = bin.trim();
     if trimmed.is_empty() || trimmed.starts_with('-') {
         return Err(KanalCastError::Validation(format!(

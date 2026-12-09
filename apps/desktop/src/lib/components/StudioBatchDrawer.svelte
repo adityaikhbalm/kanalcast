@@ -93,7 +93,9 @@
     if (syncInput) {
       customAmountInput = String(safeAmt);
     }
-    onStaggerChange(safeAmt * unitMultiplier(unit));
+    const nextSeconds = safeAmt * unitMultiplier(unit);
+    lastSyncedSeconds = nextSeconds;
+    onStaggerChange(nextSeconds);
   }
 
   function handlePresetSelect(raw: string) {
@@ -103,7 +105,9 @@
       return;
     }
     customMode = false;
-    onStaggerChange(Number(raw) || 0);
+    const nextSeconds = Number(raw) || 0;
+    lastSyncedSeconds = nextSeconds;
+    onStaggerChange(nextSeconds);
   }
 
   function handleApplyQuickPreset() {

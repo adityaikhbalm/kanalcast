@@ -205,6 +205,7 @@
             <button
               type="button"
               class="recent-open"
+              disabled={Boolean(busyMessage)}
               onclick={() => void onResumeProject(rp)}
               title={rp.root_dir}
             >
@@ -216,6 +217,7 @@
             <button
               type="button"
               class="recent-del"
+              disabled={Boolean(busyMessage)}
               aria-label={`${i18n.t.studio.deleteProjectAria}: ${rp.name}`}
               onclick={() => void onRemoveRecentProject(rp.id)}
             >

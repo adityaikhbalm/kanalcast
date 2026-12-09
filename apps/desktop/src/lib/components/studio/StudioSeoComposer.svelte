@@ -148,6 +148,7 @@
       hasActiveVideo={Boolean(studio.activeVideoPath)}
       onRunPreflight={() => studio.runStudioPreflight()}
       onRunAutoQc={() => studio.runStudioAutoQc()}
+      onCancelAutoQc={() => studio.cancelStudioAutoQc()}
       {onOpenSettings}
     />
 

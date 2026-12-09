@@ -199,30 +199,22 @@ pub async fn cmd_auth(
             let expires_at =
                 expires_in.map(|s| (Utc::now() + chrono::Duration::seconds(s as i64)).to_rfc3339());
 
-            let mut disc_page_id = None;
-            let mut disc_ig_id = None;
-            if cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty() {
-                let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
-                disc_page_id = disc.page_id;
-                disc_ig_id = disc.ig_user_id;
-                if let Some(diag) = disc.diagnostic {
-                    eprintln!("Note: {}", sanitize_error_text(&diag, 500));
-                }
+            let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
+            let disc_page_id = disc.page_id;
+            let disc_ig_id = disc.ig_user_id;
+            if let Some(diag) = disc.diagnostic {
+                eprintln!("Note: {}", sanitize_error_text(&diag, 500));
             }
 
             SecretStore::set_async(SecretKey::MetaAccessToken, long_token).await?;
             tokio::task::spawn_blocking(move || {
                 AppConfig::update(|c| {
                     c.meta_token_expires_at = expires_at;
-                    if c.meta_page_id.is_empty() {
-                        if let Some(id) = disc_page_id {
-                            c.meta_page_id = id;
-                        }
+                    if let Some(id) = disc_page_id {
+                        c.meta_page_id = id;
                     }
-                    if c.meta_ig_user_id.is_empty() {
-                        if let Some(id) = disc_ig_id {
-                            c.meta_ig_user_id = id;
-                        }
+                    if let Some(id) = disc_ig_id {
+                        c.meta_ig_user_id = id;
                     }
                 })
             })
@@ -274,14 +266,27 @@ pub async fn cmd_auth(
         }
 
         "refresh" | "refresh-threads" => {
-            let th = ThreadsClient::from_config_async(cfg).await?;
-            let (refreshed, expires_in) = th.refresh_long_lived_token().await?;
+            let (refreshed, expires_in) =
+                ThreadsClient::refresh_long_lived_token_with_stored_token().await?;
+            let discovered_uid = if cfg.threads_user_id.trim().is_empty() {
+                ThreadsClient::discover_user_id_with_token(&refreshed)
+                    .await
+                    .ok()
+                    .map(|(id, _)| id)
+            } else {
+                None
+            };
             let expires_at =
                 expires_in.map(|s| (Utc::now() + chrono::Duration::seconds(s as i64)).to_rfc3339());
             SecretStore::set_async(SecretKey::ThreadsAccessToken, refreshed).await?;
             tokio::task::spawn_blocking(move || {
                 AppConfig::update(|c| {
                     c.threads_token_expires_at = expires_at;
+                    if c.threads_user_id.trim().is_empty() {
+                        if let Some(uid) = discovered_uid {
+                            c.threads_user_id = uid;
+                        }
+                    }
                 })
             })
             .await??;

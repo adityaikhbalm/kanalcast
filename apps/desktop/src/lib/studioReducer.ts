@@ -169,7 +169,7 @@ export function applyPresetToFramingState(
     burnSubtitles: preset.burn_subtitles,
     karaokeSubtitles: preset.karaoke_subtitles ?? current.karaokeSubtitles,
     subtitleStyle: preset.subtitle_style ?? current.subtitleStyle,
-    hookBannerText: preset.hook_banner_text ?? current.hookBannerText,
+    hookBannerText: preset.hook_banner_text ?? '',
   };
 }
 

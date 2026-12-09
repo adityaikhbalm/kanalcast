@@ -88,10 +88,14 @@ pub fn run() {
 
             // Offload stuck-job recovery and periodic due-queue/history maintenance off `.setup()`.
             let db_bg = Arc::clone(&db);
+            let boot_time = chrono::Utc::now();
             let bg_handle = tauri::async_runtime::spawn(async move {
                 let db_rec = Arc::clone(&db_bg);
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = kanalcast_core::scheduler::recover_stuck_publishing_jobs(&db_rec);
+                    let _ = kanalcast_core::scheduler::recover_stuck_publishing_jobs_before(
+                        &db_rec,
+                        Some(boot_time),
+                    );
                     let _ = db_rec.prune_old_history(2000);
                 })
                 .await;
@@ -181,6 +185,7 @@ pub fn run() {
             commands::oauth::oauth_cancel_manual_cmd,
             commands::oauth::oauth_complete_manual_cmd,
             commands::oauth::discover_meta_ids_cmd,
+            commands::oauth::discover_threads_id_cmd,
             commands::oauth::oauth_refresh_threads_cmd,
             commands::ai::test_llm_cmd,
             commands::ai::fetch_llm_models_cmd,

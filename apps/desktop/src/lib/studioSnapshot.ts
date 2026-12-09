@@ -141,6 +141,11 @@ export const DEFAULT_COMPOSER_PERSISTED_STATE: StudioComposerPersistedFields = {
   thTopicTag: '',
   thReplyControl: 'everyone',
   thIsMadeWithAi: false,
+  ytMadeForKids: false,
+  ytContainsSyntheticMedia: false,
+  igIsAiGenerated: false,
+  igIsTrialReel: false,
+  ttIsAigc: false,
   publishMediaOverrides: {},
   activeTarget: 'youtube',
   scheduleLocal: '',
@@ -264,6 +269,11 @@ export function serializeWorkspaceState(
     th_topic_tag: composer.thTopicTag,
     th_reply_control: composer.thReplyControl,
     th_is_made_with_ai: composer.thIsMadeWithAi,
+    yt_made_for_kids: Boolean(composer.ytMadeForKids),
+    yt_contains_synthetic_media: Boolean(composer.ytContainsSyntheticMedia),
+    ig_is_ai_generated: Boolean(composer.igIsAiGenerated),
+    ig_is_trial_reel: Boolean(composer.igIsTrialReel),
+    tt_is_aigc: Boolean(composer.ttIsAigc),
   };
 }
 
@@ -356,6 +366,11 @@ export function extractHydrationSlices(snap: StudioWorkspaceSnapshot): {
     thTopicTag: snap.th_topic_tag ?? '',
     thReplyControl: snap.th_reply_control ?? 'everyone',
     thIsMadeWithAi: Boolean(snap.th_is_made_with_ai),
+    ytMadeForKids: Boolean(snap.yt_made_for_kids),
+    ytContainsSyntheticMedia: Boolean(snap.yt_contains_synthetic_media),
+    igIsAiGenerated: Boolean(snap.ig_is_ai_generated),
+    igIsTrialReel: Boolean(snap.ig_is_trial_reel),
+    ttIsAigc: Boolean(snap.tt_is_aigc),
   };
 
   const clips: StudioClipsPersistedFields = {

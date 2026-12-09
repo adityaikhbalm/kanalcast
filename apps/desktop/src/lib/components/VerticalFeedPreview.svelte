@@ -131,7 +131,7 @@
 </script>
 
 <section class="vprev-embedded">
-  {#if !videoUrl}
+  {#if !videoUrl && !thumbUrl && !hookBannerText.trim() && !karaokeEnabled}
     <div class="clip-empty-box">
       <Icon name="film" size={22} />
       <strong>{i18n.t.studio.clipPreviewEmptyTitle}</strong>

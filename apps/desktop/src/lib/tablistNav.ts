@@ -34,6 +34,7 @@ export function handleTablistKeydown<T extends string>(
   const nextIdx = computeNextTabIndex(event.key, idx, items.length);
   if (nextIdx === null || nextIdx === idx) return;
   event.preventDefault();
+  event.stopPropagation();
   const next = items[nextIdx];
   onSelect(next);
   const currentTarget = event.currentTarget as HTMLElement | null;

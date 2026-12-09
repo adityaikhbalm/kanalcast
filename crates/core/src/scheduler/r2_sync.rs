@@ -117,7 +117,7 @@ pub(super) async fn sync_queue_with_r2_unlocked(
         let (remote, etag) = r2.pull_queue_with_etag().await?;
         let local = db.list_jobs(None)?;
         let merged = merge_job_lists(local, remote, deleted_ids);
-        let _ = db.upsert_jobs_batch(&merged);
+        db.upsert_jobs_batch(&merged)?;
         if r2.push_queue_if_match(&merged, etag.as_deref()).await? {
             return Ok(());
         }

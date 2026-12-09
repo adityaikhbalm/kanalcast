@@ -680,8 +680,8 @@ impl SecretStore {
         let tt_client = has(SecretKey::TiktokClientKey) && has(SecretKey::TiktokClientSecret);
         let tt_token = has(SecretKey::TiktokRefreshToken);
 
-        let r2_ready = !cfg.r2_account_id.is_empty()
-            && !cfg.r2_bucket.is_empty()
+        let r2_ready = !cfg.r2_account_id.trim().is_empty()
+            && !cfg.r2_bucket.trim().is_empty()
             && has(SecretKey::R2AccessKeyId)
             && has(SecretKey::R2SecretAccessKey);
 
@@ -753,39 +753,39 @@ impl SecretStore {
             },
             PlatformCredentialStatus {
                 platform: "instagram".into(),
-                configured: meta_client && !cfg.meta_ig_user_id.is_empty(),
+                configured: meta_client && !cfg.meta_ig_user_id.trim().is_empty(),
                 has_token: meta_token,
                 mode: "Graph v25.0 Reels (Direct Binary + R2 Cron)".into(),
-                details: if cfg.meta_ig_user_id.is_empty() {
+                details: if cfg.meta_ig_user_id.trim().is_empty() {
                     "Set META_IG_USER_ID (R2 optional, cron only)".into()
                 } else {
-                    format!("IG Business ID: {}", cfg.meta_ig_user_id)
+                    format!("IG Business ID: {}", cfg.meta_ig_user_id.trim())
                 },
                 expires_at: cfg.meta_token_expires_at.clone(),
                 token_lifecycle: meta_lifecycle.clone(),
             },
             PlatformCredentialStatus {
                 platform: "facebook".into(),
-                configured: meta_client && !cfg.meta_page_id.is_empty(),
+                configured: meta_client && !cfg.meta_page_id.trim().is_empty(),
                 has_token: meta_token,
                 mode: "Graph v25.0 Direct Upload + Native Schedule".into(),
-                details: if cfg.meta_page_id.is_empty() {
+                details: if cfg.meta_page_id.trim().is_empty() {
                     "Set META_PAGE_ID (no R2 needed)".into()
                 } else {
-                    format!("Page ID: {}", cfg.meta_page_id)
+                    format!("Page ID: {}", cfg.meta_page_id.trim())
                 },
                 expires_at: cfg.meta_token_expires_at.clone(),
                 token_lifecycle: meta_lifecycle,
             },
             PlatformCredentialStatus {
                 platform: "threads".into(),
-                configured: th_client && !cfg.threads_user_id.is_empty(),
+                configured: th_client && !cfg.threads_user_id.trim().is_empty(),
                 has_token: th_token,
                 mode: "Threads API v1.0 (Text Direct / Video via R2)".into(),
-                details: if cfg.threads_user_id.is_empty() {
+                details: if cfg.threads_user_id.trim().is_empty() {
                     "Set THREADS_USER_ID (separate Meta Threads App)".into()
                 } else {
-                    format!("Threads User ID: {}", cfg.threads_user_id)
+                    format!("Threads User ID: {}", cfg.threads_user_id.trim())
                 },
                 expires_at: cfg.threads_token_expires_at.clone(),
                 token_lifecycle: threads_lifecycle,

@@ -105,8 +105,28 @@ impl CoreServices {
             )));
         }
         config.timezone = tz_trimmed;
-        config.save()?;
-        AppConfig::load()
+        config.meta_page_id = config.meta_page_id.trim().to_string();
+        config.meta_ig_user_id = config.meta_ig_user_id.trim().to_string();
+        config.threads_user_id = config.threads_user_id.trim().to_string();
+        config.tiktok_open_id = config.tiktok_open_id.trim().to_string();
+        config.r2_account_id = config.r2_account_id.trim().to_string();
+        config.r2_bucket = config.r2_bucket.trim().to_string();
+
+        // Update atomically under the config RMW lock while preserving backend-owned OAuth
+        // token metadata on disk so stale UI drafts can never erase token expiry/mode fields.
+        AppConfig::update(|disk| {
+            let yt_mode = disk.youtube_token_mode.clone();
+            let yt_exp = disk.youtube_token_expires_at.clone();
+            let meta_exp = disk.meta_token_expires_at.clone();
+            let th_exp = disk.threads_token_expires_at.clone();
+            let tt_exp = disk.tiktok_token_expires_at.clone();
+            *disk = config.clone();
+            disk.youtube_token_mode = yt_mode;
+            disk.youtube_token_expires_at = yt_exp;
+            disk.meta_token_expires_at = meta_exp;
+            disk.threads_token_expires_at = th_exp;
+            disk.tiktok_token_expires_at = tt_exp;
+        })
     }
 }
 

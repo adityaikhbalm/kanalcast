@@ -329,9 +329,35 @@ pub(super) fn import_workspace_backup_into_dir_and_db(
             let txt = String::from_utf8(buf).map_err(|_| {
                 KanalCastError::Validation("Backup config.toml is not valid UTF-8.".into())
             })?;
-            let parsed_cfg: AppConfig = toml::from_str(&txt)
+            let mut parsed_cfg: AppConfig = toml::from_str(&txt)
                 .map_err(|e| KanalCastError::Validation(format!("Invalid backup config.toml: {e}")))?;
-            validate_app_config_security(&parsed_cfg, true)?;
+            // Reject unsafe/malicious paths (UNC, traversal, ADS, bad filenames, invalid URLs).
+            validate_app_config_security(&parsed_cfg, false)?;
+            // If a cross-machine or custom local FFmpeg/FFprobe path does not live inside this
+            // machine's managed `<data_dir>/bin`, reset it safely to this host's default binary
+            // instead of aborting the entire workspace restore (symlinks are still rejected).
+            if super::validate_config_binary_field(&parsed_cfg.ffmpeg_bin, "ffmpeg", true).is_err() {
+                if std::fs::symlink_metadata(Path::new(parsed_cfg.ffmpeg_bin.trim()))
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(KanalCastError::Validation(
+                        "Backup config contains a symlink for 'ffmpeg', which is not permitted.".into(),
+                    ));
+                }
+                parsed_cfg.ffmpeg_bin = super::detect_default_binary("ffmpeg");
+            }
+            if super::validate_config_binary_field(&parsed_cfg.ffprobe_bin, "ffprobe", true).is_err() {
+                if std::fs::symlink_metadata(Path::new(parsed_cfg.ffprobe_bin.trim()))
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    return Err(KanalCastError::Validation(
+                        "Backup config contains a symlink for 'ffprobe', which is not permitted.".into(),
+                    ));
+                }
+                parsed_cfg.ffprobe_bin = super::detect_default_binary("ffprobe");
+            }
             let clean_toml = toml::to_string_pretty(&parsed_cfg).map_err(|e| {
                 KanalCastError::Config(format!("Failed to re-serialize backup config: {e}"))
             })?;
@@ -376,14 +402,24 @@ pub(super) fn import_workspace_backup_into_dir_and_db(
                     "Backup kanalcast.db does not have a valid SQLite header.".into(),
                 ));
             }
-            // Verify SQLite integrity before touching config.toml or live DB.
-            let check_conn = rusqlite::Connection::open_with_flags(
-                &tmp_db,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
+            // Verify SQLite integrity & schema version before touching config.toml or live DB.
+            // Open the isolated staged copy read-write so legacy v0.4.0 WAL-mode snapshots can
+            // switch cleanly to DELETE mode without leaving orphaned `-shm`/`-wal` sidecars.
+            let check_conn = rusqlite::Connection::open(&tmp_db)?;
+            let _ = check_conn.pragma_update(None, "journal_mode", "DELETE");
+            let src_ver: i32 =
+                check_conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+            if src_ver > crate::db::CURRENT_SCHEMA_VERSION {
+                drop(check_conn);
+                return Err(KanalCastError::Validation(format!(
+                    "Backup database schema v{src_ver} is newer than this version of KanalCast (v{}). Update KanalCast first.",
+                    crate::db::CURRENT_SCHEMA_VERSION
+                )));
+            }
             let qc: String = check_conn.pragma_query_value(None, "quick_check", |r| r.get(0))?;
             drop(check_conn);
+            let _ = std::fs::remove_file(format!("{}-wal", tmp_db.display()));
+            let _ = std::fs::remove_file(format!("{}-shm", tmp_db.display()));
             if !qc.eq_ignore_ascii_case("ok") {
                 return Err(KanalCastError::Validation(format!(
                     "Backup kanalcast.db failed SQLite integrity check: {qc}"
