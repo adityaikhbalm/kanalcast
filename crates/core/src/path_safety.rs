@@ -78,35 +78,37 @@ pub fn is_windows_reserved_device_name(path: &Path) -> bool {
             continue;
         };
         let raw = part.to_string_lossy();
-        let trimmed = raw.trim_end_matches([' ', '.']);
-        let stem = trimmed.split('.').next().unwrap_or(trimmed);
-        let upper = stem.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        ) {
-            return true;
+        for segment in raw.split(['/', '\\']) {
+            let trimmed = segment.trim_end_matches([' ', '.']);
+            let stem = trimmed.split('.').next().unwrap_or(trimmed);
+            let upper = stem.to_ascii_uppercase();
+            if matches!(
+                upper.as_str(),
+                "CON"
+                    | "PRN"
+                    | "AUX"
+                    | "NUL"
+                    | "COM1"
+                    | "COM2"
+                    | "COM3"
+                    | "COM4"
+                    | "COM5"
+                    | "COM6"
+                    | "COM7"
+                    | "COM8"
+                    | "COM9"
+                    | "LPT1"
+                    | "LPT2"
+                    | "LPT3"
+                    | "LPT4"
+                    | "LPT5"
+                    | "LPT6"
+                    | "LPT7"
+                    | "LPT8"
+                    | "LPT9"
+            ) {
+                return true;
+            }
         }
     }
     false
@@ -252,6 +254,7 @@ mod tests {
     #[test]
     fn rejects_reserved_device_names_and_ads() {
         assert!(reject_unsafe_local_path(Path::new("C:\\tmp\\CON.mp4"), "video", false).is_err());
+        assert!(reject_unsafe_local_path(Path::new("/tmp/CON.mp4"), "video", false).is_err());
         assert!(reject_unsafe_local_path(Path::new("NUL"), "video", false).is_err());
         assert!(reject_unsafe_local_path(Path::new("foo.mp4:ads"), "video", false).is_err());
         assert!(reject_unsafe_local_path(Path::new(r"\\server\share\a.mp4"), "video", false).is_err());
