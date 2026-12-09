@@ -279,6 +279,7 @@ pub(super) fn validate_config_binary_field(bin: &str, expected_stem: &str, stric
     if path
         .components()
         .any(|c| matches!(c, std::path::Component::ParentDir))
+        || normalized.split('\\').any(|seg| seg == "..")
     {
         return Err(KanalCastError::Validation(format!(
             "Parent traversal ('..') is not allowed for '{expected_stem}'."
@@ -297,11 +298,11 @@ pub(super) fn validate_config_binary_field(bin: &str, expected_stem: &str, stric
             }
         }
     }
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
+    let file_name = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
     let expected_exe = format!("{expected_stem}.exe");
     if file_name != expected_stem && file_name != expected_exe {
         return Err(KanalCastError::Validation(format!(

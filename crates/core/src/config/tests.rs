@@ -309,9 +309,13 @@ fn partial_config_toml_deserializes_and_cross_machine_backup_resets_ffmpeg_path(
     let cfg = AppConfig {
         timezone: "Asia/Jakarta".to_string(),
         ffmpeg_bin: r"C:\Users\Alice\AppData\Roaming\kanalcast\bin\ffmpeg.exe".to_string(),
-        ffprobe_bin: r"C:\Users\Alice\AppData\Roaming\kanalcast\bin\ffprobe.exe".to_string(),
+        ffprobe_bin: "/opt/custom-tools/bin/ffprobe".to_string(),
         ..AppConfig::default()
     };
+    assert!(
+        validate_config_binary_field(r"C:\Users\Alice\..\ffmpeg.exe", "ffmpeg", false).is_err(),
+        "Windows backslash parent traversal must be rejected on all OSes"
+    );
     std::fs::write(
         src_dir.join("config.toml"),
         toml::to_string_pretty(&cfg).unwrap(),
