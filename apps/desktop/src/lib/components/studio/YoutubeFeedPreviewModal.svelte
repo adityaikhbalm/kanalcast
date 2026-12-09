@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from '../Icon.svelte';
+  import ModalDialog from '../ModalDialog.svelte';
   import { formatDuration } from '../../api';
   import { i18n } from '../../i18n/index.svelte';
 
@@ -15,91 +16,34 @@
 
   let layoutMode = $state<'mobile' | 'desktop'>('mobile');
   let feedTheme = $state<'dark' | 'light'>('dark');
-  let closeBtn = $state<HTMLButtonElement | null>(null);
-  let cardEl = $state<HTMLDivElement | null>(null);
-  let previouslyFocused: HTMLElement | null = null;
 
   let displayTitle = $derived(title.trim() || i18n.t.studio.ytTitlePlaceholder);
   let durText = $derived(formatDuration(durationSec || 612));
-
-  function handleDialogKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-      return;
-    }
-    if (e.key === 'Tab' && cardEl) {
-      const focusables = Array.from(
-        cardEl.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
-  }
-
-  $effect(() => {
-    if (open) {
-      previouslyFocused = document.activeElement as HTMLElement | null;
-      if (closeBtn) closeBtn.focus();
-      return () => {
-        previouslyFocused?.focus();
-        previouslyFocused = null;
-      };
-    }
-  });
 </script>
 
-<svelte:window
-  onkeydown={(e) => {
-    if (open && e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-    }
-  }}
-/>
+<ModalDialog
+  {open}
+  ariaLabel={i18n.t.studio.ytFeedModalTitle}
+  maxWidth="820px"
+  {onClose}
+>
+  <div class="yt-modal-head">
+    <div>
+      <h3 class="section-title">{i18n.t.studio.ytFeedModalTitle}</h3>
+      <p class="yt-modal-sub">{i18n.t.studio.ytFeedTruncateNote}</p>
+    </div>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost"
+      onclick={onClose}
+      aria-label={i18n.t.chrome.closeBtn}
+    >
+      <Icon name="close" size={15} />
+    </button>
+  </div>
 
-{#if open}
-  <div
-    class="yt-modal-backdrop"
-    role="dialog"
-    aria-modal="true"
-    aria-label={i18n.t.studio.ytFeedModalTitle}
-    tabindex="-1"
-    onclick={(e) => {
-      if (e.target === e.currentTarget) onClose();
-    }}
-    onkeydown={handleDialogKeydown}
-  >
-    <div bind:this={cardEl} class="yt-modal-card panel">
-      <div class="yt-modal-head">
-        <div>
-          <h3 class="section-title">{i18n.t.studio.ytFeedModalTitle}</h3>
-          <p class="yt-modal-sub">{i18n.t.studio.ytFeedTruncateNote}</p>
-        </div>
-        <button
-          bind:this={closeBtn}
-          type="button"
-          class="btn btn-sm btn-ghost"
-          onclick={onClose}
-          aria-label={i18n.t.chrome.closeBtn}
-        >
-          <Icon name="close" size={15} />
-        </button>
-      </div>
-
-      <div class="yt-controls">
-        <div class="seg-group" role="group">
+  <div class="yt-controls">
+    <div class="seg-group" role="group" aria-label={i18n.t.studio.ytFeedLayoutAria}>
           <button
             type="button"
             class="seg-btn {layoutMode === 'mobile' ? 'active' : ''}"
@@ -118,7 +62,7 @@
           </button>
         </div>
 
-        <div class="seg-group" role="group">
+        <div class="seg-group" role="group" aria-label={i18n.t.studio.ytFeedThemeAria}>
           <button
             type="button"
             class="seg-btn {feedTheme === 'dark' ? 'active' : ''}"
@@ -203,31 +147,9 @@
           </div>
         {/if}
       </div>
-    </div>
-  </div>
-{/if}
+</ModalDialog>
 
 <style>
-  .yt-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 90;
-    background: rgba(6, 9, 14, 0.72);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-  }
-
-  .yt-modal-card {
-    width: min(820px, 100%);
-    max-height: 90vh;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
   .yt-modal-head {
     display: flex;
     align-items: flex-start;

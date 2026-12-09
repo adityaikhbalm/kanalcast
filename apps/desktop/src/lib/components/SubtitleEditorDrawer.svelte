@@ -1,16 +1,8 @@
 <script lang="ts">
   import { formatDuration } from '../api';
   import { i18n } from '../i18n/index.svelte';
+  import { parseSrtBlocks, serializeSrt, type SrtCueItem } from '../srt';
   import Icon from './Icon.svelte';
-
-  interface CueItem {
-    index: number;
-    startSec: number;
-    endSec: number;
-    startRaw: string;
-    endRaw: string;
-    text: string;
-  }
 
   interface Props {
     srtContent: string;
@@ -24,7 +16,7 @@
   let { srtContent, clipStart, clipEnd, wordCount = 0, onSave, onClose }: Props = $props();
 
   const CUES_PER_PAGE = 60;
-  let cues = $state.raw<CueItem[]>([]);
+  let cues = $state.raw<SrtCueItem[]>([]);
   let filterInClip = $state(true);
   let findText = $state('');
   let replaceText = $state('');
@@ -33,51 +25,6 @@
   // O(1) per-keystroke edits map so typing never clones or re-filters thousands of cues.
   const editedByIndex = new Map<number, string>();
   let editVersion = $state(0);
-
-  function parseTimestampSec(raw: string): number {
-    const clean = raw.trim().split(/\s+/)[0] ?? '';
-    const [hms, msStr] = clean.includes(',') ? clean.split(',') : clean.split('.');
-    if (!hms) return 0;
-    const parts = hms.split(':').map((p) => Number(p) || 0);
-    const ms = Number(msStr ?? 0) || 0;
-    if (parts.length === 3) {
-      return parts[0] * 3600 + parts[1] * 60 + parts[2] + ms / 1000;
-    }
-    if (parts.length === 2) {
-      return parts[0] * 60 + parts[1] + ms / 1000;
-    }
-    return 0;
-  }
-
-  function parseSrtBlocks(raw: string): CueItem[] {
-    const normalized = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
-    const blocks = normalized.split(/\n{2,}/);
-    const out: CueItem[] = [];
-    for (const block of blocks) {
-      const lines = block
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const tsIdx = lines.findIndex((l) => l.includes('-->'));
-      if (tsIdx < 0) continue;
-      const [startRaw, endRaw] = lines[tsIdx].split('-->').map((s) => s.trim());
-      if (!startRaw || !endRaw) continue;
-      const text = lines
-        .slice(tsIdx + 1)
-        .join(' ')
-        .trim();
-      if (!text) continue;
-      out.push({
-        index: out.length + 1,
-        startSec: parseTimestampSec(startRaw),
-        endSec: parseTimestampSec(endRaw),
-        startRaw,
-        endRaw,
-        text,
-      });
-    }
-    return out;
-  }
 
   $effect(() => {
     cues = parseSrtBlocks(srtContent);
@@ -99,7 +46,7 @@
     return visibleCues.slice(start, start + CUES_PER_PAGE);
   });
 
-  function currentCueText(cue: CueItem): string {
+  function currentCueText(cue: SrtCueItem): string {
     void editVersion;
     return editedByIndex.get(cue.index) ?? cue.text;
   }
@@ -117,20 +64,10 @@
     editVersion += 1;
   }
 
-  function serializeSrt(items: CueItem[]): string {
-    return items
-      .map((c, idx) => {
-        const text = (editedByIndex.get(c.index) ?? c.text).trim();
-        return `${idx + 1}\n${c.startRaw} --> ${c.endRaw}\n${text}`;
-      })
-      .join('\n\n')
-      .concat(items.length > 0 ? '\n' : '');
-  }
-
   async function handleSave() {
     saving = true;
     try {
-      await onSave(serializeSrt(cues));
+      await onSave(serializeSrt(cues, editedByIndex));
     } finally {
       saving = false;
     }

@@ -57,7 +57,7 @@
   }: Props = $props();
 
   let syncing = $state(false);
-  let syncResult = $state<AnalyticsSyncSummary | null>(null);
+  let syncResult = $state.raw<AnalyticsSyncSummary | null>(null);
   let syncError = $state<string | null>(null);
   let selectedTimingMode = $state<'account' | 'industry'>('account');
   let userPickedTimingMode = $state(false);

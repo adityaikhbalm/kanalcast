@@ -206,7 +206,33 @@
 
 <!-- Right Column: Multi-Platform Composer (6 Targets) & SEO Optimizer -->
 <div class="col">
-  <section class="panel composer-panel">
+  {#snippet ytPrivacyField(selectId: string)}
+  <div>
+    <label class="field-label" for={selectId}>{i18n.t.studio.ytPrivacyLabel}</label>
+    <select id={selectId} class="select" bind:value={ytPrivacy}>
+      <option value="private">{i18n.t.studio.ytPrivacyPrivate}</option>
+      <option value="unlisted">{i18n.t.studio.ytPrivacyUnlisted}</option>
+      <option value="public">{i18n.t.studio.ytPrivacyPublic}</option>
+    </select>
+    {#if config?.youtube_audit_locked_private}
+      <div class="privacy-hint-row">
+        <span class="field-hint">{i18n.t.studio.ytPrivacyAuditHint}</span>
+        <button
+          type="button"
+          class="btn btn-sm"
+          disabled={unlockingPreAudit}
+          onclick={() => void onDisablePreAuditLock()}
+        >
+          {i18n.t.studio.ytPrivacyDisableLockBtn}
+        </button>
+      </div>
+    {:else if ytPrivacy !== 'private'}
+      <div class="field-hint">{i18n.t.studio.ytPrivacyUnverifiedNote}</div>
+    {/if}
+  </div>
+{/snippet}
+
+<section class="panel composer-panel">
     <div class="card-head">
       <h2 class="section-title">{i18n.t.studio.composerHeading}</h2>
       <div class="head-btn-row">
@@ -380,7 +406,7 @@
           <div class="budget-bar" aria-hidden="true">
             <div
               class="budget-fill {ytTagsText.length > 500 ? 'over' : ''}"
-              style={`width: ${ytTagsUsagePct}%;`}
+              style:transform="scaleX({Math.min(100, Math.max(0, ytTagsUsagePct)) / 100})"
             ></div>
           </div>
         </div>
@@ -398,29 +424,7 @@
         </div>
 
         <div class="grid-2">
-          <div>
-            <label class="field-label" for="yt-privacy">{i18n.t.studio.ytPrivacyLabel}</label>
-            <select id="yt-privacy" class="select" bind:value={ytPrivacy}>
-              <option value="private">{i18n.t.studio.ytPrivacyPrivate}</option>
-              <option value="unlisted">{i18n.t.studio.ytPrivacyUnlisted}</option>
-              <option value="public">{i18n.t.studio.ytPrivacyPublic}</option>
-            </select>
-            {#if config?.youtube_audit_locked_private}
-              <div class="privacy-hint-row">
-                <span class="field-hint">{i18n.t.studio.ytPrivacyAuditHint}</span>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={unlockingPreAudit}
-                  onclick={() => void onDisablePreAuditLock()}
-                >
-                  {i18n.t.studio.ytPrivacyDisableLockBtn}
-                </button>
-              </div>
-            {:else if ytPrivacy !== 'private'}
-              <div class="field-hint">{i18n.t.studio.ytPrivacyUnverifiedNote}</div>
-            {/if}
-          </div>
+          {@render ytPrivacyField('yt-privacy')}
           <div>
             <label class="field-label" for="yt-playlist">{i18n.t.studio.ytPlaylistLabel}</label>
             <input
@@ -581,7 +585,7 @@
           <div class="budget-bar" aria-hidden="true">
             <div
               class="budget-fill {shortsTagsText.length > 500 ? 'over' : ''}"
-              style={`width: ${shortsTagsUsagePct}%;`}
+              style:transform="scaleX({Math.min(100, Math.max(0, shortsTagsUsagePct)) / 100})"
             ></div>
           </div>
         </div>
@@ -598,29 +602,7 @@
               placeholder={i18n.t.studio.shortsRelatedPlaceholder}
             />
           </div>
-          <div>
-            <label class="field-label" for="shorts-privacy">{i18n.t.studio.ytPrivacyLabel}</label>
-            <select id="shorts-privacy" class="select" bind:value={ytPrivacy}>
-              <option value="private">{i18n.t.studio.ytPrivacyPrivate}</option>
-              <option value="unlisted">{i18n.t.studio.ytPrivacyUnlisted}</option>
-              <option value="public">{i18n.t.studio.ytPrivacyPublic}</option>
-            </select>
-            {#if config?.youtube_audit_locked_private}
-              <div class="privacy-hint-row">
-                <span class="field-hint">{i18n.t.studio.ytPrivacyAuditHint}</span>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={unlockingPreAudit}
-                  onclick={() => void onDisablePreAuditLock()}
-                >
-                  {i18n.t.studio.ytPrivacyDisableLockBtn}
-                </button>
-              </div>
-            {:else if ytPrivacy !== 'private'}
-              <div class="field-hint">{i18n.t.studio.ytPrivacyUnverifiedNote}</div>
-            {/if}
-          </div>
+          {@render ytPrivacyField('shorts-privacy')}
         </div>
 
         <div>
@@ -1109,10 +1091,12 @@
   }
 
   .budget-fill {
+    width: 100%;
     height: 100%;
     background: var(--accent);
     border-radius: 999px;
-    transition: width 140ms ease;
+    transform-origin: left center;
+    transition: transform 140ms ease;
   }
 
   .budget-fill.over {

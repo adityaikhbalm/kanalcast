@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  baseUrlHostChangedWithoutNewKey,
   computeDirtyConfigSubTabs,
   computeDirtySubTabs,
+  formatBytes,
   isLocalhostBaseUrl,
   normalizeConfig,
 } from '../src/lib/settingsConfig.ts';
@@ -74,5 +76,38 @@ describe('settingsConfig helpers', () => {
     assert.equal(allDirty.has('brand'), true);
     assert.equal(allDirty.has('accounts'), true);
     assert.equal(allDirty.has('advanced'), true);
+  });
+
+  it('guards against sending saved API keys to changed third-party hosts and formats bytes', () => {
+    assert.equal(
+      baseUrlHostChangedWithoutNewKey({
+        draftUrl: 'https://evil.example/v1',
+        savedUrl: 'https://api.openai.com/v1',
+        hasUnsavedNewKey: false,
+        isActiveKeySaved: true,
+      }),
+      true,
+    );
+    assert.equal(
+      baseUrlHostChangedWithoutNewKey({
+        draftUrl: 'https://api.openai.com/v2',
+        savedUrl: 'https://api.openai.com/v1',
+        hasUnsavedNewKey: false,
+        isActiveKeySaved: true,
+      }),
+      false,
+    );
+    assert.equal(
+      baseUrlHostChangedWithoutNewKey({
+        draftUrl: 'http://127.0.0.1:11434/v1',
+        savedUrl: 'https://api.openai.com/v1',
+        hasUnsavedNewKey: false,
+        isActiveKeySaved: true,
+      }),
+      false,
+    );
+    assert.equal(formatBytes(0), '0 B');
+    assert.equal(formatBytes(1536), '1.5 KB');
+    assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB');
   });
 });

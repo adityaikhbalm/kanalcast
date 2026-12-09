@@ -55,6 +55,18 @@
     undoStudioHistory,
     type StudioEditSnapshot,
   } from '../studioHistory';
+  import { extractFirstSrtCue } from '../srt';
+  import {
+    buildStudioClipPresetPayload,
+    buildStudioTargetDispatch,
+    computeQuickScheduleLocal,
+    extractTemplateFromStudio,
+    formatActivePlatformCopy,
+    normalizePlaylistId,
+    splitThreadsChain,
+    upsertChaptersInDescription,
+    type StudioComposerFields,
+  } from '../studioPayloads';
   import {
     computeMontageDurationSec,
     parseWorkspaceSnapshot,
@@ -104,6 +116,7 @@
     trendIdeaIsShort: boolean;
     trendIdeaSeq: number;
     onJobCreated: () => Promise<void>;
+    onRefreshStatus?: () => Promise<void>;
     onIdleStateChange?: (canUnmount: boolean) => void;
     onOpenAiSettings: () => void;
     onOpenSettings?: (subTab: 'accounts' | 'advanced') => void;
@@ -119,6 +132,7 @@
     trendIdeaIsShort,
     trendIdeaSeq,
     onJobCreated,
+    onRefreshStatus,
     onIdleStateChange,
     onOpenAiSettings,
     onOpenSettings,
@@ -217,10 +231,7 @@
   let visionModelTier = $state('light');
   let autoWhisperOnImport = $state(true);
   let downloadingVision = $state(false);
-  let deletingVisionModel = $state<string | null>(null);
-  let confirmDeleteVisionModel = $state<string | null>(null);
   let visionProgress = $state.raw<VisionDownloadProgress | null>(null);
-  let manageVisionModels = $state(false);
   let retrackTimer: ReturnType<typeof setTimeout> | null = null;
   let syncedCfgVisionKey = '';
 
@@ -229,8 +240,8 @@
   let selectedMontageId = $state<string | null>(null);
   let montageSegments = $state.raw<MontageSegment[]>([]);
   let montageTransition = $state<'cut' | 'crossfade'>('cut');
-  let dismissedClipRanges = $state<ExcludedRange[]>([]);
-  let dismissedMontages = $state<ExcludedMontageHint[]>([]);
+  let dismissedClipRanges = $state.raw<ExcludedRange[]>([]);
+  let dismissedMontages = $state.raw<ExcludedMontageHint[]>([]);
 
   $effect(() => {
     if (!config) return;
@@ -299,7 +310,7 @@
     unlockingPreAudit = true;
     try {
       await api.saveConfig({ ...config, youtube_audit_locked_private: false });
-      await onJobCreated();
+      await (onRefreshStatus ? onRefreshStatus() : onJobCreated());
       appliedSlotNotice = null;
       pendingSlotForHydration = false;
       toast = { kind: 'ok', text: i18n.t.studio.ytPrivacyLockDisabledMsg };
@@ -507,7 +518,7 @@
   >(null);
   let activeSchedPreset = $state<'plus2h' | 'tomorrow19' | 'weekend19' | null>(null);
 
-  let titleAudit = $state<TitleScore | null>(null);
+  let titleAudit = $state.raw<TitleScore | null>(null);
   let videoWarnings = $state.raw<string[]>([]);
   let specsCheckedClean = $state(false);
   let busyMessage = $state<string | null>(null);
@@ -545,11 +556,6 @@
   });
 
   let requiredVisionIds = $derived(requiredVisionModelsFor(visionSubjectMode, visionModelTier));
-  let activeVisionReady = $derived.by(() => {
-    const models = visionStatus?.models ?? [];
-    if (models.length === 0) return false;
-    return requiredVisionIds.every((id) => models.find((m) => m.id === id)?.installed);
-  });
   let activeVisionMissingMb = $derived.by(() => {
     const models = visionStatus?.models ?? [];
     return requiredVisionIds.reduce((sum, id) => {
@@ -821,45 +827,43 @@
     };
   });
 
-  function formatChapterStamp(sec: number): string {
-    const total = Math.max(0, Math.round(sec));
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (h > 0) {
-      return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    }
-    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-  }
-
-  function buildChaptersBlockText(chapters: ChapterMarker[]): string {
-    const lines: string[] = [];
-    let lastSec = -100;
-    chapters.forEach((ch, idx) => {
-      const s = idx === 0 ? 0 : Math.max(0, Math.round(ch.start_sec));
-      if (idx > 0 && s - lastSec < 10) return;
-      lines.push(`${formatChapterStamp(s)} ${ch.title}`);
-      lastSec = s;
-    });
-    return lines.join('\n');
+  function currentComposerFields(): StudioComposerFields {
+    return {
+      ytTitle,
+      ytDescription,
+      ytTagsText,
+      ytPrivacy,
+      ytThumbPath,
+      ytSrtPath,
+      ytPlaylistId,
+      ytFirstComment,
+      shortsTitle,
+      shortsDescription,
+      shortsTagsText,
+      shortsRelatedVideoId,
+      shortsFirstComment,
+      igCaption,
+      igFirstComment,
+      ttCaption,
+      fbTitle,
+      fbCaption,
+      fbAsReel,
+      fbFirstComment,
+      thText,
+      thAttachVideo,
+      thTopicTag,
+      thReplyControl,
+      thIsMadeWithAi,
+    };
   }
 
   function syncChaptersIntoDescription(chapters: ChapterMarker[], notify = false) {
     if (chapters.length === 0) return;
-    const block = buildChaptersBlockText(chapters);
     const header =
       config?.default_language?.toLowerCase() === 'en' || i18n.locale === 'en'
         ? 'Chapters:'
         : 'Daftar Bab:';
-    const current = ytDescription.trim();
-    const blockPattern = /(?:Daftar Bab:|Chapters:)\s*\r?\n(?:\d{1,2}:\d{2}(?::\d{2})?\s+[^\r\n]+\r?\n?)*/i;
-    if (blockPattern.test(current)) {
-      ytDescription = current.replace(blockPattern, `${header}\n${block}\n`);
-    } else if (!current) {
-      ytDescription = `${header}\n${block}`;
-    } else {
-      ytDescription = `${current}\n\n${header}\n${block}`;
-    }
+    ytDescription = upsertChaptersInDescription(ytDescription, chapters, header);
     if (notify) {
       toast = { kind: 'ok', text: i18n.t.studio.chaptersSyncedMsg };
     }
@@ -922,22 +926,7 @@
     return shortsTitle || ytTitle || igCaption;
   });
 
-  let thParts = $derived.by(() => {
-    const blocks: string[] = [];
-    let current: string[] = [];
-    for (const line of thText.split(/\r?\n/)) {
-      if (line.trim() === '---') {
-        const joined = current.join('\n').trim();
-        if (joined) blocks.push(joined);
-        current = [];
-      } else {
-        current.push(line);
-      }
-    }
-    const tail = current.join('\n').trim();
-    if (tail) blocks.push(tail);
-    return blocks;
-  });
+  let thParts = $derived(splitThreadsChain(thText));
 
   let thMaxPartLen = $derived(
     thParts.length > 0 ? Math.max(...thParts.map((p) => p.length)) : thText.length,
@@ -973,24 +962,7 @@
     }
   }
 
-  let activeSampleSubtitleLine = $derived.by(() => {
-    const raw = seo?.srt_subtitles ?? '';
-    if (!raw.trim()) return '';
-    // Scan only the first 2 KB of the SRT rather than splitting a multi-hour transcript.
-    const sample = raw.length > 2048 ? raw.slice(0, 2048) : raw;
-    for (const block of sample.replace(/\r\n/g, '\n').split(/\n{2,}/)) {
-      const lines = block
-        .split('\n')
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const tsIdx = lines.findIndex((l) => l.includes('-->'));
-      if (tsIdx >= 0 && lines.length > tsIdx + 1) {
-        const text = lines.slice(tsIdx + 1).join(' ').trim();
-        if (text) return text;
-      }
-    }
-    return '';
-  });
+  let activeSampleSubtitleLine = $derived(extractFirstSrtCue(seo?.srt_subtitles ?? ''));
 
   async function refreshEncoderCapabilities() {
     if (!isTauriRuntime()) return;
@@ -1349,7 +1321,7 @@
       await api.downloadWhisperOffline(modelId, (p) => {
         if (studioMounted) whisperProgress = p;
       });
-      await onJobCreated();
+      await (onRefreshStatus ? onRefreshStatus() : onJobCreated());
       dismissedWhisperPrompt = true;
       toast = { kind: 'ok', text: i18n.t.settings.whisperDownloadDoneMsg };
     } catch (err) {
@@ -1360,24 +1332,8 @@
     }
   }
 
-  function formatLocalDatetimeInput(d: Date): string {
-    const pad = (n: number) => String(n).padStart(2, '0');
-    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  }
-
   function applyQuickSchedule(kind: 'plus2h' | 'tomorrow19' | 'weekend19') {
-    const target = new Date();
-    if (kind === 'plus2h') {
-      target.setHours(target.getHours() + 2, 0, 0, 0);
-    } else if (kind === 'tomorrow19') {
-      target.setDate(target.getDate() + 1);
-      target.setHours(19, 0, 0, 0);
-    } else {
-      const daysToSun = (7 - target.getDay()) % 7 || 7;
-      target.setDate(target.getDate() + daysToSun);
-      target.setHours(19, 0, 0, 0);
-    }
-    scheduleLocal = formatLocalDatetimeInput(target);
+    scheduleLocal = computeQuickScheduleLocal(kind);
     activeSchedPreset = kind;
     appliedSlotNotice = null;
     pendingSlotForHydration = false;
@@ -1721,7 +1677,7 @@
         } catch {
           // Non-fatal vision status refresh failure
         }
-        await onJobCreated();
+        await (onRefreshStatus ? onRefreshStatus() : onJobCreated());
       })
       .catch(() => {});
   }
@@ -1920,7 +1876,7 @@
       visionStatus = await api.downloadVisionPack(visionSubjectMode, visionModelTier, (p) => {
         if (studioMounted) visionProgress = p;
       });
-      await onJobCreated();
+      await (onRefreshStatus ? onRefreshStatus() : onJobCreated());
       appliedSlotNotice = null;
       pendingSlotForHydration = false;
       toast = { kind: 'ok', text: i18n.t.studio.visionDownloadDoneMsg };
@@ -1936,20 +1892,12 @@
   }
 
   async function handleStudioDeleteVisionModel(modelId: string) {
-    if (confirmDeleteVisionModel !== modelId) {
-      confirmDeleteVisionModel = modelId;
-      return;
-    }
-    confirmDeleteVisionModel = null;
     if (!isTauriRuntime()) return;
-    deletingVisionModel = modelId;
     toast = null;
     try {
       visionStatus = await api.deleteVisionModel(modelId);
     } catch (err) {
       toast = { kind: 'err', text: String(err) };
-    } finally {
-      deletingVisionModel = null;
     }
   }
 
@@ -2235,29 +2183,16 @@
     try {
       let currentProject = project;
       let currentSrt = seo?.srt_subtitles ?? '';
-      const src = currentProject.master_video_path ?? currentProject.share_video_path;
-      if (!hasTimedSrtCues(currentSrt) && whisperStatus?.ready && src) {
-        busyMessage = i18n.t.studio.busyAiClipsWhisper;
-        const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
-        const tr = await api.transcribeVideoDetailed(src, srtPath);
-        if (!studioMounted || project?.id !== targetProjectId) return;
-        currentSrt = tr.srt;
-        wordCount = tr.word_count;
-        ytSrtPath = srtPath;
-        if (seo) {
-          seo = { ...seo, srt_subtitles: tr.srt };
-        }
-        if (narrationSource !== 'script_file') {
-          currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
-          project = currentProject;
-          narrationSource = 'whisper_audio';
-          dismissedWhisperPrompt = true;
-        }
-        if (currentProject.chapters.length <= 1) {
-          currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
-          if (!studioMounted || project?.id !== targetProjectId) return;
-        }
-      }
+      const ensured = await ensureTranscribedForAi(
+        currentProject,
+        targetProjectId,
+        currentSrt,
+        true,
+        i18n.t.studio.busyAiClipsWhisper,
+      );
+      if (!ensured) return;
+      currentProject = ensured.project;
+      currentSrt = ensured.srt;
       busyMessage = i18n.t.studio.busyAiMontage;
       const excluded =
         mode === 'variation' ? buildMontageExclusionList(montagePlans, dismissedMontages) : [];
@@ -2325,6 +2260,46 @@
     return Boolean(raw && raw.includes('-->'));
   }
 
+  async function ensureTranscribedForAi(
+    initialProject: ProjectImport,
+    targetProjectId: string,
+    initialSrt: string,
+    detectChapters: boolean,
+    progressLabel: string,
+    onlyWhenNoNarration = false,
+  ): Promise<{ project: ProjectImport; srt: string } | null> {
+    let currentProject = initialProject;
+    let currentSrt = initialSrt;
+    const src = currentProject.master_video_path ?? currentProject.share_video_path;
+    const shouldTranscribe = onlyWhenNoNarration
+      ? narrationSource === 'none' && Boolean(whisperStatus?.ready) && Boolean(src)
+      : !hasTimedSrtCues(currentSrt) && Boolean(whisperStatus?.ready) && Boolean(src);
+    if (!shouldTranscribe || !src) {
+      return { project: currentProject, srt: currentSrt };
+    }
+    busyMessage = progressLabel;
+    const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
+    const tr = await api.transcribeVideoDetailed(src, srtPath);
+    if (!studioMounted || project?.id !== targetProjectId) return null;
+    currentSrt = tr.srt;
+    wordCount = tr.word_count;
+    ytSrtPath = srtPath;
+    if (seo) {
+      seo = { ...seo, srt_subtitles: tr.srt };
+    }
+    if (narrationSource !== 'script_file') {
+      currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
+      project = currentProject;
+      narrationSource = 'whisper_audio';
+      dismissedWhisperPrompt = true;
+    }
+    if (detectChapters && currentProject.chapters.length <= 1) {
+      currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
+      if (!studioMounted || project?.id !== targetProjectId) return null;
+    }
+    return { project: currentProject, srt: currentSrt };
+  }
+
   async function runAiAutoClip(mode: 'fresh' | 'variation' = 'fresh') {
     if (!project) {
       toast = { kind: 'err', text: i18n.t.studio.errNoProject };
@@ -2338,32 +2313,16 @@
     busyAction = mode === 'variation' ? 'ai_clips_more' : 'ai_clips';
     toast = null;
     try {
-      let currentProject = project;
-      let currentSrt = seo?.srt_subtitles ?? '';
-
-      // Automatically transcribe audio via Whisper first if no timed .SRT cues exist yet.
-      const src = currentProject.master_video_path ?? currentProject.share_video_path;
-      if (!hasTimedSrtCues(currentSrt) && whisperStatus?.ready && src) {
-        busyMessage = i18n.t.studio.busyAiClipsWhisper;
-        const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
-        const tr = await api.transcribeVideoDetailed(src, srtPath);
-        if (!studioMounted || project?.id !== targetProjectId) return;
-        currentSrt = tr.srt;
-        wordCount = tr.word_count;
-        ytSrtPath = srtPath;
-        if (seo) {
-          seo = { ...seo, srt_subtitles: tr.srt };
-        }
-        if (narrationSource !== 'script_file') {
-          currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
-          project = currentProject;
-          narrationSource = 'whisper_audio';
-        }
-        if (currentProject.chapters.length <= 1) {
-          currentProject = await detectAndApplyChapters(currentProject, tr.srt, false);
-          if (!studioMounted || project?.id !== targetProjectId) return;
-        }
-      }
+      const ensured = await ensureTranscribedForAi(
+        project,
+        targetProjectId,
+        seo?.srt_subtitles ?? '',
+        true,
+        i18n.t.studio.busyAiClipsWhisper,
+      );
+      if (!ensured) return;
+      const currentProject = ensured.project;
+      const currentSrt = ensured.srt;
 
       busyMessage = i18n.t.studio.busyAiClips;
       const excluded =
@@ -2451,24 +2410,6 @@
     if (srt) {
       ytSrtPath = srt;
     }
-  }
-
-  function normalizePlaylistId(raw: string): string {
-    const trimmed = raw.trim();
-    if (!trimmed) return '';
-    try {
-      if (trimmed.includes('://') || trimmed.includes('list=')) {
-        const parsed = new URL(
-          trimmed.startsWith('http') ? trimmed : `https://youtube.com/?${trimmed}`,
-        );
-        const list = parsed.searchParams.get('list');
-        if (list) return list.trim();
-      }
-    } catch {
-      // Fall back to regex extraction below
-    }
-    const match = trimmed.match(/[?&]list=([A-Za-z0-9_-]+)/);
-    return match ? match[1] : trimmed;
   }
 
   async function captureFrameAsThumbnail(timestampSec: number) {
@@ -2560,7 +2501,8 @@
           // Non-fatal fallback if offline SEO refresh fails
         }
       }
-      const wordNote = tr.word_count > 0 ? ` · ${tr.word_count} word-timestamps` : '';
+      const wordNote =
+        tr.word_count > 0 ? ` · ${tr.word_count} ${i18n.t.studio.wordTimestampsUnit}` : '';
       toast = {
         kind: 'ok',
         text: `${i18n.t.studio.whisperSuccess}${wordNote}${extraChapNote} (${srtPath})`,
@@ -2647,32 +2589,7 @@
   }
 
   async function copyActivePlatformCopy() {
-    let text = '';
-    if (activeTarget === 'youtube') {
-      text = [
-        ytTitle.trim(),
-        ytDescription.trim(),
-        ytTagsText.trim() ? `Tags: ${ytTagsText.trim()}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-    } else if (activeTarget === 'youtube_shorts') {
-      text = [
-        shortsTitle.trim(),
-        shortsDescription.trim(),
-        shortsTagsText.trim() ? `Tags: ${shortsTagsText.trim()}` : '',
-      ]
-        .filter(Boolean)
-        .join('\n\n');
-    } else if (activeTarget === 'instagram') {
-      text = igCaption.trim();
-    } else if (activeTarget === 'tiktok') {
-      text = ttCaption.trim();
-    } else if (activeTarget === 'facebook') {
-      text = [fbTitle.trim(), fbCaption.trim()].filter(Boolean).join('\n\n');
-    } else {
-      text = thText.trim();
-    }
+    const text = formatActivePlatformCopy(activeTarget, currentComposerFields());
     if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
@@ -2727,23 +2644,18 @@
     busyAction = 'ai';
     toast = null;
     try {
-      let currentProject = project;
-      let currentSeo = seo;
-
-      const src = currentProject.master_video_path ?? currentProject.share_video_path;
-      if (narrationSource === 'none' && whisperStatus?.ready && src) {
-        busyMessage = i18n.t.studio.busyAutoWhisper;
-        const srtPath = `${currentProject.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
-        const tr = await api.transcribeVideoDetailed(src, srtPath);
-        if (!studioMounted || project?.id !== targetProjectId) return;
-        wordCount = tr.word_count;
-        ytSrtPath = srtPath;
-        currentSeo = { ...currentSeo, srt_subtitles: tr.srt };
-        currentProject = { ...currentProject, narration_text: srtToPlainText(tr.srt) };
-        project = currentProject;
-        seo = currentSeo;
-        narrationSource = 'whisper_audio';
-      }
+      const ensured = await ensureTranscribedForAi(
+        project,
+        targetProjectId,
+        seo.srt_subtitles,
+        false,
+        i18n.t.studio.busyAutoWhisper,
+        true,
+      );
+      if (!ensured) return;
+      const currentProject = ensured.project;
+      const currentSeo = seo ? { ...seo, srt_subtitles: ensured.srt } : seo;
+      if (!currentSeo) return;
 
       busyMessage = i18n.t.studio.busyAi;
       const enhanced = await api.enhanceSeoAi(currentProject, currentSeo);
@@ -2815,61 +2727,46 @@
     base: Partial<ClipPreset>,
     srtPath: string | null,
   ): ClipPreset {
-    const resolvedCropMode: VerticalCropMode = autoTrackFace
-      ? 'crop'
-      : (base.crop_mode ?? clipCropMode);
-    const trimmedHook = (base.hook_banner_text ?? hookBannerText).trim();
-    const trimmedOutro = outroCtaText.trim();
-    const isMontageRender =
-      Boolean(base.montage_segments && base.montage_segments.length >= 2);
-    const useCustomKfs =
-      !isMontageRender &&
-      autoTrackFace &&
-      resolvedCropMode === 'crop' &&
-      trackKeyframes.length > 0 &&
-      (base.start_sec === undefined || Math.abs(base.start_sec - clipStart) < 0.05);
-    return {
-      id: base.id ?? 'studio-clip',
-      label: base.label ?? 'Studio 9:16 Clip',
-      start_sec: base.start_sec ?? clipStart,
-      end_sec: base.end_sec ?? clipEnd,
-      crop_mode: resolvedCropMode,
-      crop_x_offset: base.crop_x_offset ?? clipPanX,
-      burn_subtitles: burnSubtitles && Boolean(srtPath),
-      target_lufs: targetLufs,
-      reason: base.reason ?? 'Desktop Studio export',
-      auto_track_face: autoTrackFace,
-      karaoke_subtitles: burnSubtitles && karaokeSubtitles,
-      subtitle_style: subtitleStyle,
-      score: base.score ?? null,
-      subtitle_font: subtitleFont,
-      subtitle_position: subtitlePosition,
-      subtitle_font_size: subtitleFontSize,
-      subtitle_max_words: subtitleMaxWords,
-      hook_banner_text: trimmedHook || null,
-      hook_banner_sec: hookBannerSec,
-      show_progress_bar: showProgressBar,
-      watermark_path: watermarkPath.trim() || null,
-      watermark_opacity: watermarkOpacity,
-      watermark_position: watermarkPosition,
-      outro_cta_text: trimmedOutro || null,
-      remove_silence: removeSilence,
-      silence_threshold_db: silenceThresholdDb,
-      silence_min_sec: silenceMinSec,
-      voice_enhance: voiceEnhance,
-      bgm_path: bgmPath.trim() || null,
-      bgm_volume: bgmVolume,
-      split_face_x_offset: splitFaceX,
-      split_face_y_offset: splitFaceY,
-      split_face_zoom: splitFaceZoom,
-      output_fps: outputFps,
-      hw_encoder: hwEncoder,
-      custom_track_keyframes: useCustomKfs ? trackKeyframes : null,
-      montage_segments: base.montage_segments ?? null,
-      montage_transition: base.montage_transition ?? null,
-      vision_subject_mode: visionSubjectMode,
-      vision_model_tier: visionModelTier,
-    };
+    return buildStudioClipPresetPayload(
+      {
+        clipStart,
+        clipEnd,
+        clipCropMode,
+        clipPanX,
+        autoTrackFace,
+        trackKeyframes,
+        burnSubtitles,
+        karaokeSubtitles,
+        subtitleStyle,
+        subtitleFont,
+        subtitlePosition,
+        subtitleFontSize,
+        subtitleMaxWords,
+        hookBannerText,
+        hookBannerSec,
+        outroCtaText,
+        removeSilence,
+        silenceThresholdDb,
+        silenceMinSec,
+        voiceEnhance,
+        bgmPath,
+        bgmVolume,
+        targetLufs,
+        showProgressBar,
+        watermarkPath,
+        watermarkOpacity,
+        watermarkPosition,
+        splitFaceX,
+        splitFaceY,
+        splitFaceZoom,
+        outputFps,
+        hwEncoder,
+        visionSubjectMode,
+        visionModelTier,
+      },
+      base,
+      srtPath,
+    );
   }
 
   async function renderVerticalClip(presetOverride: Partial<ClipPreset> = {}) {
@@ -2910,7 +2807,7 @@
       const extraNotes: string[] = [];
       if (res.encoder_used) extraNotes.push(res.encoder_used);
       if ((res.silence_removed_sec ?? 0) > 0) {
-        extraNotes.push(`-${res.silence_removed_sec?.toFixed(1)}s dead air`);
+        extraNotes.push(`-${res.silence_removed_sec?.toFixed(1)}${i18n.t.studio.deadAirRemovedSuffix}`);
       }
       const suffix = extraNotes.length > 0 ? ` [${extraNotes.join(', ')}]` : '';
       toast = {
@@ -3047,64 +2944,25 @@
   }
 
   async function handleSaveTemplate(name: string) {
-    const hookByTarget =
-      activeTarget === 'youtube_shorts'
-        ? shortsTitle
-        : activeTarget === 'youtube'
-          ? ytTitle
-          : activeTarget === 'facebook'
-            ? fbTitle
-            : '';
-    const captionByTarget =
-      activeTarget === 'youtube'
-        ? ytDescription
-        : activeTarget === 'youtube_shorts'
-          ? shortsDescription
-          : activeTarget === 'instagram'
-            ? igCaption
-            : activeTarget === 'tiktok'
-              ? ttCaption
-              : activeTarget === 'facebook'
-                ? fbCaption
-                : thText;
-    const tagsByTarget =
-      activeTarget === 'youtube_shorts'
-        ? shortsTagsText
-        : activeTarget === 'youtube'
-          ? ytTagsText
-          : '';
-    const firstCommentByTarget =
-      activeTarget === 'youtube_shorts'
-        ? shortsFirstComment
-        : activeTarget === 'youtube'
-          ? ytFirstComment
-          : activeTarget === 'instagram'
-            ? igFirstComment
-            : activeTarget === 'facebook'
-              ? fbFirstComment
-              : '';
-
-    const newTpl: ContentTemplate = {
+    const newTpl = extractTemplateFromStudio({
       id: `tpl-${Date.now()}`,
       name,
-      category: activeTarget,
-      hook_template: hookByTarget,
-      caption_template: captionByTarget,
-      hashtags: tagsByTarget,
-      first_comment_template: firstCommentByTarget,
-      crop_mode: clipCropMode,
-      auto_track_face: autoTrackFace,
-      karaoke_subtitles: karaokeSubtitles,
-      subtitle_style: subtitleStyle,
-      subtitle_font: subtitleFont,
-      subtitle_position: subtitlePosition,
-      remove_silence: removeSilence,
-      voice_enhance: voiceEnhance,
-      show_progress_bar: showProgressBar,
-      hook_banner_text: hookBannerText.trim() || null,
-      outro_cta_text: outroCtaText.trim() || null,
-      created_at: new Date().toISOString(),
-    };
+      activeTarget,
+      composer: currentComposerFields(),
+      pro: {
+        clipCropMode,
+        autoTrackFace,
+        karaokeSubtitles,
+        subtitleStyle,
+        subtitleFont,
+        subtitlePosition,
+        removeSilence,
+        voiceEnhance,
+        showProgressBar,
+        hookBannerText,
+        outroCtaText,
+      },
+    });
     savingTemplate = true;
     try {
       if (isTauriRuntime()) {
@@ -3195,132 +3053,14 @@
   function buildTargetDispatch(
     target: StudioTarget,
   ): { payload: PlatformPayload; localVideoPath: string } | { error: string } {
-    const videoPath = resolvedMediaForTarget(target).path;
-    const needsVideo = !(target === 'threads' && !thAttachVideo);
-    if (needsVideo && !videoPath) {
-      return { error: i18n.t.studio.errNoVideo };
-    }
-
-    if (target === 'youtube') {
-      const tags = ytTagsText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      return {
-        localVideoPath: videoPath ?? '',
-        payload: {
-          kind: 'youtube',
-          title: ytTitle,
-          description: ytDescription,
-          tags,
-          category_id: config?.youtube_default_category_id ?? '27',
-          default_language: config?.default_language ?? 'id',
-          privacy_status: ytPrivacy,
-          made_for_kids: false,
-          contains_synthetic_media: false,
-          thumbnail_path: ytThumbPath.trim() || null,
-          caption_srt_path: ytSrtPath.trim() || null,
-          playlist_id: normalizePlaylistId(ytPlaylistId) || null,
-          publish_at: null,
-          is_short: false,
-          related_video_id: null,
-          first_comment: ytFirstComment.trim() || null,
-        },
-      };
-    }
-
-    if (target === 'youtube_shorts') {
-      const tags = shortsTagsText
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean);
-      return {
-        localVideoPath: videoPath ?? '',
-        payload: {
-          kind: 'youtube',
-          title: shortsTitle || ytTitle,
-          description: shortsDescription || igCaption,
-          tags,
-          category_id: config?.youtube_default_category_id ?? '27',
-          default_language: config?.default_language ?? 'id',
-          privacy_status: ytPrivacy,
-          made_for_kids: false,
-          contains_synthetic_media: false,
-          thumbnail_path: null,
-          caption_srt_path: null,
-          playlist_id: normalizePlaylistId(ytPlaylistId) || null,
-          publish_at: null,
-          is_short: true,
-          related_video_id: shortsRelatedVideoId.trim() || null,
-          first_comment: shortsFirstComment.trim() || null,
-        },
-      };
-    }
-
-    if (target === 'instagram') {
-      return {
-        localVideoPath: videoPath ?? '',
-        payload: {
-          kind: 'instagram',
-          caption: igCaption,
-          share_to_feed: true,
-          cover_url: null,
-          thumb_offset_ms: 1500,
-          is_trial_reel: false,
-          is_ai_generated: false,
-          first_comment: igFirstComment.trim() || null,
-        },
-      };
-    }
-
-    if (target === 'tiktok') {
-      return {
-        localVideoPath: videoPath ?? '',
-        payload: {
-          kind: 'tiktok',
-          caption: ttCaption,
-          post_mode: config?.tiktok_post_mode ?? 'UPLOAD',
-          privacy_level: 'PUBLIC_TO_EVERYONE',
-          disable_duet: false,
-          disable_comment: false,
-          disable_stitch: false,
-          is_aigc: false,
-          cover_timestamp_ms: 1500,
-        },
-      };
-    }
-
-    if (target === 'facebook') {
-      return {
-        localVideoPath: videoPath ?? '',
-        payload: {
-          kind: 'facebook',
-          title: fbTitle,
-          description: fbCaption,
-          as_reel: fbAsReel,
-          scheduled_publish_time: null,
-          first_comment: fbFirstComment.trim() || null,
-        },
-      };
-    }
-
-    const mainText = thParts[0] ?? thText.trim();
-    if (!thAttachVideo && !mainText) {
-      return { error: i18n.t.studio.errNoThreadsText };
-    }
-    const cleanTag = thTopicTag.trim().replace(/^#/, '');
-    return {
-      localVideoPath: needsVideo ? (videoPath ?? '') : '',
-      payload: {
-        kind: 'threads',
-        text: mainText,
-        attach_video: thAttachVideo,
-        topic_tag: cleanTag || null,
-        reply_control: thReplyControl,
-        extra_posts: thParts.slice(1),
-        is_made_with_ai: thIsMadeWithAi,
-      },
-    };
+    return buildStudioTargetDispatch({
+      target,
+      videoPath: resolvedMediaForTarget(target).path,
+      fields: currentComposerFields(),
+      config,
+      errNoVideo: i18n.t.studio.errNoVideo,
+      errNoThreadsText: i18n.t.studio.errNoThreadsText,
+    });
   }
 
   async function runStudioPreflight() {
@@ -3470,7 +3210,7 @@
     let failedCount = 0;
 
     busyAction = 'publish';
-    busyMessage = `${i18n.t.studio.busySchedule} ${selected.length} platform...`;
+    busyMessage = `${i18n.t.studio.busySchedule} ${selected.length} ${i18n.t.studio.platformsUnit}...`;
     toast = null;
 
     try {
@@ -3542,7 +3282,7 @@
     }
 
     busyAction = 'publish';
-    busyMessage = `${i18n.t.studio.busySchedule} Drip Campaign (${renderedClips.length} clip)...`;
+    busyMessage = `${i18n.t.studio.busySchedule} Drip Campaign (${renderedClips.length} ${i18n.t.studio.clipsUnit})...`;
     toast = null;
 
     const startDate = new Date();
@@ -3587,7 +3327,7 @@
       pendingSlotForHydration = false;
       toast = {
         kind: scheduledOk > 0 ? 'ok' : 'err',
-        text: `${i18n.t.studio.dripDonePrefix} ${scheduledOk} job${failedCount > 0 ? ` (${failedCount} gagal)` : ''}.`,
+        text: `${i18n.t.studio.dripDonePrefix} ${scheduledOk} job${failedCount > 0 ? ` (${failedCount} ${i18n.t.studio.failedCountUnit})` : ''}.`,
       };
     } finally {
       busyAction = null;
@@ -3749,7 +3489,6 @@
             <VideoClipPreview
               bind:this={videoPreviewRef}
               isActive={isActive && previewStageMode !== 'clip'}
-              showFramingControls={false}
               videoPath={project?.master_video_path ?? project?.share_video_path ?? null}
               durationSec={project?.probe?.duration_sec ?? 60}
               startSec={clipStart}
@@ -3758,18 +3497,10 @@
               cropXOffset={clipPanX}
               {autoTrackFace}
               {trackKeyframes}
-              trackEngineLabel={trackEngineUsed}
               montageSegments={clipBuilderMode === 'montage' ? montageSegments : []}
               {audioPeaks}
-              {trackingBusy}
-              {manualFocusCount}
               onRangeChange={handleRangeChange}
-              onCropChange={handleCropChange}
-              onPanStart={handlePanStart}
-              onToggleAutoTrack={handleToggleAutoTrack}
-              onAnalyzeTrack={runFaceTrackPreview}
               onManualFocusClick={handleManualFocusClick}
-              onResetManualFocus={handleResetManualFocus}
               onCaptureFrame={captureFrameAsThumbnail}
               onPlay={() => verticalPreviewRef?.pause()}
               onPickVideo={browseVideo}
@@ -3779,7 +3510,6 @@
           <div class="stage-pane stage-pane-clip" hidden={previewStageMode === 'source'}>
             <VerticalFeedPreview
               bind:this={verticalPreviewRef}
-              embedded={true}
               isActive={isActive && previewStageMode !== 'source'}
               lazyPreload={previewStageMode === 'split'}
               onPlay={() => videoPreviewRef?.pause()}
@@ -3880,7 +3610,7 @@
               {montagePlans}
               {selectedMontageId}
               {montageSegments}
-              bind:montageTransition
+              {montageTransition}
               {montageTotalSec}
               {renderedClip}
               {renderedClips}
@@ -3930,13 +3660,8 @@
               {visionStatus}
               {visionSubjectMode}
               {visionModelTier}
-              {activeVisionReady}
-              {activeVisionMissingMb}
               {downloadingVision}
               {visionProgress}
-              bind:manageVisionModels
-              {confirmDeleteVisionModel}
-              {deletingVisionModel}
               onCropChange={handleCropChange}
               onPanStart={handlePanStart}
               onRangeChange={handleRangeChange}

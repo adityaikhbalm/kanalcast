@@ -1,6 +1,7 @@
 <script lang="ts">
   import { APP_VERSION, openExternalUrl } from '../api';
   import BrandMark from '../components/BrandMark.svelte';
+  import DownloadProgressBox from '../components/DownloadProgressBox.svelte';
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
   import { i18n } from '../i18n/index.svelte';
@@ -89,7 +90,7 @@
   }
 </script>
 
-<div class="about-page">
+<div class="about-page view-enter">
   <header class="page-head">
     <div>
       <h1 class="page-title">{i18n.t.about.pageTitle}</h1>
@@ -149,15 +150,10 @@
         </label>
 
         {#if updateState.downloading}
-          <div class="progress-wrap" role="status" aria-live="polite">
-            <div class="progress-head">
-              <span>{i18n.t.about.updatesInstallingBtn}</span>
-              <span class="mono">{updateState.downloadPercent}%</span>
-            </div>
-            <div class="progress-track">
-              <div class="progress-fill" style="width: {updateState.downloadPercent}%"></div>
-            </div>
-          </div>
+          <DownloadProgressBox
+            label={i18n.t.about.updatesInstallingBtn}
+            percent={updateState.downloadPercent}
+          />
         {/if}
 
         {#if updateState.availableVersion && updateState.releaseNotes}
@@ -541,33 +537,6 @@
     font-size: 13px;
     font-weight: 500;
     color: var(--text);
-  }
-
-  .progress-wrap {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .progress-head {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
-  .progress-track {
-    height: 7px;
-    border-radius: 999px;
-    background: var(--bg-inset);
-    border: 1px solid var(--border);
-    overflow: hidden;
-  }
-
-  .progress-fill {
-    height: 100%;
-    background: var(--accent);
-    transition: width 160ms ease;
   }
 
   .notes-box {

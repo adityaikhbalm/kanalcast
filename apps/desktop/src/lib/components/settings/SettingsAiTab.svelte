@@ -1,10 +1,18 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { api, isTauriRuntime } from '../../api';
   import CredentialInputRow from '../CredentialInputRow.svelte';
+  import DownloadProgressBox from '../DownloadProgressBox.svelte';
   import Icon from '../Icon.svelte';
   import ModelPickerField from '../ModelPickerField.svelte';
+  import VisionPackCard from '../VisionPackCard.svelte';
   import { i18n } from '../../i18n/index.svelte';
   import { llmSecretKeyForProvider } from '../../security';
-  import { DEFAULT_MODELS_BY_PROVIDER, isLocalhostBaseUrl } from '../../settingsConfig';
+  import {
+    baseUrlHostChangedWithoutNewKey,
+    DEFAULT_MODELS_BY_PROVIDER,
+    isLocalhostBaseUrl,
+  } from '../../settingsConfig';
   import { requiredVisionModelsFor } from '../../studioWorkspace';
   import type {
     AppConfig,
@@ -23,37 +31,14 @@
     savedSecretHints: Record<string, string>;
     savingSecretKey: string | null;
     savingConfig: boolean;
-    whisperViewMode: 'offline' | 'online';
-    whisperModeManuallyChosen: boolean;
-    fetchedLlmModels: string[];
-    fetchingLlmModels: boolean;
-    fetchedWhisperModels: string[];
-    fetchingWhisperModels: boolean;
-    testingAi: boolean;
-    aiTestOk: string | null;
-    llmPickerRef: ModelPickerField | null;
-    whisperPickerRef: ModelPickerField | null;
-    downloadingWhisper: boolean;
-    deletingWhisperModel: string | null;
-    confirmDeleteWhisperModel: string | null;
-    whisperProgress: WhisperDownloadProgress | null;
+    hasUnsavedChanges: boolean;
     visionStatus: VisionStatus | null;
-    downloadingVision: boolean;
-    deletingVisionModel: string | null;
-    confirmDeleteVisionModel: string | null;
-    visionProgress: VisionDownloadProgress | null;
     onInlineSecretChange: (key: string, value: string) => void;
-    onSaveSecret: (key: string, value: string) => Promise<void> | void;
+    onSaveSecret: (key: string, value: string) => Promise<boolean> | void;
     onRevealSavedSecret: (key: string) => Promise<string | null>;
-    onFetchLlmModels: () => Promise<void> | void;
-    onTestAi: () => Promise<void> | void;
-    onSyncAutoWhisperMode: () => void;
-    onDownloadWhisperOffline: () => Promise<void> | void;
-    onActivateOfflineModel: (modelId: string) => Promise<void> | void;
-    onDeleteWhisperModel: (modelId: string) => Promise<void> | void;
-    onFetchWhisperModels: () => Promise<void> | void;
-    onDownloadVisionPack: () => Promise<void> | void;
-    onDeleteVisionModel: (modelId: string) => Promise<void> | void;
+    onSaveConfig: () => Promise<boolean>;
+    onRefresh: () => Promise<void>;
+    onToast: (toast: { kind: 'ok' | 'err'; text: string } | null) => void;
   }
 
   let {
@@ -65,38 +50,287 @@
     savedSecretHints,
     savingSecretKey,
     savingConfig,
-    whisperViewMode = $bindable(),
-    whisperModeManuallyChosen = $bindable(),
-    fetchedLlmModels = $bindable(),
-    fetchingLlmModels,
-    fetchedWhisperModels,
-    fetchingWhisperModels,
-    testingAi,
-    aiTestOk = $bindable(),
-    llmPickerRef = $bindable(),
-    whisperPickerRef = $bindable(),
-    downloadingWhisper,
-    deletingWhisperModel,
-    confirmDeleteWhisperModel,
-    whisperProgress,
-    visionStatus,
-    downloadingVision,
-    deletingVisionModel,
-    confirmDeleteVisionModel,
-    visionProgress,
+    hasUnsavedChanges,
+    visionStatus = $bindable(),
     onInlineSecretChange,
     onSaveSecret,
     onRevealSavedSecret,
-    onFetchLlmModels,
-    onTestAi,
-    onSyncAutoWhisperMode,
-    onDownloadWhisperOffline,
-    onActivateOfflineModel,
-    onDeleteWhisperModel,
-    onFetchWhisperModels,
-    onDownloadVisionPack,
-    onDeleteVisionModel,
+    onSaveConfig,
+    onRefresh,
+    onToast,
   }: Props = $props();
+
+  let mounted = true;
+  let whisperViewMode = $state<'offline' | 'online'>('offline');
+  let whisperModeManuallyChosen = $state(false);
+  let fetchingLlmModels = $state(false);
+  let fetchedLlmModels = $state.raw<string[]>([]);
+  let llmPickerRef: ModelPickerField | null = $state(null);
+  let fetchingWhisperModels = $state(false);
+  let fetchedWhisperModels = $state.raw<string[]>([]);
+  let whisperPickerRef: ModelPickerField | null = $state(null);
+  let testingAi = $state(false);
+  let aiTestOk = $state<string | null>(null);
+  let downloadingWhisper = $state(false);
+  let deletingWhisperModel = $state<string | null>(null);
+  let confirmDeleteWhisperModel = $state<string | null>(null);
+  let whisperProgress = $state.raw<WhisperDownloadProgress | null>(null);
+  let downloadingVision = $state(false);
+  let visionProgress = $state.raw<VisionDownloadProgress | null>(null);
+
+  $effect(() => {
+    const savedMode = lastSyncedConfig?.whisper_mode === 'online' ? 'online' : 'offline';
+    if (!whisperModeManuallyChosen) {
+      whisperViewMode = draft.whisper_mode === 'online' ? 'online' : savedMode;
+    }
+  });
+
+  onDestroy(() => {
+    mounted = false;
+  });
+
+  function syncAutoWhisperMode() {
+    if (!lastSyncedConfig || whisperModeManuallyChosen) return;
+    const savedUrl = (lastSyncedConfig.whisper_base_url ?? '').trim();
+    const savedModel = (lastSyncedConfig.whisper_model ?? '').trim();
+    const curUrl = (draft.whisper_base_url ?? '').trim();
+    const curModel = (draft.whisper_model ?? '').trim();
+    const hasNewOnlineInput =
+      (curUrl !== '' && curUrl !== savedUrl) ||
+      (curModel !== '' && curModel !== savedModel);
+    if (hasNewOnlineInput) {
+      draft.whisper_mode = 'online';
+    } else {
+      draft.whisper_mode = lastSyncedConfig.whisper_mode === 'online' ? 'online' : 'offline';
+    }
+  }
+
+  function llmHostChangedWithoutNewKey(): boolean {
+    if (!lastSyncedConfig) return false;
+    const isCompat = draft.llm_provider.trim().toLowerCase() === 'openai_compatible';
+    const wasCompat = lastSyncedConfig.llm_provider.trim().toLowerCase() === 'openai_compatible';
+    const hasNewKey = (inlineSecrets[activeLlmSecretKey] ?? '').trim().length > 0;
+    if (hasNewKey || llmIsLocal) return false;
+    if (
+      isCompat &&
+      !wasCompat &&
+      !savedSecretSet.has('LLM_API_KEY_COMPATIBLE') &&
+      savedSecretSet.has('LLM_API_KEY')
+    ) {
+      return true;
+    }
+    if (!isCompat || !wasCompat) return false;
+    return baseUrlHostChangedWithoutNewKey({
+      draftUrl: draft.llm_base_url ?? '',
+      savedUrl: lastSyncedConfig.llm_base_url ?? '',
+      hasUnsavedNewKey: hasNewKey,
+      isActiveKeySaved: isActiveLlmKeySaved,
+    });
+  }
+
+  async function handleFetchLlmModels() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    if (llmHostChangedWithoutNewKey()) {
+      onToast({ kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr });
+      return;
+    }
+    fetchingLlmModels = true;
+    onToast(null);
+    try {
+      if (hasUnsavedChanges) {
+        const ok = await onSaveConfig();
+        if (!ok) return;
+      }
+      const list = await api.fetchLlmModels(draft.llm_provider, draft.llm_base_url || null, false);
+      if (!mounted) return;
+      fetchedLlmModels = list;
+      llmPickerRef?.openList();
+      const curModel = (draft.llm_model ?? '').trim();
+      const needsModelPick = list.length > 0 && curModel.length > 0 && !list.includes(curModel);
+      onToast({
+        kind: 'ok',
+        text: `${list.length} ${needsModelPick ? i18n.t.settings.modelsLoadedNeedPickMsg : i18n.t.settings.modelsLoadedMsg}`,
+      });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) fetchingLlmModels = false;
+    }
+  }
+
+  async function handleTestAi() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    if (llmHostChangedWithoutNewKey()) {
+      onToast({ kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr });
+      return;
+    }
+    testingAi = true;
+    onToast(null);
+    try {
+      if (hasUnsavedChanges) {
+        const ok = await onSaveConfig();
+        if (!ok) return;
+      }
+      const res = await api.testLlm();
+      await onRefresh();
+      if (!mounted) return;
+      aiTestOk = res;
+      onToast({ kind: 'ok', text: res });
+    } catch (e) {
+      if (mounted) aiTestOk = null;
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) testingAi = false;
+    }
+  }
+
+  async function handleFetchWhisperModels() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    if (
+      lastSyncedConfig &&
+      baseUrlHostChangedWithoutNewKey({
+        draftUrl: draft.whisper_base_url ?? '',
+        savedUrl: lastSyncedConfig.whisper_base_url ?? '',
+        hasUnsavedNewKey: (inlineSecrets['WHISPER_API_KEY'] ?? '').trim().length > 0,
+        isActiveKeySaved: isSecretSaved('WHISPER_API_KEY'),
+      })
+    ) {
+      onToast({ kind: 'err', text: i18n.t.settings.aiHostChangedKeyGuardErr });
+      return;
+    }
+    fetchingWhisperModels = true;
+    onToast(null);
+    try {
+      if (hasUnsavedChanges) {
+        const ok = await onSaveConfig();
+        if (!ok) return;
+      }
+      const base = draft.whisper_base_url?.trim() || 'https://api.openai.com/v1';
+      const all = await api.fetchLlmModels('openai_compatible', base, true);
+      if (!mounted) return;
+      const audioOnly = all.filter(
+        (m) => m.toLowerCase().includes('whisper') || m.toLowerCase().includes('transcribe'),
+      );
+      fetchedWhisperModels = audioOnly.length > 0 ? audioOnly : all;
+      whisperPickerRef?.openList();
+      onToast({
+        kind: 'ok',
+        text: `${fetchedWhisperModels.length} ${i18n.t.settings.modelsLoadedMsg}`,
+      });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) fetchingWhisperModels = false;
+    }
+  }
+
+  async function handleDownloadWhisperOffline() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const modelId = draft.whisper_offline_model || 'large-v3-turbo-q5_0';
+    downloadingWhisper = true;
+    whisperProgress = { stage: 'engine', percent: 0, downloaded_mb: 0, total_mb: 0 };
+    onToast(null);
+    try {
+      await api.downloadWhisperOffline(modelId, (p) => {
+        if (mounted) whisperProgress = p;
+      });
+      await onRefresh();
+      onToast({ kind: 'ok', text: i18n.t.settings.whisperDownloadDoneMsg });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) {
+        downloadingWhisper = false;
+        whisperProgress = null;
+      }
+    }
+  }
+
+  async function activateOfflineModel(modelId: string) {
+    draft.whisper_mode = 'offline';
+    draft.whisper_offline_model = modelId;
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const ok = await onSaveConfig();
+    if (ok) {
+      onToast({ kind: 'ok', text: `${i18n.t.settings.whisperActivatedMsg} ${modelId}` });
+    }
+  }
+
+  async function handleDeleteWhisperModel(modelId: string) {
+    if (confirmDeleteWhisperModel !== modelId) {
+      confirmDeleteWhisperModel = modelId;
+      return;
+    }
+    confirmDeleteWhisperModel = null;
+    if (!isTauriRuntime()) return;
+    deletingWhisperModel = modelId;
+    onToast(null);
+    try {
+      await api.deleteWhisperModel(modelId);
+      await onRefresh();
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) deletingWhisperModel = null;
+    }
+  }
+
+  async function handleDownloadVisionPack() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    downloadingVision = true;
+    visionProgress = {
+      model_id: requiredVisionIds[0] ?? 'yunet_face',
+      stage: 'download',
+      percent: 0,
+      downloaded_mb: 0,
+      total_mb: activeVisionMissingMb,
+    };
+    onToast(null);
+    try {
+      const next = await api.downloadVisionPack(activeVisionMode, activeVisionTier, (p) => {
+        if (mounted) visionProgress = p;
+      });
+      if (mounted) visionStatus = next;
+      await onRefresh();
+      onToast({ kind: 'ok', text: i18n.t.settings.visionDownloadDoneMsg });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) {
+        downloadingVision = false;
+        visionProgress = null;
+      }
+    }
+  }
+
+  async function handleDeleteVisionModel(modelId: string) {
+    if (!isTauriRuntime()) return;
+    onToast(null);
+    try {
+      const next = await api.deleteVisionModel(modelId);
+      if (mounted) visionStatus = next;
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    }
+  }
 
   const llmPresets = [
     { label: () => 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', model: 'google/gemini-2.5-flash' },
@@ -318,14 +552,14 @@
         onValueChange={(val) => {
           draft.llm_model = val;
         }}
-        onFetch={() => void onFetchLlmModels()}
+        onFetch={() => void handleFetchLlmModels()}
       />
 
       <div class="ai-test-row">
         <button
           type="button"
           class="btn btn-primary btn-sm"
-          onclick={() => void onTestAi()}
+          onclick={() => void handleTestAi()}
           disabled={testingAi}
         >
           <Icon name="pulse" size={13} />
@@ -432,22 +666,13 @@
         </div>
 
         {#if downloadingWhisper && whisperProgress}
-          <div class="dl-progress-box" role="status" aria-live="polite">
-            <div class="label-row">
-              <span class="mono dl-stage">
-                {i18n.t.settings.whisperDownloadingBtn} ({whisperProgress.stage})
-              </span>
-              <span class="mono dl-stage">
-                {whisperProgress.percent}%
-                {#if whisperProgress.total_mb > 0}
-                  ({whisperProgress.downloaded_mb.toFixed(1)}/{whisperProgress.total_mb.toFixed(0)} MB)
-                {/if}
-              </span>
-            </div>
-            <div class="dl-track">
-              <div class="dl-fill" style={`width: ${whisperProgress.percent}%;`}></div>
-            </div>
-          </div>
+          <DownloadProgressBox
+            label={`${i18n.t.settings.whisperDownloadingBtn} (${whisperProgress.stage})`}
+            percent={whisperProgress.percent}
+            meta={whisperProgress.total_mb > 0
+              ? `${whisperProgress.downloaded_mb.toFixed(1)}/${whisperProgress.total_mb.toFixed(0)} MB`
+              : ''}
+          />
         {/if}
 
         <div class="oauth-btn-row">
@@ -460,7 +685,7 @@
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              onclick={() => void onActivateOfflineModel(selectedOfflineModelInfo!.id)}
+              onclick={() => void activateOfflineModel(selectedOfflineModelInfo!.id)}
               disabled={savingConfig}
             >
               <Icon name="check" size={14} />
@@ -470,7 +695,7 @@
             <button
               type="button"
               class="btn btn-primary btn-sm"
-              onclick={() => void onDownloadWhisperOffline()}
+              onclick={() => void handleDownloadWhisperOffline()}
               disabled={downloadingWhisper}
             >
               <span>
@@ -503,7 +728,7 @@
                       type="button"
                       class="btn btn-sm"
                       disabled={savingConfig}
-                      onclick={() => void onActivateOfflineModel(im.id)}
+                      onclick={() => void activateOfflineModel(im.id)}
                     >
                       {i18n.t.settings.whisperUseBtn}
                     </button>
@@ -512,7 +737,7 @@
                     type="button"
                     class="btn btn-sm {confirmDeleteWhisperModel === im.id ? 'btn-danger' : 'btn-ghost'}"
                     disabled={deletingWhisperModel === im.id}
-                    onclick={() => void onDeleteWhisperModel(im.id)}
+                    onclick={() => void handleDeleteWhisperModel(im.id)}
                   >
                     {confirmDeleteWhisperModel === im.id
                       ? i18n.t.settings.whisperConfirmDeleteBtn
@@ -534,7 +759,7 @@
                 onclick={() => {
                   draft.whisper_base_url = wp.baseUrl;
                   draft.whisper_model = wp.model;
-                  onSyncAutoWhisperMode();
+                  syncAutoWhisperMode();
                 }}
               >
                 {wp.label()}
@@ -551,7 +776,7 @@
             id="cfg-whisper-base"
             class="input mono"
             bind:value={draft.whisper_base_url}
-            oninput={onSyncAutoWhisperMode}
+            oninput={syncAutoWhisperMode}
             placeholder={i18n.t.settings.whisperBaseUrlPlaceholder}
           />
         </div>
@@ -585,9 +810,9 @@
           fetchLabel={i18n.t.settings.whisperFetchModelsBtn}
           onValueChange={(val) => {
             draft.whisper_model = val;
-            onSyncAutoWhisperMode();
+            syncAutoWhisperMode();
           }}
-          onFetch={() => void onFetchWhisperModels()}
+          onFetch={() => void handleFetchWhisperModels()}
         />
       {/if}
     </div>
@@ -608,38 +833,22 @@
     </div>
 
     <div class="form">
-      <div class="form-row">
-        <div>
-          <label class="field-label" for="cfg-vision-subject">
-            {i18n.t.settings.visionDefaultSubjectLabel}
-          </label>
-          <select
-            id="cfg-vision-subject"
-            class="select"
-            bind:value={draft.vision_subject_mode}
-          >
-            <option value="auto">{i18n.t.studio.visionSubjectAuto}</option>
-            <option value="human_animal">{i18n.t.studio.visionSubjectHumanAnimal}</option>
-            <option value="anime_character">{i18n.t.studio.visionSubjectAnime}</option>
-          </select>
-        </div>
-        <div>
-          <label class="field-label" for="cfg-vision-tier">
-            {i18n.t.settings.visionDefaultTierLabel}
-          </label>
-          <select
-            id="cfg-vision-tier"
-            class="select"
-            bind:value={draft.vision_model_tier}
-          >
-            <option value="light">{i18n.t.studio.visionTierLight}</option>
-            <option value="medium">{i18n.t.studio.visionTierMedium}</option>
-            <option value="heavy">{i18n.t.studio.visionTierHeavy}</option>
-          </select>
-        </div>
-      </div>
+      <VisionPackCard
+        subjectMode={activeVisionMode}
+        modelTier={activeVisionTier}
+        {visionStatus}
+        downloading={downloadingVision}
+        progress={visionProgress}
+        subjectLabel={i18n.t.settings.visionDefaultSubjectLabel}
+        tierLabel={i18n.t.settings.visionDefaultTierLabel}
+        idPrefix="cfg-vision"
+        onSubjectChange={(v) => (draft.vision_subject_mode = v)}
+        onTierChange={(v) => (draft.vision_model_tier = v)}
+        onDownloadPack={handleDownloadVisionPack}
+        onDeleteModel={handleDeleteVisionModel}
+      />
 
-      <label class="check-row" for="cfg-auto-whisper">
+      <label class="studio-check" for="cfg-auto-whisper">
         <input
           id="cfg-auto-whisper"
           type="checkbox"
@@ -648,76 +857,6 @@
         <span>{i18n.t.settings.autoWhisperDefaultLabel}</span>
       </label>
       <p class="sub-note">{i18n.t.settings.autoWhisperDefaultHint}</p>
-
-      {#if downloadingVision && visionProgress}
-        <div class="dl-progress-box" role="status" aria-live="polite">
-          <div class="label-row">
-            <span class="mono dl-stage">
-              {i18n.t.studio.visionDownloadingBtn} ({visionProgress.model_id})
-            </span>
-            <span class="mono dl-stage">
-              {visionProgress.percent}%
-              {#if visionProgress.total_mb > 0}
-                ({visionProgress.downloaded_mb.toFixed(1)}/{visionProgress.total_mb.toFixed(0)} MB)
-              {/if}
-            </span>
-          </div>
-          <div class="dl-track">
-            <div class="dl-fill" style={`width: ${visionProgress.percent}%;`}></div>
-          </div>
-        </div>
-      {/if}
-
-      <div class="oauth-btn-row">
-        {#if activeVisionReady}
-          <button type="button" class="btn btn-sm" disabled>
-            <Icon name="check" size={14} />
-            <span>{i18n.t.settings.visionPackReadyBtn}</span>
-          </button>
-        {:else}
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            onclick={() => void onDownloadVisionPack()}
-            disabled={downloadingVision}
-          >
-            <span>
-              {downloadingVision
-                ? i18n.t.studio.visionDownloadingBtn
-                : `${i18n.t.settings.visionDownloadPackBtn} (~${Math.max(1, Math.round(activeVisionMissingMb))} MB)`}
-            </span>
-          </button>
-        {/if}
-      </div>
-
-      {#if (visionStatus?.models ?? []).some((m) => m.installed)}
-        <div class="installed-models">
-          <span class="field-label">{i18n.t.settings.visionModelsHeading}</span>
-          {#each (visionStatus?.models ?? []).filter((m) => m.installed) as vm}
-            {@const isInPack = requiredVisionIds.includes(vm.id)}
-            <div class="installed-row">
-              <div>
-                <strong class="mono installed-name">{vm.id}</strong>
-                <span class="tag {isInPack ? 'tag-accent' : 'tag-neutral'}">
-                  {vm.label} (~{vm.size_mb} MB)
-                </span>
-              </div>
-              <div class="installed-actions">
-                <button
-                  type="button"
-                  class="btn btn-sm {confirmDeleteVisionModel === vm.id ? 'btn-danger' : 'btn-ghost'}"
-                  disabled={deletingVisionModel === vm.id}
-                  onclick={() => void onDeleteVisionModel(vm.id)}
-                >
-                  {confirmDeleteVisionModel === vm.id
-                    ? i18n.t.studio.visionConfirmDeleteBtn
-                    : i18n.t.studio.visionDeleteModelBtn}
-                </button>
-              </div>
-            </div>
-          {/each}
-        </div>
-      {/if}
     </div>
   </section>
 </div>
@@ -871,11 +1010,6 @@
 
   .whisper-mode-hint > span {
     flex: 1 1 200px;
-  }
-
-  .dl-stage {
-    font-size: 11.5px;
-    color: var(--text-secondary);
   }
 
   .oauth-btn-row {

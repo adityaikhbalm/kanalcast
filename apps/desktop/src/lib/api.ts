@@ -171,17 +171,7 @@ export async function pickBackupFile(): Promise<string | null> {
   return typeof selected === 'string' ? selected : null;
 }
 
-export function srtToPlainText(raw: string): string {
-  const lines: string[] = [];
-  for (const line of raw.split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t) continue;
-    if (/^\d+$/.test(t)) continue;
-    if (t.includes('-->')) continue;
-    lines.push(t);
-  }
-  return lines.join(' ');
-}
+export { srtToPlainText } from './srt';
 
 function createProgressChannel<T>(handler?: (progress: T) => void): Channel<T> {
   const ch = new Channel<T>();

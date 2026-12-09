@@ -4,8 +4,13 @@
   import BrandMark from './lib/components/BrandMark.svelte';
   import Icon, { type IconName } from './lib/components/Icon.svelte';
   import TimezoneQuickSelect from './lib/components/TimezoneQuickSelect.svelte';
+  import { focusTrap } from './lib/focusTrap';
   import { i18n, type Locale } from './lib/i18n/index.svelte';
-  import { computeNextSlotLocalDatetime, formatTimezoneCompact } from './lib/timezones';
+  import {
+    buildCalendarDateDefaultLocal,
+    computeNextSlotLocalDatetime,
+    formatTimezoneCompact,
+  } from './lib/timezones';
   import { theme } from './lib/theme.svelte';
   import type { AlgorithmReport, ScheduledJob, SystemStatus } from './lib/types';
   import {
@@ -85,7 +90,9 @@
         clearTimeout(studioIdleUnmountTimer);
         studioIdleUnmountTimer = null;
       }
-    } else if (studioMounted) {
+      return;
+    }
+    if (studioMounted) {
       if (studioIdleUnmountTimer) clearTimeout(studioIdleUnmountTimer);
       // Reclaim Studio keepalive RAM (~30-120 MB) after 90s away when clean and idle.
       studioIdleUnmountTimer = setTimeout(() => {
@@ -95,18 +102,28 @@
         }
       }, 90_000);
     }
+    return () => {
+      if (studioIdleUnmountTimer) {
+        clearTimeout(studioIdleUnmountTimer);
+        studioIdleUnmountTimer = null;
+      }
+    };
   });
 
-  $effect(() => {
-    if (tzPopoverVisible) {
-      queueMicrotask(() => tzCloseEl?.focus());
-    }
-  });
+  let tzWrapEl: HTMLDivElement | null = $state(null);
 
   function closeTzPopover(restoreFocus = false) {
     tzPopoverOpen = false;
     if (restoreFocus) {
       queueMicrotask(() => tzTriggerEl?.focus());
+    }
+  }
+
+  function handleWindowPointerDown(e: MouseEvent) {
+    if (!tzPopoverVisible) return;
+    const target = e.target as Node | null;
+    if (tzWrapEl && target && !tzWrapEl.contains(target)) {
+      closeTzPopover(false);
     }
   }
 
@@ -333,11 +350,7 @@
       selectTab('studio');
       return;
     }
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, '0');
-    const today = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-    const targetHour = clean === today && now.getHours() >= 19 ? Math.min(23, now.getHours() + 1) : 19;
-    suggestedSlot = `${clean}T${pad(targetHour)}:00`;
+    suggestedSlot = buildCalendarDateDefaultLocal(clean);
     suggestedSlotSeq += 1;
     selectTab('studio');
   }
@@ -408,7 +421,7 @@
   });
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window onkeydown={handleWindowKeydown} onpointerdown={handleWindowPointerDown} />
 
 <a class="skip-link" href="#main-content">{i18n.t.skipToContent}</a>
 
@@ -480,6 +493,12 @@
     id="studio-sidebar"
     class="sidebar {mobileMenuOpen ? 'open' : ''}"
     aria-label={i18n.t.nav.primaryNavAria}
+    use:focusTrap={{
+      active: mobileMenuOpen,
+      onEscape: closeMobileMenu,
+      restoreFocus: true,
+      initialFocus: mobileCloseEl,
+    }}
   >
     <div class="brand-row">
       <div class="brand">
@@ -649,9 +668,19 @@
           {/if}
         </button>
 
-        <div class="tz-wrap">
+        <div class="tz-wrap" bind:this={tzWrapEl}>
           {#if tzPopoverVisible}
-            <div class="tz-popover" role="dialog" aria-label={i18n.t.dashboard.quickTzLabel}>
+            <div
+              class="tz-popover"
+              role="dialog"
+              aria-label={i18n.t.dashboard.quickTzLabel}
+              use:focusTrap={{
+                active: tzPopoverVisible,
+                onEscape: () => closeTzPopover(true),
+                restoreFocus: false,
+                initialFocus: tzCloseEl,
+              }}
+            >
               <div class="tz-popover-head">
                 <span class="field-label">{i18n.t.dashboard.timezoneLabel}</span>
                 <button
@@ -833,6 +862,7 @@
             trendIdeaIsShort={trendIdeaIsShort}
             trendIdeaSeq={trendIdeaSeq}
             onJobCreated={refreshJobs}
+            onRefreshStatus={refreshStatusAndReport}
             onIdleStateChange={(canUnmount) => (studioCanUnmountWhenIdle = canUnmount)}
             onOpenAiSettings={() => openSettings('ai')}
             onOpenSettings={(sub) => openSettings(sub)}

@@ -37,7 +37,7 @@
     hwEncoder: string;
     encoderCaps: EncoderCapabilities | null;
     subtitleEditorOpen: boolean;
-    mode?: 'all' | 'subtitles' | 'audio_brand_export';
+    mode?: 'subtitles' | 'audio_brand_export';
     onToggleSubtitleEditor: () => void;
     onPickBgm: () => void;
     onPickWatermark: () => void;
@@ -75,17 +75,17 @@
     hwEncoder = $bindable(),
     encoderCaps,
     subtitleEditorOpen,
-    mode = 'all',
+    mode = 'audio_brand_export',
     onToggleSubtitleEditor,
     onPickBgm,
     onPickWatermark,
   }: Props = $props();
 
-  let activeTab = $state<ProTab>('subtitle');
+  let activeTab = $state<ProTab>('audio');
   let effectiveTab = $derived<ProTab>(
     mode === 'subtitles'
       ? 'subtitle'
-      : mode === 'audio_brand_export' && activeTab === 'subtitle'
+      : activeTab === 'subtitle'
         ? 'audio'
         : activeTab,
   );
@@ -98,21 +98,10 @@
   }
 </script>
 
-<div class="pro-box {mode !== 'all' ? 'embedded' : ''}">
+<div class="pro-box embedded">
   {#if mode !== 'subtitles'}
     <div class="pro-head">
       <div class="pro-tabs" role="tablist" aria-label={i18n.t.studio.proToolsTitle}>
-        {#if mode === 'all'}
-          <button
-            type="button"
-            role="tab"
-            aria-selected={effectiveTab === 'subtitle'}
-            class="pro-tab {effectiveTab === 'subtitle' ? 'active' : ''}"
-            onclick={() => (activeTab = 'subtitle')}
-          >
-            {i18n.t.studio.proTabSubtitle}
-          </button>
-        {/if}
         <button
           type="button"
           role="tab"
@@ -685,11 +674,6 @@
   .slider-val {
     font-size: 11.5px;
     color: var(--accent);
-  }
-
-  .studio-range {
-    width: 100%;
-    accent-color: var(--accent);
   }
 
   .pro-divider {

@@ -1,8 +1,15 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { api, isTauriRuntime, openExternalUrl } from '../../api';
   import CredentialInputRow from '../CredentialInputRow.svelte';
   import Icon from '../Icon.svelte';
   import { i18n } from '../../i18n/index.svelte';
-  import { YT_CATEGORIES, YT_REDIRECT_URI } from '../../settingsConfig';
+  import {
+    TREND_REGIONS,
+    YT_CATEGORIES,
+    YT_CATEGORY_ID_SET,
+    YT_REDIRECT_URI,
+  } from '../../settingsConfig';
   import type { AppConfig, OAuthManualStart, SystemStatus } from '../../types';
 
   interface Props {
@@ -12,27 +19,14 @@
     savedSecretSet: Set<string>;
     savedSecretHints: Record<string, string>;
     savingSecretKey: string | null;
-    refreshingThreads: boolean;
-    oauthLocalBusy: 'youtube' | 'meta' | null;
-    httpsRedirectUri: string;
-    manualSession: OAuthManualStart | null;
-    manualCodeInput: string;
-    manualBusy: boolean;
     discoveringMetaIds: boolean;
-    copiedUri: string | null;
-    ytCatCustomMode: boolean;
     onInlineSecretChange: (key: string, value: string) => void;
-    onSaveSecret: (key: string, value: string) => Promise<void> | void;
-    onSetHttpsRedirectUri: (uri: string) => void;
-    onStartLocalhostOAuth: (provider: 'youtube' | 'meta') => Promise<void> | void;
-    onCancelLocalhostOAuth: () => Promise<void> | void;
-    onStartManualOAuth: (provider: 'meta' | 'threads' | 'tiktok') => Promise<void> | void;
-    onCompleteManualOAuth: () => Promise<void> | void;
-    onCancelManualOAuth: () => void;
-    onRefreshThreads: () => Promise<void> | void;
+    onSaveSecret: (key: string, value: string) => Promise<boolean> | void;
+    onFlushAccountSecrets: (keys: string[]) => Promise<void>;
+    onSyncRedirectUri: (uri: string) => void;
     onDiscoverMetaIds: () => Promise<void> | void;
-    onCopyRedirectUri: (uri: string) => Promise<void> | void;
-    onOpenExternalUrl: (url: string) => Promise<void> | void;
+    onRefresh: () => Promise<void>;
+    onToast: (toast: { kind: 'ok' | 'err'; text: string } | null) => void;
   }
 
   let {
@@ -42,28 +36,195 @@
     savedSecretSet,
     savedSecretHints,
     savingSecretKey,
-    refreshingThreads,
-    oauthLocalBusy,
-    httpsRedirectUri,
-    manualSession = $bindable(),
-    manualCodeInput = $bindable(),
-    manualBusy,
     discoveringMetaIds,
-    copiedUri,
-    ytCatCustomMode = $bindable(),
     onInlineSecretChange,
     onSaveSecret,
-    onSetHttpsRedirectUri,
-    onStartLocalhostOAuth,
-    onCancelLocalhostOAuth,
-    onStartManualOAuth,
-    onCompleteManualOAuth,
-    onCancelManualOAuth,
-    onRefreshThreads,
+    onFlushAccountSecrets,
+    onSyncRedirectUri,
     onDiscoverMetaIds,
-    onCopyRedirectUri,
-    onOpenExternalUrl,
+    onRefresh,
+    onToast,
   }: Props = $props();
+
+  let oauthLocalBusy = $state<'youtube' | 'meta' | null>(null);
+  let manualSession = $state.raw<OAuthManualStart | null>(null);
+  let manualCodeInput = $state('');
+  let manualBusy = $state(false);
+  let refreshingThreads = $state(false);
+  let copiedUri = $state<string | null>(null);
+  let copiedUriTimer: ReturnType<typeof setTimeout> | null = null;
+  let ytCatCustomMode = $state(false);
+
+  $effect(() => {
+    const cat = draft?.youtube_default_category_id?.trim() ?? '';
+    if (cat && !YT_CATEGORY_ID_SET.has(cat)) {
+      ytCatCustomMode = true;
+    }
+  });
+
+  onDestroy(() => {
+    if (oauthLocalBusy !== null && isTauriRuntime()) {
+      void api.oauthCancelLocalhost();
+    }
+    if (manualSession !== null) {
+      manualSession = null;
+      manualCodeInput = '';
+      if (isTauriRuntime()) {
+        void api.oauthCancelManual();
+      }
+    }
+    if (copiedUriTimer) clearTimeout(copiedUriTimer);
+  });
+
+  let httpsRedirectUri = $derived(draft?.oauth_https_redirect_uri ?? '');
+
+  function setHttpsRedirectUri(val: string) {
+    if (draft) {
+      draft.oauth_https_redirect_uri = val;
+    }
+  }
+
+  async function copyRedirectUri(uri: string) {
+    try {
+      await navigator.clipboard.writeText(uri);
+      copiedUri = uri;
+      if (copiedUriTimer) clearTimeout(copiedUriTimer);
+      copiedUriTimer = setTimeout(() => {
+        if (copiedUri === uri) copiedUri = null;
+        copiedUriTimer = null;
+      }, 1800);
+    } catch {
+      copiedUri = null;
+    }
+  }
+
+  async function startLocalhostOAuth(provider: 'youtube' | 'meta') {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    oauthLocalBusy = provider;
+    onToast(null);
+    try {
+      await onFlushAccountSecrets(
+        provider === 'youtube'
+          ? ['YOUTUBE_CLIENT_ID', 'YOUTUBE_CLIENT_SECRET']
+          : ['META_APP_ID', 'META_APP_SECRET'],
+      );
+      const res = await api.oauthLoginLocalhost(provider);
+      await onRefresh();
+      onToast({ kind: 'ok', text: res.message });
+    } catch (e) {
+      const raw = String(e);
+      if (raw.toLowerCase().includes('cancelled')) {
+        onToast({ kind: 'err', text: i18n.t.settings.oauthCancelledMsg });
+      } else {
+        onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${raw}` });
+      }
+    } finally {
+      oauthLocalBusy = null;
+    }
+  }
+
+  async function cancelLocalhostOAuth() {
+    if (!isTauriRuntime()) return;
+    try {
+      await api.oauthCancelLocalhost();
+    } catch {
+      // ignore cancel errors
+    }
+  }
+
+  async function startManualOAuth(provider: 'meta' | 'threads' | 'tiktok') {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const redir = httpsRedirectUri.trim();
+    if (!redir.startsWith('https://')) {
+      onToast({ kind: 'err', text: i18n.t.settings.oauthNeedHttpsErr });
+      return;
+    }
+    manualBusy = true;
+    onToast(null);
+    try {
+      const credKeys =
+        provider === 'meta'
+          ? ['META_APP_ID', 'META_APP_SECRET']
+          : provider === 'threads'
+            ? ['THREADS_APP_ID', 'THREADS_APP_SECRET']
+            : ['TIKTOK_CLIENT_KEY', 'TIKTOK_CLIENT_SECRET'];
+      await onFlushAccountSecrets(credKeys);
+      manualSession = await api.oauthStartManual(provider, redir);
+      onSyncRedirectUri(redir);
+      manualCodeInput = '';
+    } catch (e) {
+      onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` });
+    } finally {
+      manualBusy = false;
+    }
+  }
+
+  async function completeManualOAuth() {
+    if (!manualSession) return;
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const code = manualCodeInput.trim();
+    if (!code) {
+      onToast({ kind: 'err', text: i18n.t.settings.oauthNeedCodeErr });
+      return;
+    }
+    manualBusy = true;
+    onToast(null);
+    try {
+      const prov: 'meta' | 'threads' | 'tiktok' =
+        manualSession.provider === 'tiktok'
+          ? 'tiktok'
+          : manualSession.provider === 'meta'
+            ? 'meta'
+            : 'threads';
+      const res = await api.oauthCompleteManual(
+        prov,
+        httpsRedirectUri.trim(),
+        code,
+        manualSession.verifier,
+      );
+      manualSession = null;
+      manualCodeInput = '';
+      await onRefresh();
+      onToast({ kind: 'ok', text: res.message });
+    } catch (e) {
+      onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` });
+    } finally {
+      manualBusy = false;
+    }
+  }
+
+  function cancelManualOAuth() {
+    manualSession = null;
+    manualCodeInput = '';
+    if (isTauriRuntime()) void api.oauthCancelManual();
+  }
+
+  async function handleRefreshThreads() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    refreshingThreads = true;
+    onToast(null);
+    try {
+      const res = await api.oauthRefreshThreads();
+      await onRefresh();
+      onToast({ kind: 'ok', text: res.message });
+    } catch (e) {
+      onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` });
+    } finally {
+      refreshingThreads = false;
+    }
+  }
 
   let socialCredentials = $derived(
     (status?.credentials ?? []).filter((c) =>
@@ -154,7 +315,7 @@
                 <button
                   type="button"
                   class="btn btn-sm"
-                  onclick={() => void onRefreshThreads()}
+                  onclick={() => void handleRefreshThreads()}
                   disabled={refreshingThreads}
                 >
                   <Icon name="refresh" size={12} />
@@ -216,7 +377,7 @@
         <button
           type="button"
           class="btn {hasPlatformToken('youtube') ? '' : 'btn-primary'}"
-          onclick={() => void onStartLocalhostOAuth('youtube')}
+          onclick={() => void startLocalhostOAuth('youtube')}
           disabled={oauthLocalBusy !== null}
         >
           <Icon name={hasPlatformToken('youtube') ? 'check' : 'external'} size={14} />
@@ -233,7 +394,7 @@
       {#if oauthLocalBusy}
         <div class="oauth-wait-row">
           <span class="tag tag-amber">{i18n.t.settings.oauthWaitingBrowser}</span>
-          <button type="button" class="btn btn-sm btn-danger" onclick={() => void onCancelLocalhostOAuth()}>
+          <button type="button" class="btn btn-sm btn-danger" onclick={() => void cancelLocalhostOAuth()}>
             <Icon name="close" size={13} />
             <span>{i18n.t.settings.oauthCancelBtn}</span>
           </button>
@@ -247,9 +408,9 @@
           <button
             type="button"
             class="btn btn-sm"
-            aria-label={`Copy ${YT_REDIRECT_URI}`}
+            aria-label={`${i18n.t.studio.copyActiveBtn} ${YT_REDIRECT_URI}`}
             title={YT_REDIRECT_URI}
-            onclick={() => void onCopyRedirectUri(YT_REDIRECT_URI)}
+            onclick={() => void copyRedirectUri(YT_REDIRECT_URI)}
           >
             <Icon name={copiedUri === YT_REDIRECT_URI ? 'check' : 'copy'} size={12} />
           </button>
@@ -295,7 +456,7 @@
           id="oauth-https-uri"
           class="input mono"
           value={httpsRedirectUri}
-          oninput={(e) => onSetHttpsRedirectUri(e.currentTarget.value)}
+          oninput={(e) => setHttpsRedirectUri(e.currentTarget.value)}
           placeholder={i18n.t.settings.oauthHttpsUriPlaceholder}
         />
       </div>
@@ -304,7 +465,7 @@
         <button
           type="button"
           class="btn {hasPlatformToken('instagram') || hasPlatformToken('facebook') ? '' : 'btn-primary'}"
-          onclick={() => void onStartManualOAuth('meta')}
+          onclick={() => void startManualOAuth('meta')}
           disabled={manualBusy}
         >
           <Icon
@@ -320,7 +481,7 @@
         <button
           type="button"
           class="btn"
-          onclick={() => void onStartManualOAuth('threads')}
+          onclick={() => void startManualOAuth('threads')}
           disabled={manualBusy}
         >
           <Icon name={hasPlatformToken('threads') ? 'check' : 'external'} size={14} />
@@ -333,7 +494,7 @@
         <button
           type="button"
           class="btn"
-          onclick={() => void onStartManualOAuth('tiktok')}
+          onclick={() => void startManualOAuth('tiktok')}
           disabled={manualBusy}
         >
           <Icon name={hasPlatformToken('tiktok') ? 'check' : 'external'} size={14} />
@@ -380,7 +541,7 @@
             <button
               type="button"
               class="btn btn-sm btn-ghost"
-              onclick={() => manualSession && void onOpenExternalUrl(manualSession.auth_url)}
+              onclick={() => manualSession && void openExternalUrl(manualSession.auth_url)}
             >
               <Icon name="external" size={12} />
               <span>{i18n.t.settings.oauthReopenBrowser}</span>
@@ -403,7 +564,7 @@
             <button
               type="button"
               class="btn btn-amber"
-              onclick={() => void onCompleteManualOAuth()}
+              onclick={() => void completeManualOAuth()}
               disabled={manualBusy || !manualCodeInput.trim()}
             >
               <Icon name="check" size={14} />
@@ -412,7 +573,7 @@
             <button
               type="button"
               class="btn btn-ghost"
-              onclick={onCancelManualOAuth}
+              onclick={cancelManualOAuth}
               disabled={manualBusy}
             >
               {i18n.t.settings.oauthCancelBtn}
@@ -496,15 +657,9 @@
             class="select"
             bind:value={draft.trend_default_region}
           >
-            <option value="ID">Indonesia (ID)</option>
-            <option value="US">United States (US)</option>
-            <option value="SG">Singapore (SG)</option>
-            <option value="MY">Malaysia (MY)</option>
-            <option value="JP">Japan (JP)</option>
-            <option value="KR">South Korea (KR)</option>
-            <option value="GB">United Kingdom (GB)</option>
-            <option value="AU">Australia (AU)</option>
-            <option value="IN">India (IN)</option>
+            {#each TREND_REGIONS as reg}
+              <option value={reg.code}>{reg.label}</option>
+            {/each}
           </select>
         </div>
       </div>

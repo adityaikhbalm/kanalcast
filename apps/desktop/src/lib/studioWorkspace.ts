@@ -289,3 +289,20 @@ export function upsertManualTrackKeyframe(
   next.sort((a, b) => a.time_sec - b.time_sec);
   return next;
 }
+
+/** Linearly interpolates normalized X subject focus between keyframes, snapping on scene cuts. */
+export function interpolatedCenterNorm(tClip: number, kfs: FaceTrackKeyframe[]): number {
+  if (kfs.length === 0) return 0.5;
+  if (tClip <= kfs[0].time_sec) return kfs[0].center_x_norm;
+  for (let i = 1; i < kfs.length; i += 1) {
+    const a = kfs[i - 1];
+    const b = kfs[i];
+    if (tClip <= b.time_sec) {
+      if (b.scene_cut) return a.center_x_norm;
+      const span = Math.max(0.01, b.time_sec - a.time_sec);
+      const ratio = (tClip - a.time_sec) / span;
+      return a.center_x_norm + (b.center_x_norm - a.center_x_norm) * ratio;
+    }
+  }
+  return kfs[kfs.length - 1].center_x_norm;
+}

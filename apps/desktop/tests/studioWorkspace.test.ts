@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   computeMontageDurationSec,
+  interpolatedCenterNorm,
   parseWorkspaceSnapshot,
   reorderMontageSegments,
   requiredVisionModelsFor,
@@ -119,6 +120,22 @@ describe('studioWorkspace helpers', () => {
     const clamped = upsertManualTrackKeyframe(updated, 12.0, 0.99, 30);
     assert.equal(clamped.length, 3);
     assert.equal(clamped[2].center_x_norm, 0.84);
+
+    assert.equal(interpolatedCenterNorm(2.5, initial), 0.5);
+    assert.equal(
+      interpolatedCenterNorm(2.5, [
+        { time_sec: 0, center_x_norm: 0.2, confidence: 1, scene_cut: false },
+        { time_sec: 5, center_x_norm: 0.8, confidence: 1, scene_cut: false },
+      ]),
+      0.5,
+    );
+    assert.equal(
+      interpolatedCenterNorm(2.5, [
+        { time_sec: 0, center_x_norm: 0.2, confidence: 1, scene_cut: false },
+        { time_sec: 5, center_x_norm: 0.8, confidence: 1, scene_cut: true },
+      ]),
+      0.2,
+    );
   });
 
   it('sanitizes project filenames safely for .kanalcast dialogs', () => {

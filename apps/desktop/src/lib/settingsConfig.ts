@@ -1,8 +1,28 @@
 import type { AppConfig } from './types';
+import {
+  INDONESIA_TIMEZONES,
+  INDONESIA_TZ_IDS,
+  getWorldTimezones,
+} from './timezones.ts';
+
+export { INDONESIA_TIMEZONES, INDONESIA_TZ_IDS };
+export const ALL_WORLD_TIMEZONES: string[] = getWorldTimezones();
 
 export type SettingsSubTab = 'accounts' | 'ai' | 'brand' | 'advanced';
 
 export const YT_REDIRECT_URI = 'http://127.0.0.1:8765/callback/youtube';
+
+export const TREND_REGIONS = [
+  { code: 'ID', label: 'Indonesia (ID)' },
+  { code: 'US', label: 'United States (US)' },
+  { code: 'GB', label: 'United Kingdom (GB)' },
+  { code: 'MY', label: 'Malaysia (MY)' },
+  { code: 'SG', label: 'Singapore (SG)' },
+  { code: 'JP', label: 'Japan (JP)' },
+  { code: 'KR', label: 'South Korea (KR)' },
+  { code: 'AU', label: 'Australia (AU)' },
+  { code: 'IN', label: 'India (IN)' },
+] as const;
 
 export const YT_CATEGORIES = [
   { id: '27', idLabel: '27 - Edukasi', enLabel: '27 - Education' },
@@ -21,45 +41,6 @@ export const YT_CATEGORIES = [
 ] as const;
 
 export const YT_CATEGORY_ID_SET = new Set<string>(YT_CATEGORIES.map((c) => c.id));
-
-export const INDONESIA_TIMEZONES = [
-  { id: 'Asia/Jakarta', label: 'WIB (UTC+7) - Asia/Jakarta' },
-  { id: 'Asia/Makassar', label: 'WITA (UTC+8) - Asia/Makassar' },
-  { id: 'Asia/Jayapura', label: 'WIT (UTC+9) - Asia/Jayapura' },
-] as const;
-
-export const INDONESIA_TZ_IDS = new Set<string>(INDONESIA_TIMEZONES.map((t) => t.id));
-
-const FALLBACK_WORLD_TIMEZONES = [
-  'Asia/Singapore',
-  'Asia/Kuala_Lumpur',
-  'Asia/Bangkok',
-  'Asia/Tokyo',
-  'Asia/Seoul',
-  'Asia/Shanghai',
-  'Asia/Kolkata',
-  'Asia/Dubai',
-  'Australia/Sydney',
-  'Europe/London',
-  'Europe/Berlin',
-  'America/New_York',
-  'America/Chicago',
-  'America/Los_Angeles',
-  'UTC',
-];
-
-export const ALL_WORLD_TIMEZONES: string[] = (() => {
-  try {
-    const supported = (Intl as unknown as { supportedValuesOf?: (k: string) => string[] })
-      .supportedValuesOf?.('timeZone');
-    if (supported && supported.length > 0) {
-      return supported.filter((tz) => !INDONESIA_TZ_IDS.has(tz));
-    }
-  } catch {
-    // Fallback for runtimes without Intl.supportedValuesOf
-  }
-  return FALLBACK_WORLD_TIMEZONES;
-})();
 
 export const CONTENT_LANGUAGES = [
   { code: 'id', label: 'Bahasa Indonesia (id)' },
@@ -275,4 +256,36 @@ export function computeDirtySubTabs(
     dirty.add(SECRET_KEY_TO_TAB[k] ?? 'advanced');
   }
   return dirty;
+}
+
+/**
+ * Security guard: prevents sending an existing saved API key to a newly typed third-party
+ * Base URL host until the user either enters a fresh key or saves the host change first.
+ */
+export function baseUrlHostChangedWithoutNewKey(params: {
+  draftUrl: string;
+  savedUrl: string;
+  hasUnsavedNewKey: boolean;
+  isActiveKeySaved: boolean;
+}): boolean {
+  if (params.hasUnsavedNewKey) return false;
+  if (!params.isActiveKeySaved) return false;
+  const draftRaw = params.draftUrl.trim();
+  const savedRaw = params.savedUrl.trim();
+  if (!draftRaw || isLocalhostBaseUrl(draftRaw)) return false;
+  try {
+    const draftOrigin = new URL(draftRaw).origin.toLowerCase();
+    const savedOrigin = savedRaw ? new URL(savedRaw).origin.toLowerCase() : '';
+    return draftOrigin !== savedOrigin;
+  } catch {
+    return false;
+  }
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }

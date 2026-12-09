@@ -74,7 +74,7 @@
     montagePlans,
     selectedMontageId,
     montageSegments,
-    montageTransition = $bindable(),
+    montageTransition,
     montageTotalSec,
     renderedClip,
     renderedClips,
@@ -156,10 +156,7 @@
       clipDraftStart < 0 ||
       clipDraftEnd <= clipDraftStart + 0.5
     ) {
-      clipRangeError =
-        i18n.locale === 'en'
-          ? 'End time must be at least 0.5s after start time.'
-          : 'Waktu akhir harus minimal 0.5 detik setelah waktu mulai.';
+      clipRangeError = i18n.t.studio.errClipRangeMin;
       return;
     }
     clipRangeError = null;
@@ -202,10 +199,7 @@
       sceneDraftStart < 0 ||
       sceneDraftEnd <= sceneDraftStart + 0.5
     ) {
-      sceneRangeError =
-        i18n.locale === 'en'
-          ? 'End time must be at least 0.5s after start time.'
-          : 'Waktu akhir harus minimal 0.5 detik setelah waktu mulai.';
+      sceneRangeError = i18n.t.studio.errClipRangeMin;
       return;
     }
     sceneRangeError = null;

@@ -10,6 +10,7 @@
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { TREND_REGIONS, YT_CATEGORIES } from '../settingsConfig';
   import type { AppConfig, TrendRadarReport, TrendingVideo } from '../types';
 
   interface Props {
@@ -41,29 +42,12 @@
     }
   });
 
-  const regions = [
-    { code: 'ID', label: 'Indonesia (ID)' },
-    { code: 'US', label: 'United States (US)' },
-    { code: 'SG', label: 'Singapore (SG)' },
-    { code: 'MY', label: 'Malaysia (MY)' },
-    { code: 'JP', label: 'Japan (JP)' },
-    { code: 'KR', label: 'South Korea (KR)' },
-    { code: 'GB', label: 'United Kingdom (GB)' },
-    { code: 'AU', label: 'Australia (AU)' },
-    { code: 'IN', label: 'India (IN)' },
-  ];
+  const regions = TREND_REGIONS;
 
-  const categories = [
-    { id: '0', idLabel: 'Semua Kategori', enLabel: 'All Categories' },
-    { id: '27', idLabel: '27 - Edukasi', enLabel: '27 - Education' },
-    { id: '28', idLabel: '28 - Sains & Teknologi', enLabel: '28 - Science & Tech' },
-    { id: '24', idLabel: '24 - Hiburan', enLabel: '24 - Entertainment' },
-    { id: '20', idLabel: '20 - Game', enLabel: '20 - Gaming' },
-    { id: '26', idLabel: '26 - Panduan & Gaya', enLabel: '26 - Howto & Style' },
-    { id: '1', idLabel: '1 - Film & Animasi', enLabel: '1 - Film & Animation' },
-    { id: '10', idLabel: '10 - Musik', enLabel: '10 - Music' },
-    { id: '25', idLabel: '25 - Berita & Politik', enLabel: '25 - News & Politics' },
-  ];
+  let categories = $derived([
+    { id: '0', idLabel: i18n.t.trends.categoryAll, enLabel: i18n.t.trends.categoryAll },
+    ...YT_CATEGORIES.filter((c) => ['27', '28', '24', '20', '26', '1', '10', '25'].includes(c.id)),
+  ]);
 
   let visibleVideos = $derived.by(() => {
     const list = report?.videos ?? [];

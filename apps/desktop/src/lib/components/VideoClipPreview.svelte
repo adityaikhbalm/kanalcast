@@ -2,7 +2,9 @@
   import { onDestroy, untrack } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
+  import { releaseOnDestroy, releaseVideoEl } from '../media';
   import { computeSafeZoneBox } from '../studioReducer';
+  import { interpolatedCenterNorm } from '../studioWorkspace';
   import type {
     AudioPeak,
     FaceTrackKeyframe,
@@ -20,20 +22,11 @@
     cropXOffset: number;
     autoTrackFace?: boolean;
     trackKeyframes?: FaceTrackKeyframe[];
-    trackEngineLabel?: string | null;
     montageSegments?: MontageSegment[];
     audioPeaks?: AudioPeak[];
-    trackingBusy?: boolean;
     isActive?: boolean;
-    showFramingControls?: boolean;
-    manualFocusCount?: number;
     onRangeChange: (start: number, end: number) => void;
-    onCropChange: (mode: VerticalCropMode, offset: number, recordHistory?: boolean) => void;
-    onPanStart?: () => void;
-    onToggleAutoTrack?: (enabled: boolean) => void;
-    onAnalyzeTrack?: () => void;
     onManualFocusClick?: (clipRelSec: number, centerXNorm: number) => void;
-    onResetManualFocus?: () => void;
     onCaptureFrame?: (timestampSec: number) => void;
     onPlay?: () => void;
     onPickVideo?: () => void;
@@ -49,20 +42,11 @@
     cropXOffset,
     autoTrackFace = false,
     trackKeyframes = [],
-    trackEngineLabel = null,
     montageSegments = [],
     audioPeaks = [],
-    trackingBusy = false,
     isActive = true,
-    showFramingControls = true,
-    manualFocusCount = 0,
     onRangeChange,
-    onCropChange,
-    onPanStart,
-    onToggleAutoTrack,
-    onAnalyzeTrack,
     onManualFocusClick,
-    onResetManualFocus,
     onCaptureFrame,
     onPlay,
     onPickVideo,
@@ -85,22 +69,6 @@
   let videoSrc = $derived(mediaUrlFromPath(videoPath));
   let safeDuration = $derived(Math.max(1, durationSec || 60));
   let clipLength = $derived(Math.max(0, endSec - startSec));
-
-  function interpolatedCenterNorm(tClip: number, kfs: FaceTrackKeyframe[]): number {
-    if (kfs.length === 0) return 0.5;
-    if (tClip <= kfs[0].time_sec) return kfs[0].center_x_norm;
-    for (let i = 1; i < kfs.length; i += 1) {
-      const a = kfs[i - 1];
-      const b = kfs[i];
-      if (tClip <= b.time_sec) {
-        if (b.scene_cut) return a.center_x_norm;
-        const span = Math.max(0.01, b.time_sec - a.time_sec);
-        const ratio = (tClip - a.time_sec) / span;
-        return a.center_x_norm + (b.center_x_norm - a.center_x_norm) * ratio;
-      }
-    }
-    return kfs[kfs.length - 1].center_x_norm;
-  }
 
   let safeZone = $derived(
     computeSafeZoneBox(
@@ -144,25 +112,8 @@
     stopRafLoop();
   });
 
-  function releaseVideoEl(el: HTMLVideoElement | null) {
-    if (!el) return;
-    if (!el.paused) {
-      el.pause();
-    }
-    el.removeAttribute('src');
-    el.load();
-  }
-
   function releaseVideoDecoder() {
     releaseVideoEl(videoEl);
-  }
-
-  function releaseOnDestroy(node: HTMLVideoElement) {
-    return {
-      destroy() {
-        releaseVideoEl(node);
-      },
-    };
   }
 
   $effect(() => {
@@ -353,23 +304,6 @@
     const centerNorm = Math.max(0.16, Math.min(0.84, (e.clientX - rect.left) / rect.width));
     const relSec = Math.max(0, currentTime - startSec);
     onManualFocusClick(relSec, centerNorm);
-  }
-
-  function handleStartInput(raw: string) {
-    const parsed = parseFloat(raw);
-    if (!Number.isFinite(parsed)) return;
-    const maxStart = Math.max(0, safeDuration - 1);
-    const nextStart = Math.round(Math.max(0, Math.min(parsed, maxStart)) * 10) / 10;
-    const nextEnd = Math.round(Math.min(safeDuration, Math.max(endSec, nextStart + 1)) * 10) / 10;
-    onRangeChange(nextStart, nextEnd);
-  }
-
-  function handleEndInput(raw: string) {
-    const parsed = parseFloat(raw);
-    if (!Number.isFinite(parsed)) return;
-    const minEnd = Math.min(safeDuration, startSec + 1);
-    const nextEnd = Math.round(Math.max(minEnd, Math.min(parsed, safeDuration)) * 10) / 10;
-    onRangeChange(startSec, nextEnd);
   }
 
   function setStartHere() {
@@ -606,126 +540,6 @@
         </label>
       </div>
     </div>
-
-    {#if showFramingControls}
-      <div class="framing-grid">
-        <div class="framing-mode">
-          <label class="field-label" for="crop-mode">{i18n.t.studio.verticalModeLabel}</label>
-          <select
-            id="crop-mode"
-            class="select"
-            value={cropMode}
-            onchange={(e) =>
-              onCropChange((e.currentTarget.value as VerticalCropMode) || 'pad_blur', cropXOffset)}
-          >
-            <option value="pad_blur">{i18n.t.studio.modePadBlur}</option>
-            <option value="pad_solid">{i18n.t.studio.modePadSolid}</option>
-            <option value="crop">{i18n.t.studio.modeCrop}</option>
-            <option value="split_top_face">{i18n.t.studio.modeSplitTopFace}</option>
-            <option value="split_top_screen">{i18n.t.studio.modeSplitTopScreen}</option>
-          </select>
-        </div>
-
-        <div class="framing-pan">
-          <div class="pan-head">
-            <label class="field-label" for="pan-x">{i18n.t.studio.panHorizontal}</label>
-            <span class="mono pan-val">
-              {autoTrackFace ? 'AUTO' : `${Math.round(cropXOffset * 100)}%`}
-            </span>
-          </div>
-          <div class="range-wrap">
-            <input
-              id="pan-x"
-              class="studio-range"
-              type="range"
-              min="-1"
-              max="1"
-              step="0.05"
-              disabled={cropMode !== 'crop' || autoTrackFace}
-              value={cropXOffset}
-              onpointerdown={() => onPanStart?.()}
-              onkeydown={() => onPanStart?.()}
-              oninput={(e) => onCropChange(cropMode, parseFloat(e.currentTarget.value), false)}
-            />
-          </div>
-        </div>
-
-        <div class="range-inputs">
-          <div>
-            <label class="field-label nowrap" for="start-sec">
-              {i18n.t.studio.inSeconds} · <span class="mono">{formatDuration(startSec)}</span>
-            </label>
-            <input
-              id="start-sec"
-              class="input mono"
-              type="number"
-              min="0"
-              max={safeDuration}
-              step="0.5"
-              value={startSec}
-              onchange={(e) => handleStartInput(e.currentTarget.value)}
-            />
-          </div>
-          <div>
-            <label class="field-label nowrap" for="end-sec">
-              {i18n.t.studio.outSeconds} · <span class="mono">{formatDuration(endSec)}</span>
-            </label>
-            <input
-              id="end-sec"
-              class="input mono"
-              type="number"
-              min="1"
-              max={safeDuration}
-              step="0.5"
-              value={endSec}
-              onchange={(e) => handleEndInput(e.currentTarget.value)}
-            />
-          </div>
-        </div>
-      </div>
-
-      {#if onToggleAutoTrack}
-        <div class="track-bar {autoTrackFace ? 'active' : ''}">
-          <div class="track-left">
-            <label class="studio-check track-check">
-              <input
-                type="checkbox"
-                checked={autoTrackFace}
-                onchange={(e) => onToggleAutoTrack(e.currentTarget.checked)}
-              />
-              <Icon name="target" size={14} />
-              <span><strong>{i18n.t.studio.autoTrackLabel}</strong></span>
-            </label>
-            <span class="track-hint">
-              {autoTrackFace ? i18n.t.studio.autoTrackClickFocusHint : i18n.t.studio.autoTrackHint}
-            </span>
-          </div>
-          {#if autoTrackFace && onAnalyzeTrack}
-            <div class="track-right">
-              {#if manualFocusCount > 0 && onResetManualFocus}
-                <button type="button" class="btn btn-sm" onclick={onResetManualFocus}>
-                  {i18n.t.studio.autoTrackResetManualBtn} ({manualFocusCount})
-                </button>
-              {/if}
-              {#if trackKeyframes.length > 0}
-                <span class="tag tag-accent mono">{trackKeyframes.length} kf</span>
-              {/if}
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={!videoSrc || trackingBusy}
-                onclick={onAnalyzeTrack}
-              >
-                <Icon name="target" size={13} />
-                <span>
-                  {trackingBusy ? i18n.t.studio.previewTrackingBtn : i18n.t.studio.previewTrackBtn}
-                </span>
-              </button>
-            </div>
-          {/if}
-        </div>
-      {/if}
-    {/if}
   </div>
 </div>
 
@@ -818,11 +632,11 @@
     font-weight: 700;
     padding: 2px 6px;
     border-radius: 4px;
-    transition: top 140ms ease;
+    transition: transform 140ms ease;
   }
 
   .crop-tag.below-safe {
-    top: calc(12% + 6px);
+    transform: translateY(34px);
   }
 
   .safe-top {
@@ -1030,106 +844,5 @@
     align-items: center;
     flex-wrap: wrap;
     gap: 10px;
-  }
-
-  .framing-grid {
-    display: grid;
-    grid-template-columns: 1fr 1.15fr;
-    gap: 12px;
-    align-items: end;
-  }
-
-  .framing-mode {
-    grid-column: 1 / -1;
-  }
-
-  .pan-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: baseline;
-    gap: 6px;
-    margin-bottom: 6px;
-  }
-
-  .pan-head .field-label {
-    margin-bottom: 0;
-    white-space: nowrap;
-  }
-
-  .pan-val {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .range-wrap {
-    height: 40px;
-    display: flex;
-    align-items: center;
-  }
-
-  .range-inputs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-  }
-
-  .nowrap {
-    white-space: nowrap;
-  }
-
-  .track-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding: 9px 12px;
-    border-radius: var(--radius-md);
-    background: var(--bg-inset);
-    border: 1px solid var(--border);
-  }
-
-  .track-bar.active {
-    border-color: var(--accent-border);
-    background: var(--accent-soft);
-  }
-
-  .track-left {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    min-width: 0;
-  }
-
-  .track-check {
-    min-height: 28px;
-    color: var(--text);
-  }
-
-  .track-hint {
-    font-size: 11.5px;
-    color: var(--text-muted);
-    padding-left: 27px;
-  }
-
-  .track-right {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-  }
-
-  @media (max-width: 1120px) {
-    .framing-grid {
-      grid-template-columns: 1fr 1fr;
-    }
-    .framing-mode {
-      grid-column: 1 / -1;
-    }
-  }
-
-  @media (max-width: 640px) {
-    .framing-grid {
-      grid-template-columns: 1fr;
-    }
   }
 </style>
