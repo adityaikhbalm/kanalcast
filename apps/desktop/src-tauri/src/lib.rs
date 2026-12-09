@@ -5,9 +5,10 @@ mod security;
 mod state;
 mod webview_perf;
 
-use kanalcast_core::services::CoreServices;
-use kanalcast_core::config::{db_path, AppConfig};
+use kanalcast_core::config::{data_dir, db_path, AppConfig};
 use kanalcast_core::db::Database;
+use kanalcast_core::http::sanitize_error_text;
+use kanalcast_core::services::CoreServices;
 use state::{
     AutoQcCancelState, BgQueueAbortState, BlurThrottleGenState, DbState, ManualOAuthState,
     OAuthCancelState, RenderCancelState, ServicesState,
@@ -48,11 +49,39 @@ fn cancel_all_background_work(app_handle: &tauri::AppHandle) {
     kanalcast_core::vision::clear_vision_cache();
 }
 
+fn record_startup_error(context: &str, err: &dyn std::fmt::Display) {
+    let safe_msg = sanitize_error_text(&err.to_string(), 600);
+    let entry = format!(
+        "[{}] {}: {}\n",
+        chrono::Utc::now().to_rfc3339(),
+        context,
+        safe_msg
+    );
+    eprintln!("{entry}");
+    if let Ok(dir) = data_dir() {
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("startup-error.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+        {
+            use std::io::Write;
+            let _ = file.write_all(entry.as_bytes());
+        }
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
-            let db = Arc::new(Database::open(&db_path()?)?);
+            let path = db_path().inspect_err(|e| {
+                record_startup_error("Failed to resolve database path", e);
+            })?;
+            let db = Arc::new(Database::open(&path).inspect_err(|e| {
+                record_startup_error("Failed to open or migrate database", e);
+            })?);
             let services = Arc::new(CoreServices::new(Arc::clone(&db)));
             app.manage(DbState(Arc::clone(&db)));
             app.manage(ServicesState(services));
@@ -227,7 +256,7 @@ pub fn run() {
             });
         }
         Err(err) => {
-            eprintln!("Error while building KanalCast desktop application: {err}");
+            record_startup_error("Error while building KanalCast desktop application", &err);
             std::process::exit(1);
         }
     }
