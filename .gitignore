@@ -15,6 +15,7 @@ apps/desktop/src-tauri/gen/
 *.p12
 *.pfx
 *secret*
+!crates/core/src/config/secrets.rs
 *token*.json
 *credentials*.json
 client_secret*.json
