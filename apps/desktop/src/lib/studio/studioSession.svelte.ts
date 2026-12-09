@@ -161,6 +161,26 @@ export class StudioSession {
   private preflightSeq = 0;
   private autoQcSeq = 0;
   private quickConfigSeq = 0;
+  private busySeq = 0;
+
+  private beginBusy(action: StudioBusyAction, message: string | null = null): number {
+    const token = ++this.busySeq;
+    this.busyAction = action;
+    if (message !== null) {
+      this.busyMessage = message;
+    }
+    return token;
+  }
+
+  private endBusy(token: number, clearRenderProgress = false) {
+    if (!this.disposed && token === this.busySeq) {
+      this.busyAction = null;
+      this.busyMessage = null;
+      if (clearRenderProgress) {
+        this.renderProgress = null;
+      }
+    }
+  }
 
   constructor(getHost: () => StudioSessionHost) {
     this.getHost = getHost;
@@ -224,6 +244,10 @@ export class StudioSession {
       !this.clips.downloadingVision &&
       !this.clips.trackingBusy &&
       !this.detectingChaptersBusy &&
+      !this.composer.runningAutoQc &&
+      !this.composer.runningPreflight &&
+      !this.savingTemplate &&
+      !this.composer.unlockingPreAudit &&
       !this.hasPendingAutosave &&
       this.saveIndicator !== 'saving',
   );
@@ -311,7 +335,14 @@ export class StudioSession {
     void this.composer.scheduleLocal;
     void this.seo?.srt_subtitles;
     void cfg?.youtube_default_category_id;
+    void cfg?.youtube_audit_locked_private;
     void cfg?.tiktok_post_mode;
+    void cfg?.meta_page_id;
+    void cfg?.meta_ig_user_id;
+    void cfg?.threads_user_id;
+    void cfg?.tiktok_open_id;
+    void cfg?.r2_account_id;
+    void cfg?.r2_bucket;
     void this.composer.toComposerFields();
   }
 
@@ -428,6 +459,9 @@ export class StudioSession {
             .catch(() => {});
         }
       }
+    }
+    if (this.composer.runningAutoQc && isTauriRuntime()) {
+      void api.cancelAutoQc().catch(() => {});
     }
     this.disposed = true;
     this.clearAllTimers();
@@ -610,6 +644,7 @@ export class StudioSession {
       this.narrationSource = imported.narration_text.trim().length > 0 ? 'script_file' : 'none';
       this.scriptFileName = null;
 
+      this.pro.reset();
       this.clips.reset();
       this.composer.reset();
       this.seo = generated;
@@ -683,6 +718,7 @@ export class StudioSession {
   }
 
   applyExternalTrendIdea(titleHint: string, isShort: boolean) {
+    this.composer.pendingTrendIdeaForHydration = true;
     if (isShort) {
       this.composer.activeTarget = 'youtube_shorts';
       this.composer.shortsTitle = titleHint.slice(0, 100);
@@ -1041,8 +1077,7 @@ export class StudioSession {
     await this.flushPendingAutosave();
     if (this.disposed) return;
     const loadSeq = ++this.workspaceLoadSeq;
-    this.busyAction = 'import';
-    this.busyMessage = i18n.t.studio.busyImport;
+    const busyToken = this.beginBusy('import', i18n.t.studio.busyImport);
     this.toast = null;
     let importedProject: ProjectImport | null = null;
     try {
@@ -1057,9 +1092,8 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err) };
       }
     } finally {
-      if (!this.disposed && loadSeq === this.workspaceLoadSeq) {
-        this.busyAction = null;
-        this.busyMessage = null;
+      if (loadSeq === this.workspaceLoadSeq) {
+        this.endBusy(busyToken);
       }
     }
 
@@ -1127,8 +1161,7 @@ export class StudioSession {
     await this.flushPendingAutosave();
     if (this.disposed) return;
     const loadSeq = ++this.workspaceLoadSeq;
-    this.busyAction = 'import';
-    this.busyMessage = i18n.t.studio.busyImport;
+    const busyToken = this.beginBusy('import', i18n.t.studio.busyImport);
     this.toast = null;
     try {
       const savedRaw = await api.loadStudioWorkspace(saved.id).catch(() => null);
@@ -1152,9 +1185,8 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err) };
       }
     } finally {
-      if (!this.disposed && loadSeq === this.workspaceLoadSeq) {
-        this.busyAction = null;
-        this.busyMessage = null;
+      if (loadSeq === this.workspaceLoadSeq) {
+        this.endBusy(busyToken);
       }
     }
   }
@@ -1575,7 +1607,7 @@ export class StudioSession {
       return;
     }
     const targetProjectId = this.project.id;
-    this.busyAction = mode === 'variation' ? 'ai_montage_more' : 'ai_montage';
+    const busyToken = this.beginBusy(mode === 'variation' ? 'ai_montage_more' : 'ai_montage');
     this.toast = null;
     try {
       const ensured = await this.ensureTranscribedForAi(
@@ -1630,10 +1662,7 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err), showAiLink: true };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
@@ -1647,7 +1676,7 @@ export class StudioSession {
       return;
     }
     const targetProjectId = this.project.id;
-    this.busyAction = mode === 'variation' ? 'ai_clips_more' : 'ai_clips';
+    const busyToken = this.beginBusy(mode === 'variation' ? 'ai_clips_more' : 'ai_clips');
     this.toast = null;
     try {
       const ensured = await this.ensureTranscribedForAi(
@@ -1703,10 +1732,7 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err), showAiLink: true };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
@@ -1725,8 +1751,7 @@ export class StudioSession {
       return;
     }
     const targetProjectId = this.project.id;
-    this.busyAction = 'whisper';
-    this.busyMessage = i18n.t.studio.busyWhisper;
+    const busyToken = this.beginBusy('whisper', i18n.t.studio.busyWhisper);
     this.toast = null;
     try {
       const srtPath = `${this.project.root_dir || '.'}/kanalcast_exports/subtitles_whisper.srt`;
@@ -1778,10 +1803,7 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err), showAiLink: true };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
@@ -1792,7 +1814,7 @@ export class StudioSession {
       return;
     }
     const targetProjectId = this.project.id;
-    this.busyAction = 'ai';
+    const busyToken = this.beginBusy('ai');
     this.toast = null;
     try {
       const ensured = await this.ensureTranscribedForAi(
@@ -1821,10 +1843,7 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err), showAiLink: true };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
@@ -1908,8 +1927,7 @@ export class StudioSession {
       return;
     }
     const targetProjectId = this.project?.id ?? null;
-    this.busyAction = 'thumb';
-    this.busyMessage = i18n.t.studio.busyThumb;
+    const busyToken = this.beginBusy('thumb', i18n.t.studio.busyThumb);
     this.toast = null;
     try {
       const stamp = Math.max(0, Math.floor(timestampSec));
@@ -1925,22 +1943,13 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err) };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
   async saveEditedSrt(nextSrt: string) {
     const targetProjectId = this.project?.id ?? null;
-    if (this.seo) {
-      this.seo = { ...this.seo, srt_subtitles: nextSrt };
-    }
-    if (this.project && this.narrationSource !== 'script_file') {
-      this.project = { ...this.project, narration_text: srtToPlainText(nextSrt) };
-    }
-    this.wordCount = 0;
+    let savedPath = this.composer.ytSrtPath;
     if (isTauriRuntime()) {
       const targetPath =
         this.composer.ytSrtPath.trim() ||
@@ -1948,7 +1957,7 @@ export class StudioSession {
       try {
         await api.writeSrt(targetPath, nextSrt);
         if (!this.isActiveProject(targetProjectId)) return;
-        this.composer.ytSrtPath = targetPath;
+        savedPath = targetPath;
       } catch (err) {
         if (this.isActiveProject(targetProjectId)) {
           this.toast = { kind: 'err', text: String(err) };
@@ -1956,6 +1965,15 @@ export class StudioSession {
         return;
       }
     }
+    if (!this.isActiveProject(targetProjectId)) return;
+    if (this.seo) {
+      this.seo = { ...this.seo, srt_subtitles: nextSrt };
+    }
+    if (this.project && this.narrationSource !== 'script_file') {
+      this.project = { ...this.project, narration_text: srtToPlainText(nextSrt) };
+    }
+    this.wordCount = 0;
+    this.composer.ytSrtPath = savedPath;
     this.subtitleEditorOpen = false;
     this.toast = { kind: 'ok', text: i18n.t.studio.subtitleEditorSavedMsg };
   }
@@ -2126,8 +2144,7 @@ export class StudioSession {
       return;
     }
     const targetProjectId = this.project?.id ?? null;
-    this.busyAction = 'render';
-    this.busyMessage = i18n.t.studio.busyRender;
+    const busyToken = this.beginBusy('render', i18n.t.studio.busyRender);
     this.renderProgress = null;
     this.toast = null;
     try {
@@ -2167,11 +2184,7 @@ export class StudioSession {
         this.toast = { kind: 'err', text: String(err) };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-        this.renderProgress = null;
-      }
+      this.endBusy(busyToken, true);
     }
   }
 
@@ -2204,8 +2217,7 @@ export class StudioSession {
     }
     const targetProjectId = this.project?.id ?? null;
     this.cancelBatchRenderRequested = false;
-    this.busyAction = 'render_batch';
-    this.busyMessage = i18n.t.studio.renderingAllClips;
+    const busyToken = this.beginBusy('render_batch', i18n.t.studio.renderingAllClips);
     this.renderProgress = null;
     this.toast = null;
     let okCount = 0;
@@ -2250,11 +2262,7 @@ export class StudioSession {
       }
     } finally {
       this.cancelBatchRenderRequested = false;
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-        this.renderProgress = null;
-      }
+      this.endBusy(busyToken, true);
     }
   }
 
@@ -2442,6 +2450,17 @@ export class StudioSession {
     }
   }
 
+  async cancelStudioAutoQc() {
+    if (!isTauriRuntime()) return;
+    this.autoQcSeq += 1;
+    this.composer.runningAutoQc = false;
+    try {
+      await api.cancelAutoQc();
+    } catch {
+      // Ignore if Auto-QC already finished
+    }
+  }
+
   async dispatchPublish(immediate: boolean) {
     // Capture active target & project ID BEFORE awaiting so switching tabs mid-upload never corrupts metadata.
     const target = this.composer.activeTarget;
@@ -2472,8 +2491,10 @@ export class StudioSession {
       scheduledIso = new Date(parsedMs).toISOString();
     }
 
-    this.busyAction = 'publish';
-    this.busyMessage = `${immediate ? i18n.t.studio.busyPublish : i18n.t.studio.busySchedule} ${i18n.platformName(target)}...`;
+    const busyToken = this.beginBusy(
+      'publish',
+      `${immediate ? i18n.t.studio.busyPublish : i18n.t.studio.busySchedule} ${i18n.platformName(target)}...`,
+    );
     this.toast = null;
 
     try {
@@ -2510,10 +2531,7 @@ export class StudioSession {
     } catch (err) {
       if (!this.disposed) this.toast = { kind: 'err', text: String(err) };
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
@@ -2540,8 +2558,10 @@ export class StudioSession {
     const notes: string[] = [];
     let failedCount = 0;
 
-    this.busyAction = 'publish';
-    this.busyMessage = `${i18n.t.studio.busySchedule} ${selected.length} ${i18n.t.studio.platformsUnit}...`;
+    const busyToken = this.beginBusy(
+      'publish',
+      `${i18n.t.studio.busySchedule} ${selected.length} ${i18n.t.studio.platformsUnit}...`,
+    );
     this.toast = null;
 
     try {
@@ -2590,10 +2610,7 @@ export class StudioSession {
         };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 
@@ -2622,8 +2639,10 @@ export class StudioSession {
       hourLocal,
     );
 
-    this.busyAction = 'publish';
-    this.busyMessage = `${i18n.t.studio.busySchedule} ${i18n.t.studio.dripCampaignLabel} (${this.clips.renderedClips.length} ${i18n.t.studio.clipsUnit})...`;
+    const busyToken = this.beginBusy(
+      'publish',
+      `${i18n.t.studio.busySchedule} ${i18n.t.studio.dripCampaignLabel} (${this.clips.renderedClips.length} ${i18n.t.studio.clipsUnit})...`,
+    );
     this.toast = null;
 
     let scheduledOk = 0;
@@ -2660,10 +2679,7 @@ export class StudioSession {
         };
       }
     } finally {
-      if (!this.disposed) {
-        this.busyAction = null;
-        this.busyMessage = null;
-      }
+      this.endBusy(busyToken);
     }
   }
 }

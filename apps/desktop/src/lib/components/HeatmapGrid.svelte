@@ -341,7 +341,7 @@
       <button
         type="button"
         class="btn btn-sm yt-studio-btn"
-        onclick={() => void openExternalUrl('https://studio.youtube.com/')}
+        onclick={() => void openExternalUrl('https://studio.youtube.com/').catch(() => {})}
       >
         <Icon name="external" size={13} />
         <span>{i18n.t.heatmap.openYoutubeStudioBtn}</span>

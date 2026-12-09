@@ -509,6 +509,11 @@ export interface StudioWorkspaceSnapshot {
   th_topic_tag: string;
   th_reply_control: string;
   th_is_made_with_ai?: boolean;
+  yt_made_for_kids?: boolean;
+  yt_contains_synthetic_media?: boolean;
+  ig_is_ai_generated?: boolean;
+  ig_is_trial_reel?: boolean;
+  tt_is_aigc?: boolean;
 }
 
 export interface YoutubePayload {

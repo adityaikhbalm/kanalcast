@@ -71,7 +71,13 @@
     });
   });
 
-  async function handleToggleChange(enabled: boolean) {
+  function safeOpenUrl(url: string) {
+    void openExternalUrl(url).catch((err) => {
+      toast = { kind: 'err', text: `${i18n.t.settings.openUrlFailPrefix} ${String(err)}` };
+    });
+  }
+
+  async function handleToggleChange(enabled: boolean, inputEl?: HTMLInputElement) {
     if (savingToggle) return;
     savingToggle = true;
     try {
@@ -83,6 +89,7 @@
           : i18n.t.about.updatesToggledOffMsg,
       };
     } catch (err) {
+      if (inputEl) inputEl.checked = !enabled;
       toast = { kind: 'err', text: String(err) };
     } finally {
       savingToggle = false;
@@ -144,7 +151,7 @@
             type="checkbox"
             checked={autoUpdateEnabled}
             disabled={savingToggle}
-            onchange={(e) => void handleToggleChange(e.currentTarget.checked)}
+            onchange={(e) => void handleToggleChange(e.currentTarget.checked, e.currentTarget)}
           />
           <span class="toggle-label">{i18n.t.about.updatesAutoToggleLabel}</span>
         </label>
@@ -206,8 +213,7 @@
           <button
             type="button"
             class="btn btn-sm btn-ghost"
-            onclick={() =>
-              void openExternalUrl('https://github.com/adityaikhbalm/kanalcast/releases')}
+            onclick={() => safeOpenUrl('https://github.com/adityaikhbalm/kanalcast/releases')}
           >
             <Icon name="external" size={13} />
             <span>{i18n.t.about.releasesBtn}</span>
@@ -252,7 +258,7 @@
           <button
             type="button"
             class="btn btn-sm"
-            onclick={() => void openExternalUrl('https://github.com/adityaikhbalm/kanalcast')}
+            onclick={() => safeOpenUrl('https://github.com/adityaikhbalm/kanalcast')}
           >
             <Icon name="external" size={13} />
             <span>{i18n.t.about.repoBtn}</span>
@@ -260,8 +266,7 @@
           <button
             type="button"
             class="btn btn-sm btn-ghost"
-            onclick={() =>
-              void openExternalUrl('https://github.com/adityaikhbalm/kanalcast/issues')}
+            onclick={() => safeOpenUrl('https://github.com/adityaikhbalm/kanalcast/issues')}
           >
             <Icon name="external" size={13} />
             <span>{i18n.t.about.issuesBtn}</span>

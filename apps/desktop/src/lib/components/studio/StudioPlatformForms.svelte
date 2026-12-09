@@ -215,6 +215,15 @@
       </div>
     </div>
 
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.ytContainsSyntheticMedia} />
+      <span>{i18n.t.studio.ytSyntheticMediaLabel}</span>
+    </label>
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.ytMadeForKids} />
+      <span>{i18n.t.studio.ytMadeForKidsLabel}</span>
+    </label>
+
     <div class="yt-mobile-embedded">
       <div class="card-head mobile-prev-head">
         <span class="field-label">{i18n.t.studio.mobilePreviewHeading}</span>
@@ -335,6 +344,15 @@
       />
     </div>
 
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.ytContainsSyntheticMedia} />
+      <span>{i18n.t.studio.ytSyntheticMediaLabel}</span>
+    </label>
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.ytMadeForKids} />
+      <span>{i18n.t.studio.ytMadeForKidsLabel}</span>
+    </label>
+
     {#if config?.youtube_advanced_features_enabled}
       {#if studio.composer.lastPublishedShortId}
         <div class="banner banner-accent">
@@ -348,7 +366,7 @@
             onclick={() =>
               void openExternalUrl(
                 `https://studio.youtube.com/video/${encodeURIComponent(studio.composer.lastPublishedShortId ?? '')}/edit`,
-              )}
+              ).catch(() => {})}
           >
             <Icon name="external" size={13} />
             <span>YouTube Studio</span>
@@ -382,6 +400,14 @@
         placeholder={i18n.t.studio.firstCommentPlaceholder}
       />
     </div>
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.igIsAiGenerated} />
+      <span>{i18n.t.studio.igAiGeneratedLabel}</span>
+    </label>
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.igIsTrialReel} />
+      <span>{i18n.t.studio.igTrialReelLabel}</span>
+    </label>
   </div>
 {:else if studio.composer.activeTarget === 'tiktok'}
   <div class="form">
@@ -399,6 +425,10 @@
       </div>
       <textarea id="tt-cap" class="textarea" rows="7" bind:value={studio.composer.ttCaption}></textarea>
     </div>
+    <label class="studio-check">
+      <input type="checkbox" bind:checked={studio.composer.ttIsAigc} />
+      <span>{i18n.t.studio.ttAigcLabel}</span>
+    </label>
   </div>
 {:else if studio.composer.activeTarget === 'facebook'}
   <div class="form">

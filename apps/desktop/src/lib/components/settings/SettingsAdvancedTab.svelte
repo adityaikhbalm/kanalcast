@@ -30,12 +30,15 @@
     savedSecretHints: Record<string, string>;
     savingSecretKey: string | null;
     discoveringMetaIds: boolean;
+    discoveringThreadsId: boolean;
     storageBreakdown: StorageBreakdown | null;
     visionStatus: VisionStatus | null;
     onChangeLanguage: (next: Locale) => Promise<void>;
     onDiscoverMetaIds: () => Promise<void> | void;
+    onDiscoverThreadsId: () => Promise<void> | void;
     onInlineSecretChange: (key: string, value: string) => void;
     onSaveSecret: (key: string, value: string) => Promise<boolean> | void;
+    onDeleteSecret: (key: string) => Promise<boolean> | void;
     onRevealSavedSecret: (key: string) => Promise<string | null>;
     onResetAfterRestore: () => void;
     onRefresh: () => Promise<void>;
@@ -50,12 +53,15 @@
     savedSecretHints,
     savingSecretKey,
     discoveringMetaIds,
+    discoveringThreadsId,
     storageBreakdown = $bindable(),
     visionStatus = $bindable(),
     onChangeLanguage,
     onDiscoverMetaIds,
+    onDiscoverThreadsId,
     onInlineSecretChange,
     onSaveSecret,
+    onDeleteSecret,
     onRevealSavedSecret,
     onResetAfterRestore,
     onRefresh,
@@ -65,6 +71,7 @@
   let mounted = true;
   let secretKey = $state('YOUTUBE_CLIENT_ID');
   let secretValue = $state('');
+  let confirmDeleteSecret = $state(false);
   let queueKeyRevealSeq = $state(0);
   let copiedGh = $state(false);
   let copiedGhTimer: ReturnType<typeof setTimeout> | null = null;
@@ -79,6 +86,7 @@
   $effect(() => {
     void secretKey;
     secretValue = '';
+    confirmDeleteSecret = false;
   });
 
   onDestroy(() => {
@@ -243,6 +251,19 @@
     const ok = await onSaveSecret(secretKey, secretValue);
     if (ok) {
       secretValue = '';
+      confirmDeleteSecret = false;
+    }
+  }
+
+  async function handleDeleteVaultSecret() {
+    if (!confirmDeleteSecret) {
+      confirmDeleteSecret = true;
+      return;
+    }
+    confirmDeleteSecret = false;
+    const ok = await onDeleteSecret(secretKey);
+    if (ok) {
+      secretValue = '';
     }
   }
 </script>
@@ -355,21 +376,38 @@
           <h2 class="section-title">{i18n.t.settings.platformIdsHeading}</h2>
           <p class="sub-note">{i18n.t.settings.platformIdsDesc}</p>
         </div>
-        {#if hasPlatformToken('instagram') || hasPlatformToken('facebook')}
-          <button
-            type="button"
-            class="btn btn-sm"
-            disabled={discoveringMetaIds}
-            onclick={() => void onDiscoverMetaIds()}
-          >
-            <Icon name="refresh" size={13} />
-            <span>
-              {discoveringMetaIds
-                ? i18n.t.settings.metaDetectingIdsBtn
-                : i18n.t.settings.metaDetectIdsBtn}
-            </span>
-          </button>
-        {/if}
+        <div class="inline-row">
+          {#if hasPlatformToken('instagram') || hasPlatformToken('facebook')}
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={discoveringMetaIds}
+              onclick={() => void onDiscoverMetaIds()}
+            >
+              <Icon name="refresh" size={13} />
+              <span>
+                {discoveringMetaIds
+                  ? i18n.t.settings.metaDetectingIdsBtn
+                  : i18n.t.settings.metaDetectIdsBtn}
+              </span>
+            </button>
+          {/if}
+          {#if hasPlatformToken('threads')}
+            <button
+              type="button"
+              class="btn btn-sm"
+              disabled={discoveringThreadsId}
+              onclick={() => void onDiscoverThreadsId()}
+            >
+              <Icon name="refresh" size={13} />
+              <span>
+                {discoveringThreadsId
+                  ? i18n.t.settings.metaDetectingIdsBtn
+                  : i18n.t.settings.threadsDetectIdBtn}
+              </span>
+            </button>
+          {/if}
+        </div>
       </div>
       <div class="form mt-12">
         <div class="grid-2">
@@ -517,6 +555,7 @@
           savedHint={savedSecretHints[secretKey] ?? null}
           rejectUrl={isApiKeySecretName(secretKey)}
           saving={savingSecretKey === secretKey}
+          showInlineSave={true}
           saveVariant="amber"
           onRevealSaved={isApiKeySecretName(secretKey)
             ? () => onRevealSavedSecret(secretKey)
@@ -524,6 +563,23 @@
           onInput={(v) => (secretValue = v)}
           onSave={() => void handleSaveVaultSecret()}
         />
+        {#if isSecretSaved(secretKey)}
+          <div class="inline-row">
+            <button
+              type="button"
+              class="btn btn-sm {confirmDeleteSecret ? 'btn-danger' : 'btn-ghost'}"
+              disabled={savingSecretKey === secretKey}
+              onclick={() => void handleDeleteVaultSecret()}
+            >
+              <Icon name="close" size={13} />
+              <span>
+                {confirmDeleteSecret
+                  ? i18n.t.settings.deleteSecretConfirmBtn
+                  : i18n.t.settings.deleteSecretBtn}
+              </span>
+            </button>
+          </div>
+        {/if}
       </div>
 
       <details class="gh-box">

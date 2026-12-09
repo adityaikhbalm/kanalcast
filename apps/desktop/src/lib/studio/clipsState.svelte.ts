@@ -134,6 +134,8 @@ export class StudioClipsState {
     this.selectedMontageId = snap.selectedMontageId ?? null;
     this.montageSegments = snap.montageSegments.map((s) => ({ ...s }));
     this.montageTransition = snap.montageTransition ?? 'cut';
+    this.trackKeyframes = [];
+    this.manualFocusCount = 0;
     this.montageRevision += 1;
     this.clipRangeVersion += 1;
   }

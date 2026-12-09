@@ -121,6 +121,12 @@ impl Database {
             src,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
+        let src_ver: i32 = src_conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if src_ver > CURRENT_SCHEMA_VERSION {
+            return Err(KanalCastError::Validation(format!(
+                "Backup database schema v{src_ver} is newer than this version of KanalCast (v{CURRENT_SCHEMA_VERSION}). Update KanalCast first."
+            )));
+        }
         let quick_check: String =
             src_conn.pragma_query_value(None, "quick_check", |row| row.get(0))?;
         if !quick_check.eq_ignore_ascii_case("ok") {
@@ -141,6 +147,9 @@ impl Database {
             Self::migrate_locked(&dst_conn, None)?;
         }
         drop(src_conn);
+        // Any job that was mid-publish when the backup was taken must require review rather than
+        // remaining permanently locked in `Publishing`.
+        let _ = crate::scheduler::recover_stuck_publishing_jobs(self);
         Ok(())
     }
 
@@ -171,7 +180,7 @@ impl Database {
             drop(backup);
             dst.pragma_update(None, "journal_mode", "DELETE")?;
         }
-        std::fs::rename(&tmp_path, &bak_path)?;
+        crate::config::atomic_rename_with_retry(&tmp_path, &bak_path)?;
         tmp_guard.disarm();
         Ok(())
     }
@@ -210,7 +219,14 @@ impl Database {
         if current_ver >= CURRENT_SCHEMA_VERSION {
             return Ok(());
         }
-        if current_ver > 0 {
+        let has_existing_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        if current_ver > 0 || has_existing_tables > 0 {
             if let Some(p) = db_path {
                 conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
                 Self::backup_before_migration(conn, p, current_ver)?;
@@ -327,6 +343,12 @@ impl Database {
                 "profile_id",
                 "ALTER TABLE studio_workspaces ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
             )?;
+            Self::ensure_column_exists(
+                conn,
+                "job_attempts",
+                "profile_id",
+                "ALTER TABLE job_attempts ADD COLUMN profile_id TEXT NOT NULL DEFAULT 'default'",
+            )?;
         }
         if current_ver < 3 {
             Self::ensure_column_exists(
@@ -358,11 +380,16 @@ impl Database {
                 }
             }
             if !backfill_rows.is_empty() {
-                let mut upd =
-                    conn.prepare("UPDATE scheduled_jobs SET idempotency_key = ?1 WHERE id = ?2")?;
-                for (id, key) in backfill_rows {
-                    upd.execute(params![key, id])?;
+                let tx = conn.unchecked_transaction()?;
+                {
+                    let mut upd = tx.prepare(
+                        "UPDATE scheduled_jobs SET idempotency_key = ?1 WHERE id = ?2",
+                    )?;
+                    for (id, key) in backfill_rows {
+                        upd.execute(params![key, id])?;
+                    }
                 }
+                tx.commit()?;
             }
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_idempotency ON scheduled_jobs (idempotency_key)",

@@ -171,11 +171,9 @@ pub async fn oauth_login_localhost_cmd(
             (msg, reloaded, credentials)
         }
         _ => {
-            let (meta, needs_ids) = tokio::task::spawn_blocking(|| {
+            let meta = tokio::task::spawn_blocking(|| {
                 let cfg = AppConfig::load().map_err(map_err)?;
-                let needs = cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty();
-                let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
-                Ok::<(MetaClient, bool), String>((meta, needs))
+                MetaClient::from_config(&cfg).map_err(map_err)
             })
             .await
             .map_err(map_err)??;
@@ -185,33 +183,26 @@ pub async fn oauth_login_localhost_cmd(
                 .map_err(map_err)?;
             let expires_at =
                 expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
-            let mut disc_page_id: Option<String> = None;
-            let mut disc_ig_id: Option<String> = None;
-            let mut auto_note = String::new();
-            if needs_ids {
-                let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
-                let found_id = disc.page_id.is_some() || disc.ig_user_id.is_some();
-                disc_page_id = disc.page_id;
-                disc_ig_id = disc.ig_user_id;
-                if found_id && disc.diagnostic.is_none() {
-                    auto_note = " Page & IG IDs auto-detected.".to_string();
-                } else if let Some(diag) = disc.diagnostic {
-                    auto_note = format!(" {diag}");
-                }
-            }
+            let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
+            let found_id = disc.page_id.is_some() || disc.ig_user_id.is_some();
+            let disc_page_id = disc.page_id;
+            let disc_ig_id = disc.ig_user_id;
+            let auto_note = if found_id && disc.diagnostic.is_none() {
+                " Page & IG IDs auto-detected.".to_string()
+            } else if let Some(diag) = disc.diagnostic {
+                format!(" {diag}")
+            } else {
+                String::new()
+            };
             let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::MetaAccessToken, &long_token).map_err(map_err)?;
                 let reloaded = AppConfig::update(|c| {
                     c.meta_token_expires_at = expires_at;
-                    if c.meta_page_id.is_empty() {
-                        if let Some(id) = disc_page_id {
-                            c.meta_page_id = id;
-                        }
+                    if let Some(id) = disc_page_id {
+                        c.meta_page_id = id;
                     }
-                    if c.meta_ig_user_id.is_empty() {
-                        if let Some(id) = disc_ig_id {
-                            c.meta_ig_user_id = id;
-                        }
+                    if let Some(id) = disc_ig_id {
+                        c.meta_ig_user_id = id;
                     }
                 })
                 .map_err(map_err)?;
@@ -393,11 +384,9 @@ pub async fn oauth_complete_manual_cmd(
 
     let (message, reloaded, credentials) = match prov.as_str() {
         "meta" => {
-            let (meta, needs_ids) = tokio::task::spawn_blocking(|| {
+            let meta = tokio::task::spawn_blocking(|| {
                 let cfg = AppConfig::load().map_err(map_err)?;
-                let needs = cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty();
-                let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
-                Ok::<(MetaClient, bool), String>((meta, needs))
+                MetaClient::from_config(&cfg).map_err(map_err)
             })
             .await
             .map_err(map_err)??;
@@ -407,33 +396,26 @@ pub async fn oauth_complete_manual_cmd(
                 .map_err(map_err)?;
             let expires_at =
                 expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
-            let mut disc_page_id: Option<String> = None;
-            let mut disc_ig_id: Option<String> = None;
-            let mut auto_note = String::new();
-            if needs_ids {
-                let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
-                let found_id = disc.page_id.is_some() || disc.ig_user_id.is_some();
-                disc_page_id = disc.page_id;
-                disc_ig_id = disc.ig_user_id;
-                if found_id && disc.diagnostic.is_none() {
-                    auto_note = " Page & IG IDs auto-detected.".to_string();
-                } else if let Some(diag) = disc.diagnostic {
-                    auto_note = format!(" {diag}");
-                }
-            }
+            let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
+            let found_id = disc.page_id.is_some() || disc.ig_user_id.is_some();
+            let disc_page_id = disc.page_id;
+            let disc_ig_id = disc.ig_user_id;
+            let auto_note = if found_id && disc.diagnostic.is_none() {
+                " Page & IG IDs auto-detected.".to_string()
+            } else if let Some(diag) = disc.diagnostic {
+                format!(" {diag}")
+            } else {
+                String::new()
+            };
             let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::MetaAccessToken, &long_token).map_err(map_err)?;
                 let reloaded = AppConfig::update(|c| {
                     c.meta_token_expires_at = expires_at;
-                    if c.meta_page_id.is_empty() {
-                        if let Some(id) = disc_page_id {
-                            c.meta_page_id = id;
-                        }
+                    if let Some(id) = disc_page_id {
+                        c.meta_page_id = id;
                     }
-                    if c.meta_ig_user_id.is_empty() {
-                        if let Some(id) = disc_ig_id {
-                            c.meta_ig_user_id = id;
-                        }
+                    if let Some(id) = disc_ig_id {
+                        c.meta_ig_user_id = id;
                     }
                 })
                 .map_err(map_err)?;
@@ -464,11 +446,13 @@ pub async fn oauth_complete_manual_cmd(
                 .map_err(map_err)?;
             let expires_at =
                 expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
+            let clean_uid = user_id.trim().to_string();
+            let has_uid = !clean_uid.is_empty();
             let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::ThreadsAccessToken, &long_token).map_err(map_err)?;
                 let reloaded = AppConfig::update(|c| {
-                    if !user_id.is_empty() {
-                        c.threads_user_id = user_id;
+                    if !clean_uid.is_empty() {
+                        c.threads_user_id = clean_uid;
                     }
                     c.threads_token_expires_at = expires_at;
                 })
@@ -481,11 +465,12 @@ pub async fn oauth_complete_manual_cmd(
             })
             .await
             .map_err(map_err)??;
-            (
-                "Threads connected. 60-day token and User ID saved securely.".to_string(),
-                reloaded,
-                credentials,
-            )
+            let msg = if has_uid || !reloaded.threads_user_id.trim().is_empty() {
+                "Threads connected. 60-day token and User ID saved securely.".to_string()
+            } else {
+                "Threads 60-day token saved, but Threads User ID could not be auto-detected. Click Detect Threads ID to retry.".to_string()
+            };
+            (msg, reloaded, credentials)
         }
         _ => {
             let tt = tokio::task::spawn_blocking(|| TiktokClient::from_env_or_store().map_err(map_err))
@@ -544,16 +529,13 @@ pub async fn oauth_complete_manual_cmd(
 
 #[tauri::command]
 pub async fn discover_meta_ids_cmd() -> Result<MetaDiscoveryResponse, String> {
-    let (token, meta) = tokio::task::spawn_blocking(|| {
-        let cfg = AppConfig::load().map_err(map_err)?;
-        let token = SecretStore::get(SecretKey::MetaAccessToken)
-            .ok_or_else(|| "Meta access token not found. Sign in to Meta first.".to_string())?;
-        let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
-        Ok::<(String, MetaClient), String>((token, meta))
+    let token = tokio::task::spawn_blocking(|| {
+        SecretStore::get(SecretKey::MetaAccessToken)
+            .ok_or_else(|| "Meta access token not found. Sign in to Meta first.".to_string())
     })
     .await
     .map_err(map_err)??;
-    let disc = meta.discover_page_and_ig_ids_detailed(&token).await;
+    let disc = MetaClient::discover_page_and_ig_ids_with_token(&token).await;
 
     let disc_pid = disc.page_id.clone();
     let disc_iid = disc.ig_user_id.clone();
@@ -592,19 +574,20 @@ pub async fn discover_meta_ids_cmd() -> Result<MetaDiscoveryResponse, String> {
 }
 
 #[tauri::command]
-pub async fn oauth_refresh_threads_cmd() -> Result<OAuthCompleteResult, String> {
-    let th = tokio::task::spawn_blocking(|| {
-        let cfg = AppConfig::load().map_err(map_err)?;
-        ThreadsClient::from_config(&cfg).map_err(map_err)
+pub async fn discover_threads_id_cmd() -> Result<OAuthCompleteResult, String> {
+    let token = tokio::task::spawn_blocking(|| {
+        SecretStore::get(SecretKey::ThreadsAccessToken)
+            .ok_or_else(|| "Threads access token not found. Sign in to Threads first.".to_string())
     })
     .await
     .map_err(map_err)??;
-    let (refreshed, expires_in) = th.refresh_long_lived_token().await.map_err(map_err)?;
-    let expires_at = expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
+    let (user_id, username) = ThreadsClient::discover_user_id_with_token(&token)
+        .await
+        .map_err(map_err)?;
+    let uid_for_msg = user_id.clone();
     let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
-        SecretStore::set(SecretKey::ThreadsAccessToken, &refreshed).map_err(map_err)?;
         let reloaded = AppConfig::update(|c| {
-            c.threads_token_expires_at = expires_at;
+            c.threads_user_id = user_id;
         })
         .map_err(map_err)?;
         let credentials = SecretStore::status_report(&reloaded);
@@ -615,9 +598,66 @@ pub async fn oauth_refresh_threads_cmd() -> Result<OAuthCompleteResult, String> 
     })
     .await
     .map_err(map_err)??;
+    let handle_suffix = username
+        .map(|u| format!(" (@{u})"))
+        .unwrap_or_default();
     Ok(OAuthCompleteResult {
         provider: "threads".into(),
-        message: "Threads token extended for another 60 days.".into(),
+        message: format!("Threads User ID detected and saved: {uid_for_msg}{handle_suffix}."),
+        config: reloaded,
+        credentials,
+    })
+}
+
+#[tauri::command]
+pub async fn oauth_refresh_threads_cmd() -> Result<OAuthCompleteResult, String> {
+    let needs_uid = tokio::task::spawn_blocking(|| {
+        AppConfig::load()
+            .map(|cfg| cfg.threads_user_id.trim().is_empty())
+            .unwrap_or(true)
+    })
+    .await
+    .map_err(map_err)?;
+    let (refreshed, expires_in) = ThreadsClient::refresh_long_lived_token_with_stored_token()
+        .await
+        .map_err(map_err)?;
+    let discovered_uid = if needs_uid {
+        ThreadsClient::discover_user_id_with_token(&refreshed)
+            .await
+            .ok()
+            .map(|(id, _)| id)
+    } else {
+        None
+    };
+    let uid_detected = discovered_uid.is_some();
+    let expires_at = expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
+    let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
+        SecretStore::set(SecretKey::ThreadsAccessToken, &refreshed).map_err(map_err)?;
+        let reloaded = AppConfig::update(|c| {
+            c.threads_token_expires_at = expires_at;
+            if c.threads_user_id.trim().is_empty() {
+                if let Some(uid) = discovered_uid {
+                    c.threads_user_id = uid;
+                }
+            }
+        })
+        .map_err(map_err)?;
+        let credentials = SecretStore::status_report(&reloaded);
+        Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
+            reloaded,
+            credentials,
+        ))
+    })
+    .await
+    .map_err(map_err)??;
+    let message = if uid_detected {
+        "Threads token extended for another 60 days and Threads User ID auto-detected.".into()
+    } else {
+        "Threads token extended for another 60 days.".into()
+    };
+    Ok(OAuthCompleteResult {
+        provider: "threads".into(),
+        message,
         config: reloaded,
         credentials,
     })

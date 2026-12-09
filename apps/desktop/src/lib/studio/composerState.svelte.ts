@@ -47,6 +47,7 @@ export class StudioComposerState {
   scheduleLocal = $state<string>(DEFAULT_COMPOSER_PERSISTED_STATE.scheduleLocal);
   appliedSlotNotice = $state<string | null>(null);
   pendingSlotForHydration = $state<boolean>(false);
+  pendingTrendIdeaForHydration = $state<boolean>(false);
   activeSchedPreset = $state<'plus2h' | 'tomorrow19' | 'weekend19' | null>(null);
   publishMediaOverrides = $state<Partial<Record<StudioTarget, string>>>({});
   batchTargets = $state<Record<StudioTarget, boolean>>(defaultBatchTargets());
@@ -61,6 +62,8 @@ export class StudioComposerState {
   ytSrtPath = $state<string>('');
   ytPlaylistId = $state<string>('');
   ytFirstComment = $state<string>('');
+  ytMadeForKids = $state<boolean>(false);
+  ytContainsSyntheticMedia = $state<boolean>(false);
 
   shortsTitle = $state<string>('');
   shortsDescription = $state<string>('');
@@ -70,7 +73,10 @@ export class StudioComposerState {
 
   igCaption = $state<string>('');
   igFirstComment = $state<string>('');
+  igIsAiGenerated = $state<boolean>(false);
+  igIsTrialReel = $state<boolean>(false);
   ttCaption = $state<string>('');
+  ttIsAigc = $state<boolean>(false);
   fbTitle = $state<string>('');
   fbCaption = $state<string>('');
   fbAsReel = $state<boolean>(true);
@@ -283,6 +289,11 @@ export class StudioComposerState {
       thTopicTag: this.thTopicTag,
       thReplyControl: this.thReplyControl,
       thIsMadeWithAi: this.thIsMadeWithAi,
+      ytMadeForKids: this.ytMadeForKids,
+      ytContainsSyntheticMedia: this.ytContainsSyntheticMedia,
+      igIsAiGenerated: this.igIsAiGenerated,
+      igIsTrialReel: this.igIsTrialReel,
+      ttIsAigc: this.ttIsAigc,
     };
   }
 
@@ -299,7 +310,13 @@ export class StudioComposerState {
 
   hydrate(fields: StudioComposerPersistedFields, preservePendingSlot = false) {
     this.publishMediaOverrides = { ...fields.publishMediaOverrides };
-    this.activeTarget = fields.activeTarget;
+    const preserveTrend = preservePendingSlot && this.pendingTrendIdeaForHydration;
+    if (preserveTrend) {
+      this.pendingTrendIdeaForHydration = false;
+    } else {
+      this.activeTarget = fields.activeTarget;
+      this.pendingTrendIdeaForHydration = false;
+    }
     if (preservePendingSlot && this.pendingSlotForHydration) {
       this.pendingSlotForHydration = false;
     } else {
@@ -308,7 +325,9 @@ export class StudioComposerState {
       this.pendingSlotForHydration = false;
       this.activeSchedPreset = null;
     }
-    this.ytTitle = fields.ytTitle;
+    if (!preserveTrend || !this.ytTitle.trim()) {
+      this.ytTitle = fields.ytTitle;
+    }
     this.ytDescription = fields.ytDescription;
     this.ytTagsText = fields.ytTagsText;
     this.ytPlaylistId = fields.ytPlaylistId;
@@ -316,7 +335,11 @@ export class StudioComposerState {
     this.ytSrtPath = fields.ytSrtPath;
     this.ytFirstComment = fields.ytFirstComment;
     this.ytPrivacy = fields.ytPrivacy;
-    this.shortsTitle = fields.shortsTitle;
+    this.ytMadeForKids = Boolean(fields.ytMadeForKids);
+    this.ytContainsSyntheticMedia = Boolean(fields.ytContainsSyntheticMedia);
+    if (!preserveTrend || !this.shortsTitle.trim()) {
+      this.shortsTitle = fields.shortsTitle;
+    }
     this.shortsDescription = fields.shortsDescription;
     this.shortsTagsText = fields.shortsTagsText;
     this.shortsRelatedVideoId = fields.shortsRelatedVideoId;
@@ -324,7 +347,10 @@ export class StudioComposerState {
     this.lastPublishedShortId = fields.lastPublishedShortId;
     this.igCaption = fields.igCaption;
     this.igFirstComment = fields.igFirstComment;
+    this.igIsAiGenerated = Boolean(fields.igIsAiGenerated);
+    this.igIsTrialReel = Boolean(fields.igIsTrialReel);
     this.ttCaption = fields.ttCaption;
+    this.ttIsAigc = Boolean(fields.ttIsAigc);
     this.fbTitle = fields.fbTitle;
     this.fbCaption = fields.fbCaption;
     this.fbAsReel = fields.fbAsReel;

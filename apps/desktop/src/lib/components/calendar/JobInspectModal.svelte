@@ -22,9 +22,11 @@
   let resolveUrlInput = $state('');
   let resolving = $state(false);
   let loadSeq = 0;
+  let resolveSeq = 0;
 
   $effect(() => {
     const current = job;
+    resolving = false;
     if (!current) {
       attempts = [];
       loadingAttempts = false;
@@ -79,7 +81,7 @@
       return;
     }
     const targetId = target.id;
-    const seq = ++loadSeq;
+    const seq = ++resolveSeq;
     resolving = true;
     try {
       const updated = await api.resolveNeedsReviewJob(
@@ -87,9 +89,8 @@
         markPublished,
         markPublished ? resolveUrlInput.trim() || null : null,
       );
-      if (seq === loadSeq && job?.id === targetId) {
+      if (seq === resolveSeq && job?.id === targetId) {
         onUpdated(updated);
-        attempts = await api.listJobAttempts(updated.id);
       }
       await onRefresh();
       onToast({
@@ -101,7 +102,7 @@
     } catch (err) {
       onToast({ kind: 'err', text: String(err) });
     } finally {
-      if (seq === loadSeq) {
+      if (seq === resolveSeq) {
         resolving = false;
       }
     }
@@ -115,11 +116,11 @@
       return;
     }
     const targetId = target.id;
-    const seq = ++loadSeq;
+    const seq = ++resolveSeq;
     resolving = true;
     try {
       const cancelled = await api.cancelJob(targetId);
-      if (seq === loadSeq && job?.id === targetId) {
+      if (seq === resolveSeq && job?.id === targetId) {
         onUpdated(cancelled);
       }
       await onRefresh();
@@ -127,7 +128,7 @@
     } catch (err) {
       onToast({ kind: 'err', text: String(err) });
     } finally {
-      if (seq === loadSeq) {
+      if (seq === resolveSeq) {
         resolving = false;
       }
     }

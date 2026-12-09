@@ -374,10 +374,21 @@ pub async fn render_vertical_clip_cmd(
     .await
     .map_err(map_err)??;
 
-    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = cancel_state.0.lock() {
         *guard = Some(Arc::clone(&cancel_flag));
+    }
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
+    if cancel_flag.load(Ordering::Relaxed) {
+        if let Ok(mut guard) = cancel_state.0.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+            {
+                *guard = None;
+            }
+        }
+        return Err("Render cancelled by user.".into());
     }
 
     let cancel_flag_run = Arc::clone(&cancel_flag);
@@ -467,10 +478,21 @@ pub async fn run_video_auto_qc_cmd(
     video_path: String,
 ) -> Result<AutoQcReport, String> {
     let vp = PathBuf::from(video_path.trim());
-    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = cancel_state.0.lock() {
         *guard = Some(Arc::clone(&cancel_flag));
+    }
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
+    if cancel_flag.load(Ordering::Relaxed) {
+        if let Ok(mut guard) = cancel_state.0.lock() {
+            if guard
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+            {
+                *guard = None;
+            }
+        }
+        return Err("Auto-QC cancelled by user.".into());
     }
     let cancel_flag_run = Arc::clone(&cancel_flag);
     let res = tokio::task::spawn_blocking(move || {

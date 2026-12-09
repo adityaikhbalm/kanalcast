@@ -20,6 +20,7 @@
         { "url": "https://*.instagram.com/*" },
         { "url": "https://facebook.com/*" },
         { "url": "https://*.facebook.com/*" },
+        { "url": "https://fb.watch/*" },
         { "url": "https://threads.net/*" },
         { "url": "https://*.threads.net/*" },
         { "url": "https://threads.com/*" },

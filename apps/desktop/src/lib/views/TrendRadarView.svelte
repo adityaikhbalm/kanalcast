@@ -34,11 +34,16 @@
   let failedThumbs = $state<Record<string, boolean>>({});
   let toast = $state<{ kind: 'ok' | 'err'; text: string } | null>(null);
   let refreshSeq = 0;
+  let aiSeq = 0;
 
   $effect(() => {
     if (!initializedFromConfig && config) {
-      region = config.trend_default_region || 'ID';
+      const nextRegion = config.trend_default_region || 'ID';
       initializedFromConfig = true;
+      if (nextRegion !== region) {
+        region = nextRegion;
+        void refreshTrends();
+      }
     }
   });
 
@@ -66,6 +71,8 @@
 
   async function refreshTrends() {
     const seq = ++refreshSeq;
+    aiSeq += 1;
+    analyzingAi = false;
     loading = true;
     errMsg = null;
     keywordFilter = null;
@@ -104,21 +111,22 @@
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
-    const seq = refreshSeq;
+    const rSeq = refreshSeq;
+    const myAiSeq = ++aiSeq;
     const fetchedAt = targetReport.fetched_at;
     analyzingAi = true;
     errMsg = null;
     try {
       const insight = await api.analyzeTrendsAi(targetReport);
-      if (seq === refreshSeq && report?.fetched_at === fetchedAt) {
+      if (rSeq === refreshSeq && myAiSeq === aiSeq && report?.fetched_at === fetchedAt) {
         report = { ...report, ai_insight: insight };
       }
     } catch (e) {
-      if (seq === refreshSeq) {
+      if (myAiSeq === aiSeq) {
         toast = { kind: 'err', text: String(e) };
       }
     } finally {
-      if (seq === refreshSeq) {
+      if (myAiSeq === aiSeq) {
         analyzingAi = false;
       }
     }

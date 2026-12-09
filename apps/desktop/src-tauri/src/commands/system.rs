@@ -20,8 +20,8 @@ use kanalcast_core::vision::{
     normalize_subject_mode,
 };
 use kanalcast_core::whisper::{
-    delete_offline_model, download_offline_bundle, load_words_sidecar, whisper_status,
-    WhisperDownloadProgress,
+    delete_offline_model, download_offline_bundle, find_offline_model, load_words_sidecar,
+    whisper_status, WhisperDownloadProgress,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -136,7 +136,33 @@ pub async fn save_secret_cmd(
     let sk = SecretKey::from_name(&key).ok_or_else(|| format!("Unknown secret key '{key}'"))?;
     tokio::task::spawn_blocking(move || {
         SecretStore::set(sk, &value).map_err(map_err)?;
-        let cfg = AppConfig::load().map_err(map_err)?;
+        let cfg = if matches!(
+            sk,
+            SecretKey::YoutubeRefreshToken
+                | SecretKey::MetaAccessToken
+                | SecretKey::ThreadsAccessToken
+                | SecretKey::TiktokRefreshToken
+        ) {
+            AppConfig::update(|c| match sk {
+                SecretKey::YoutubeRefreshToken => {
+                    c.youtube_token_expires_at = None;
+                    c.youtube_token_mode.clear();
+                }
+                SecretKey::MetaAccessToken => {
+                    c.meta_token_expires_at = None;
+                }
+                SecretKey::ThreadsAccessToken => {
+                    c.threads_token_expires_at = None;
+                }
+                SecretKey::TiktokRefreshToken => {
+                    c.tiktok_token_expires_at = None;
+                }
+                _ => {}
+            })
+            .map_err(map_err)?
+        } else {
+            AppConfig::load().map_err(map_err)?
+        };
         Ok(SecretStore::status_report(&cfg))
     })
     .await
@@ -197,24 +223,32 @@ pub async fn download_whisper_offline_cmd(
     model_id: String,
     on_progress: Channel<WhisperDownloadProgress>,
 ) -> Result<WhisperStatus, String> {
-    let cfg = tokio::task::spawn_blocking({
-        let model_id = model_id.clone();
-        move || {
-            AppConfig::update(|cfg| {
-                cfg.whisper_mode = "offline".to_string();
-                cfg.whisper_offline_model = model_id;
-            })
-            .map_err(map_err)
-        }
-    })
-    .await
-    .map_err(map_err)??;
+    let clean_model = model_id.trim().to_string();
+    if find_offline_model(&clean_model).is_none() {
+        return Err(format!("Unsupported offline Whisper model '{clean_model}'."));
+    }
+    let cfg = tokio::task::spawn_blocking(AppConfig::load)
+        .await
+        .map_err(map_err)?
+        .map_err(map_err)?;
 
-    download_offline_bundle(&cfg, &model_id, |progress| {
+    let _ = download_offline_bundle(&cfg, &clean_model, |progress| {
         let _ = on_progress.send(progress);
     })
     .await
-    .map_err(map_err)
+    .map_err(map_err)?;
+
+    let model_for_cfg = clean_model;
+    tokio::task::spawn_blocking(move || {
+        let updated_cfg = AppConfig::update(|c| {
+            c.whisper_mode = "offline".to_string();
+            c.whisper_offline_model = model_for_cfg;
+        })
+        .map_err(map_err)?;
+        Ok(whisper_status(&updated_cfg))
+    })
+    .await
+    .map_err(map_err)?
 }
 
 #[tauri::command]

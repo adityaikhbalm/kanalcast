@@ -159,9 +159,23 @@ pub fn clear_storage_category(category_id: &str) -> Result<StorageBreakdown> {
             clear_dir_contents_safe(&crate::http::kanalcast_backup_temp_dir())?;
         }
         "whisper" => {
+            let Some(_permit) =
+                crate::process_guard::BackgroundConcurrency::global().try_acquire_heavy_media()
+            else {
+                return Err(KanalCastError::Validation(
+                    "Cannot clear Whisper models while a transcription, render, or analysis job is running.".into(),
+                ));
+            };
             clear_dir_contents_safe(&base.join("whisper"))?;
         }
         "vision" => {
+            let Some(_permit) =
+                crate::process_guard::BackgroundConcurrency::global().try_acquire_heavy_media()
+            else {
+                return Err(KanalCastError::Validation(
+                    "Cannot clear Vision models while a render, transcription, or analysis job is running.".into(),
+                ));
+            };
             crate::vision::clear_vision_cache();
             let vdir = crate::vision::vision_models_dir()
                 .unwrap_or_else(|_| base.join("vision").join("models"));

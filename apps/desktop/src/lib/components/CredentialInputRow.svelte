@@ -164,11 +164,15 @@
     }
   }
 
-  function handleInputChange(raw: string) {
+  function handleInputChange(e: Event & { currentTarget: HTMLInputElement }) {
+    const raw = e.currentTarget.value;
     if (showingSavedMask || raw.includes('\u2022')) {
       const cleaned = raw.replace(/\u2022/g, '');
       clearAutoHideTimer();
       revealedSavedValue = null;
+      if (cleaned === '') {
+        e.currentTarget.value = '';
+      }
       onInput(cleaned);
       return;
     }
@@ -235,7 +239,13 @@
       onfocus={(e) => {
         if (showingSavedMask) e.currentTarget.select();
       }}
-      oninput={(e) => handleInputChange(e.currentTarget.value)}
+      oninput={handleInputChange}
+      onkeydown={(e) => {
+        if (e.key === 'Enter' && showInlineSave && onSave && hasPendingValue && !saving) {
+          e.preventDefault();
+          onSave();
+        }
+      }}
       placeholder={hasInvalidUrlSaved
         ? i18n.t.settings.keyInvalidUrlPlaceholder
         : saved

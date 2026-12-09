@@ -155,10 +155,10 @@ pub fn register_allowed_asset_path(app: &tauri::AppHandle, canon: PathBuf) {
             guard.remove(pos);
         }
         guard.push_back(canon);
+        // Note: Do NOT call `scope.forbid_file()` on eviction because Tauri v2's `forbid_file`
+        // inserts an irreversible permanent deny pattern that overrides future `allow_file` calls.
         while guard.len() > MAX_ALLOWED_ASSET_FILES {
-            if let Some(evicted) = guard.pop_front() {
-                let _ = scope.forbid_file(&evicted);
-            }
+            let _ = guard.pop_front();
         }
     }
 }
@@ -171,25 +171,17 @@ pub async fn allow_asset_if_media_async(app: &tauri::AppHandle, path_str: String
     }
 }
 
-pub fn revoke_asset_path(app: &tauri::AppHandle, path_str: &str) {
-    use tauri::Manager;
+pub fn revoke_asset_path(_app: &tauri::AppHandle, path_str: &str) {
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
         return;
     }
     let target = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
     let norm_target = normalize_canonical_for_compare(&target);
-    let scope = app.asset_protocol_scope();
-    let _ = scope.forbid_file(&target);
+    // Remove from our bounded tracking set without calling Tauri's irreversible `forbid_file`,
+    // so deleting and re-importing the same video (or re-rendering a clip) continues to preview.
     if let Ok(mut guard) = dynamic_asset_lru().lock() {
-        guard.retain(|p| {
-            if normalize_canonical_for_compare(p) == norm_target {
-                let _ = scope.forbid_file(p);
-                false
-            } else {
-                true
-            }
-        });
+        guard.retain(|p| normalize_canonical_for_compare(p) != norm_target);
     }
 }
 
@@ -239,29 +231,43 @@ pub fn extract_workspace_media_paths_from_json(raw: &str) -> Vec<String> {
 }
 
 pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
-    let clean_opt = |slot: &mut serde_json::Value| {
+    let is_rejected = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let p = Path::new(trimmed);
+        reject_unsafe_ipc_path(p, "workspace path", false).is_err() || is_inside_data_dir(p)
+    };
+    let clean_nullable = |slot: &mut serde_json::Value| {
         if let Some(raw) = slot.as_str() {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let p = Path::new(trimmed);
-                if reject_unsafe_ipc_path(p, "workspace path", false).is_err()
-                    || is_inside_data_dir(p)
-                {
-                    *slot = serde_json::Value::Null;
-                }
+            if is_rejected(raw) {
+                *slot = serde_json::Value::Null;
             }
+        }
+    };
+    let clean_string = |slot: &mut serde_json::Value| {
+        if let Some(raw) = slot.as_str() {
+            if is_rejected(raw) {
+                *slot = serde_json::Value::String(String::new());
+            }
+        } else if slot.is_null() {
+            *slot = serde_json::Value::String(String::new());
         }
     };
 
     if let Some(proj) = val.get_mut("project").and_then(|v| v.as_object_mut()) {
-        for key in ["root_dir", "master_video_path", "share_video_path"] {
+        if let Some(slot) = proj.get_mut("root_dir") {
+            clean_string(slot);
+        }
+        for key in ["master_video_path", "share_video_path"] {
             if let Some(slot) = proj.get_mut(key) {
-                clean_opt(slot);
+                clean_nullable(slot);
             }
         }
         if let Some(probe) = proj.get_mut("probe").and_then(|v| v.as_object_mut()) {
             if let Some(slot) = probe.get_mut("path") {
-                clean_opt(slot);
+                clean_string(slot);
             }
         }
     }
@@ -271,30 +277,37 @@ pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
         "yt_srt_path",
         "bgm_path",
         "watermark_path",
-        "active_clip_path",
     ] {
         if let Some(slot) = val.get_mut(key) {
-            clean_opt(slot);
+            clean_string(slot);
         }
+    }
+    if let Some(slot) = val.get_mut("active_clip_path") {
+        clean_nullable(slot);
     }
     if let Some(overrides) = val
         .get_mut("publish_media_overrides")
         .and_then(|v| v.as_object_mut())
     {
         for (_, slot) in overrides.iter_mut() {
-            clean_opt(slot);
+            clean_nullable(slot);
         }
     }
     if let Some(clips) = val.get_mut("rendered_clips").and_then(|v| v.as_array_mut()) {
-        for clip in clips {
-            if let Some(obj) = clip.as_object_mut() {
-                for key in ["output_path", "thumbnail_path"] {
-                    if let Some(slot) = obj.get_mut(key) {
-                        clean_opt(slot);
-                    }
+        clips.retain_mut(|clip| {
+            let Some(obj) = clip.as_object_mut() else {
+                return false;
+            };
+            if let Some(out) = obj.get("output_path").and_then(|v| v.as_str()) {
+                if is_rejected(out) {
+                    return false;
                 }
             }
-        }
+            if let Some(slot) = obj.get_mut("thumbnail_path") {
+                clean_nullable(slot);
+            }
+            true
+        });
     }
 }
 
@@ -348,5 +361,33 @@ mod tests {
         assert!(validate_binary_name(r"\\attacker\share\ffmpeg.exe", "ffmpeg").is_err());
         assert!(validate_binary_name("python.exe", "ffmpeg").is_err());
         assert!(validate_binary_name("/nonexistent/dir/ffmpeg.exe", "ffmpeg").is_err());
+    }
+
+    #[test]
+    fn sanitize_workspace_json_paths_preserves_string_types_and_drops_bad_clips() {
+        let mut val = serde_json::json!({
+            "project": {
+                "id": "p1",
+                "root_dir": r"\\evil\share\proj",
+                "master_video_path": r"\\evil\share\video.mp4",
+                "probe": { "path": "../escape.mp4" }
+            },
+            "yt_srt_path": r"\\evil\share\sub.srt",
+            "active_clip_path": r"\\evil\share\clip.mp4",
+            "rendered_clips": [
+                { "output_path": r"\\evil\share\bad.mp4", "thumbnail_path": "ok.jpg" },
+                { "output_path": r"C:\Videos\good.mp4", "thumbnail_path": r"\\evil\share\thumb.jpg" }
+            ]
+        });
+        sanitize_workspace_json_paths(&mut val);
+        assert_eq!(val["project"]["root_dir"], "");
+        assert_eq!(val["project"]["probe"]["path"], "");
+        assert_eq!(val["yt_srt_path"], "");
+        assert!(val["project"]["master_video_path"].is_null());
+        assert!(val["active_clip_path"].is_null());
+        let clips = val["rendered_clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["output_path"], r"C:\Videos\good.mp4");
+        assert!(clips[0]["thumbnail_path"].is_null());
     }
 }

@@ -153,10 +153,17 @@ impl ThreadsClient {
                     extract_safe_json_error(&short_resp)
                 ),
             })?;
-        let user_id = short_resp["user_id"]
+        let raw_short_uid = short_resp["user_id"]
             .as_u64()
             .map(|n| n.to_string())
-            .or_else(|| short_resp["user_id"].as_str().map(String::from))
+            .or_else(|| {
+                short_resp["user_id"]
+                    .as_str()
+                    .map(|s| s.trim().to_string())
+            })
+            .unwrap_or_default();
+        let mut user_id = validate_numeric_id(&raw_short_uid, "THREADS_USER_ID")
+            .map(String::from)
             .unwrap_or_default();
 
         // Meta Threads /access_token requires access_token as a query parameter (From<reqwest::Error>
@@ -196,20 +203,74 @@ impl ThreadsClient {
             })?;
         let expires_in = long_resp["expires_in"].as_u64().or(Some(60 * 86_400));
 
+        if user_id.is_empty() {
+            if let Ok((discovered_id, _)) = Self::discover_user_id_with_token(&long_token).await {
+                user_id = discovered_id;
+            }
+        }
+
         Ok((long_token, user_id, expires_in))
     }
 
-    /// Extends an unexpired Threads long-lived token (must be >= 24h old) by another 60 days.
-    pub async fn refresh_long_lived_token(&self) -> Result<(String, Option<u64>)> {
+    /// Queries `GET https://graph.threads.net/v1.0/me?fields=id,username` with an existing
+    /// Threads access token to auto-discover the numeric `THREADS_USER_ID` (no App ID/Secret needed).
+    pub async fn discover_user_id_with_token(
+        access_token: &str,
+    ) -> Result<(String, Option<String>)> {
+        let http = api_client();
+        let resp_http = http
+            .get(format!("{THREADS_API_BASE}/me"))
+            .bearer_auth(access_token)
+            .query(&[("fields", "id,username")])
+            .send()
+            .await?;
+        let (status, headers, text, resp) =
+            read_response_json_capped(resp_http, 512 * 1024, "threads").await?;
+        if !status.is_success() || resp["error"].is_object() {
+            return Err(KanalCastError::Auth {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads /me lookup failed ({status}{}): {}",
+                    format_retry_after_suffix(&headers),
+                    if resp.is_object() {
+                        extract_safe_json_error(&resp)
+                    } else {
+                        error_snippet(&text, 300)
+                    }
+                ),
+            });
+        }
+        let raw_id = resp["id"]
+            .as_str()
+            .map(|s| s.trim().to_string())
+            .or_else(|| resp["id"].as_u64().map(|n| n.to_string()))
+            .unwrap_or_default();
+        let user_id = validate_numeric_id(&raw_id, "THREADS_USER_ID")?.to_string();
+        let username = resp["username"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        Ok((user_id, username))
+    }
+
+    /// Extends an unexpired Threads long-lived token (must be >= 24h old) by another 60 days
+    /// using only the stored `THREADS_ACCESS_TOKEN` (no App ID/Secret required).
+    pub async fn refresh_long_lived_token_with_stored_token() -> Result<(String, Option<u64>)> {
         static REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         let _guard = REFRESH_LOCK
             .get_or_init(|| tokio::sync::Mutex::new(()))
             .lock()
             .await;
 
-        let current = self.access_token().await?;
-        let resp_http = self
-            .http
+        let current = SecretStore::get_async(SecretKey::ThreadsAccessToken)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: "Missing THREADS_ACCESS_TOKEN. Run `kanalcast auth threads` first.".into(),
+            })?;
+        let http = api_client();
+        let resp_http = http
             .get("https://graph.threads.net/refresh_access_token")
             .query(&refresh_token_params(&current))
             .send()
@@ -242,6 +303,11 @@ impl ThreadsClient {
         Ok((refreshed, expires_in))
     }
 
+    /// Extends an unexpired Threads long-lived token (must be >= 24h old) by another 60 days.
+    pub async fn refresh_long_lived_token(&self) -> Result<(String, Option<u64>)> {
+        Self::refresh_long_lived_token_with_stored_token().await
+    }
+
     async fn access_token(&self) -> Result<String> {
         SecretStore::get_async(SecretKey::ThreadsAccessToken)
             .await
@@ -258,12 +324,13 @@ impl ThreadsClient {
         public_video_url: Option<&str>,
         opts: &ThreadsOptions,
     ) -> Result<PublishOutcome> {
-        if self.user_id.is_empty() {
+        let trimmed_uid = self.user_id.trim();
+        if trimmed_uid.is_empty() {
             return Err(KanalCastError::Config(
                 "THREADS_USER_ID is not configured.".into(),
             ));
         }
-        let user_id = validate_numeric_id(&self.user_id, "THREADS_USER_ID")?;
+        let user_id = validate_numeric_id(trimmed_uid, "THREADS_USER_ID")?;
         let token = self.access_token().await?;
         let trimmed_text: String = opts.text.trim().chars().take(500).collect();
 
@@ -570,10 +637,11 @@ impl ThreadsClient {
     }
 
     pub async fn sync_analytics(&self, limit: usize) -> Result<Vec<VideoMetricSnapshot>> {
-        if self.user_id.is_empty() {
+        let trimmed_uid = self.user_id.trim();
+        if trimmed_uid.is_empty() {
             return Ok(Vec::new());
         }
-        let user_id = validate_numeric_id(&self.user_id, "THREADS_USER_ID")?;
+        let user_id = validate_numeric_id(trimmed_uid, "THREADS_USER_ID")?;
         let token = self.access_token().await?;
         let limit_str = limit.clamp(1, 25).to_string();
         let list_http = self

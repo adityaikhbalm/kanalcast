@@ -27,6 +27,8 @@ pub async fn cmd_status(cfg: &AppConfig) -> Result<ExitCode> {
     for st in statuses {
         let badge = if st.configured && st.has_token {
             "READY"
+        } else if st.has_token {
+            "NEEDS ID"
         } else if st.configured {
             "NEEDS AUTH"
         } else {
@@ -57,6 +59,33 @@ pub async fn cmd_set_secret(key: String, value: Option<String>, stdin: bool) -> 
     let is_empty = secret_val.is_empty();
     SecretStore::set_async(sk, secret_val.as_str().to_string()).await?;
     drop(secret_val);
+    if matches!(
+        sk,
+        SecretKey::YoutubeRefreshToken
+            | SecretKey::MetaAccessToken
+            | SecretKey::ThreadsAccessToken
+            | SecretKey::TiktokRefreshToken
+    ) {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = AppConfig::update(|c| match sk {
+                SecretKey::YoutubeRefreshToken => {
+                    c.youtube_token_expires_at = None;
+                    c.youtube_token_mode.clear();
+                }
+                SecretKey::MetaAccessToken => {
+                    c.meta_token_expires_at = None;
+                }
+                SecretKey::ThreadsAccessToken => {
+                    c.threads_token_expires_at = None;
+                }
+                SecretKey::TiktokRefreshToken => {
+                    c.tiktok_token_expires_at = None;
+                }
+                _ => {}
+            });
+        })
+        .await;
+    }
     if is_empty {
         println!(
             "Cleared secret '{}' from OS/user credential store.",

@@ -29,6 +29,8 @@
     trendIdeaTitle: string;
     trendIdeaIsShort: boolean;
     trendIdeaSeq: number;
+    onConsumeExternalSlot?: (seq: number) => void;
+    onConsumeTrendIdea?: (seq: number) => void;
     onJobCreated: () => Promise<void>;
     onRefreshStatus?: () => Promise<void>;
     onIdleStateChange?: (canUnmount: boolean) => void;
@@ -45,6 +47,8 @@
     trendIdeaTitle,
     trendIdeaIsShort,
     trendIdeaSeq,
+    onConsumeExternalSlot,
+    onConsumeTrendIdea,
     onJobCreated,
     onRefreshStatus,
     onIdleStateChange,
@@ -107,6 +111,7 @@
     if (suggestedScheduleSeq > lastAppliedSlotSeq && suggestedScheduleLocal) {
       lastAppliedSlotSeq = suggestedScheduleSeq;
       studio.applyExternalSlot(suggestedScheduleLocal);
+      onConsumeExternalSlot?.(suggestedScheduleSeq);
     }
   });
 
@@ -114,6 +119,7 @@
     if (trendIdeaSeq > lastAppliedTrendSeq && trendIdeaTitle.trim()) {
       lastAppliedTrendSeq = trendIdeaSeq;
       studio.applyExternalTrendIdea(trendIdeaTitle.trim(), trendIdeaIsShort);
+      onConsumeTrendIdea?.(trendIdeaSeq);
     }
   });
 
@@ -159,7 +165,7 @@
   }
 
   function handleStudioKeydown(e: KeyboardEvent) {
-    if (!isActive || !studio.project) return;
+    if (!isActive || !studio.project || e.defaultPrevented) return;
     if (typeof document !== 'undefined' && document.querySelector('[aria-modal="true"]') !== null) {
       return;
     }
@@ -173,6 +179,9 @@
     ) {
       return;
     }
+    const isInteractiveEl = Boolean(
+      target?.closest('button, a, summary, video, [role="button"], [role="tab"]'),
+    );
 
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) {
@@ -190,6 +199,7 @@
     const maxDur = studio.project.probe?.duration_sec ?? 60;
     const lower = e.key.toLowerCase();
     if (e.code === 'Space') {
+      if (isInteractiveEl) return;
       e.preventDefault();
       if (studio.previewStageMode === 'clip') {
         verticalPreviewRef?.togglePlay();
@@ -207,9 +217,11 @@
       e.preventDefault();
       videoPreviewRef?.seekBy(5);
     } else if (e.key === 'ArrowLeft') {
+      if (isInteractiveEl) return;
       e.preventDefault();
       videoPreviewRef?.seekBy(-1);
     } else if (e.key === 'ArrowRight') {
+      if (isInteractiveEl) return;
       e.preventDefault();
       videoPreviewRef?.seekBy(1);
     } else if (lower === 'i') {

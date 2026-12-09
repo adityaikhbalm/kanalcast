@@ -115,7 +115,7 @@
           type="button"
           class="btn btn-sm"
           onclick={() => studio.addCurrentRangeToMontage()}
-          disabled={studio.clips.clipEnd <= studio.clips.clipStart + 0.5 || Boolean(studio.busyMessage)}
+          disabled={!studio.project || studio.clips.clipEnd <= studio.clips.clipStart + 0.5 || Boolean(studio.busyMessage)}
         >
           {i18n.t.studio.montageAddFromRangeBtn}
         </button>
@@ -179,7 +179,7 @@
           type="button"
           class="btn btn-sm"
           onclick={() => studio.addCurrentRangeToMontage()}
-          disabled={studio.clips.clipEnd <= studio.clips.clipStart + 0.5 || Boolean(studio.busyMessage)}
+          disabled={!studio.project || studio.clips.clipEnd <= studio.clips.clipStart + 0.5 || Boolean(studio.busyMessage)}
         >
           {i18n.t.studio.montageAddFromRangeBtn}
         </button>

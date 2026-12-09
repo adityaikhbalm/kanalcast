@@ -20,11 +20,13 @@
     savedSecretHints: Record<string, string>;
     savingSecretKey: string | null;
     discoveringMetaIds: boolean;
+    discoveringThreadsId: boolean;
     onInlineSecretChange: (key: string, value: string) => void;
     onSaveSecret: (key: string, value: string) => Promise<boolean> | void;
     onFlushAccountSecrets: (keys: string[]) => Promise<void>;
     onSyncRedirectUri: (uri: string) => void;
     onDiscoverMetaIds: () => Promise<void> | void;
+    onDiscoverThreadsId: () => Promise<void> | void;
     onRefresh: () => Promise<void>;
     onToast: (toast: { kind: 'ok' | 'err'; text: string } | null) => void;
   }
@@ -37,11 +39,13 @@
     savedSecretHints,
     savingSecretKey,
     discoveringMetaIds,
+    discoveringThreadsId,
     onInlineSecretChange,
     onSaveSecret,
     onFlushAccountSecrets,
     onSyncRedirectUri,
     onDiscoverMetaIds,
+    onDiscoverThreadsId,
     onRefresh,
     onToast,
   }: Props = $props();
@@ -157,6 +161,7 @@
       await onFlushAccountSecrets(credKeys);
       manualSession = await api.oauthStartManual(provider, redir);
       onSyncRedirectUri(redir);
+      await onRefresh();
       manualCodeInput = '';
     } catch (e) {
       onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` });
@@ -196,7 +201,17 @@
       await onRefresh();
       onToast({ kind: 'ok', text: res.message });
     } catch (e) {
-      onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${String(e)}` });
+      const errText = String(e);
+      const isLocalInputMismatch =
+        errText.includes('CSRF state mismatch') ||
+        errText.includes('missing OAuth state') ||
+        errText.includes('missing OAuth code');
+      if (!isLocalInputMismatch) {
+        // Backend already consumed the one-time Step 1 session before token exchange failed.
+        manualSession = null;
+        manualCodeInput = '';
+      }
+      onToast({ kind: 'err', text: `${i18n.t.settings.oauthFailPrefix} ${errText}` });
     } finally {
       manualBusy = false;
     }
@@ -248,12 +263,65 @@
     return keys.filter((k) => savedSecretSet.has(k)).length;
   }
 
+  function hasPlatformClientCreds(platform: string): boolean {
+    if (platform === 'youtube') {
+      return isSecretSaved('YOUTUBE_CLIENT_ID') && isSecretSaved('YOUTUBE_CLIENT_SECRET');
+    }
+    if (platform === 'instagram' || platform === 'facebook') {
+      return isSecretSaved('META_APP_ID') && isSecretSaved('META_APP_SECRET');
+    }
+    if (platform === 'threads') {
+      return isSecretSaved('THREADS_APP_ID') && isSecretSaved('THREADS_APP_SECRET');
+    }
+    if (platform === 'tiktok') {
+      return isSecretSaved('TIKTOK_CLIENT_KEY') && isSecretSaved('TIKTOK_CLIENT_SECRET');
+    }
+    return false;
+  }
+
+  function platformStatusBadge(c: {
+    platform: string;
+    configured: boolean;
+    has_token: boolean;
+  }): { text: string; cls: string } {
+    if (c.configured && c.has_token) {
+      return { text: i18n.t.settings.statusReady, cls: 'tag-emerald' };
+    }
+    const hasClient = hasPlatformClientCreds(c.platform);
+    if (c.has_token && !c.configured) {
+      return {
+        text: hasClient ? i18n.t.settings.statusNeedsId : i18n.t.settings.statusNeedsAppCreds,
+        cls: 'tag-amber',
+      };
+    }
+    if (c.configured || hasClient) {
+      return { text: i18n.t.settings.statusNeedsAuth, cls: 'tag-amber' };
+    }
+    return { text: i18n.t.settings.statusUnconfigured, cls: 'tag-neutral' };
+  }
+
   function tokenLifecycleBadge(
     c: { has_token: boolean; expires_at?: string | null; token_lifecycle?: string | null },
   ): { text: string; cls: string } | null {
     if (!c.has_token) return null;
     if (c.token_lifecycle === 'production') {
       return { text: i18n.t.settings.tokenProduction, cls: 'tag-accent' };
+    }
+    if (c.token_lifecycle === 'testing_7d') {
+      if (c.expires_at) {
+        const ms = Date.parse(c.expires_at) - Date.now();
+        if (!Number.isNaN(ms)) {
+          const days = Math.ceil(ms / 86_400_000);
+          if (days <= 0) {
+            return { text: i18n.t.settings.tokenExpired, cls: 'tag-danger' };
+          }
+          return {
+            text: `${i18n.t.settings.tokenTesting7d} · ~${days} ${i18n.t.settings.tokenDaysLeftUnit}`,
+            cls: 'tag-amber',
+          };
+        }
+      }
+      return { text: i18n.t.settings.tokenTesting7d, cls: 'tag-amber' };
     }
     if (c.expires_at) {
       const ms = Date.parse(c.expires_at) - Date.now();
@@ -285,24 +353,11 @@
       {#each socialCredentials as c}
         {@const meta = i18n.localizeServiceMeta(c)}
         {@const lifecycle = tokenLifecycleBadge(c)}
+        {@const statusBadge = platformStatusBadge(c)}
         <article class="cred-box">
           <div class="cred-top">
             <strong class="cred-name">{i18n.platformName(c.platform)}</strong>
-            <span
-              class="tag {c.configured && c.has_token
-                ? 'tag-emerald'
-                : c.configured || c.has_token
-                  ? 'tag-amber'
-                  : 'tag-neutral'}"
-            >
-              {c.configured && c.has_token
-                ? i18n.t.settings.statusReady
-                : c.has_token && !c.configured
-                  ? i18n.t.settings.statusNeedsId
-                  : c.configured
-                    ? i18n.t.settings.statusNeedsAuth
-                    : i18n.t.settings.statusUnconfigured}
-            </span>
+            <span class="tag {statusBadge.cls}">{statusBadge.text}</span>
           </div>
           <div class="cred-mode">{meta.mode}</div>
           <div class="cred-det mono">{meta.details}</div>
@@ -310,6 +365,21 @@
             <div class="cred-foot">
               {#if lifecycle}
                 <span class="tag {lifecycle.cls} mono">{lifecycle.text}</span>
+              {/if}
+              {#if c.platform === 'threads' && c.has_token && !draft?.threads_user_id?.trim()}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  onclick={() => void onDiscoverThreadsId()}
+                  disabled={discoveringThreadsId}
+                >
+                  <Icon name="refresh" size={12} />
+                  <span>
+                    {discoveringThreadsId
+                      ? i18n.t.settings.metaDetectingIdsBtn
+                      : i18n.t.settings.threadsDetectIdBtn}
+                  </span>
+                </button>
               {/if}
               {#if c.platform === 'threads' && c.has_token}
                 <button
@@ -528,6 +598,28 @@
         </div>
       {/if}
 
+      {#if hasPlatformToken('threads') && !draft?.threads_user_id?.trim()}
+        <div class="meta-missing-id-box" role="status">
+          <div class="meta-missing-id-text">
+            <strong>{i18n.t.settings.threadsMissingIdTitle}</strong>
+            <span>{i18n.t.settings.threadsMissingIdDesc}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm"
+            disabled={discoveringThreadsId}
+            onclick={() => void onDiscoverThreadsId()}
+          >
+            <Icon name="refresh" size={13} />
+            <span>
+              {discoveringThreadsId
+                ? i18n.t.settings.metaDetectingIdsBtn
+                : i18n.t.settings.threadsDetectIdBtn}
+            </span>
+          </button>
+        </div>
+      {/if}
+
       {#if manualSession}
         <div class="manual-step2">
           <div class="manual-step2-head">
@@ -541,7 +633,15 @@
             <button
               type="button"
               class="btn btn-sm btn-ghost"
-              onclick={() => manualSession && void openExternalUrl(manualSession.auth_url)}
+              onclick={() => {
+                if (!manualSession) return;
+                void openExternalUrl(manualSession.auth_url).catch((e) =>
+                  onToast({
+                    kind: 'err',
+                    text: `${i18n.t.settings.openUrlFailPrefix} ${String(e)}`,
+                  }),
+                );
+              }}
             >
               <Icon name="external" size={12} />
               <span>{i18n.t.settings.oauthReopenBrowser}</span>

@@ -4,8 +4,8 @@ mod r2_sync;
 
 pub use analytics_sync::{sync_all_analytics, sync_all_analytics_with_options};
 pub use policy::{
-    classify_publish_error, recover_stuck_publishing_jobs, sanitize_release_url, validate_job_id,
-    validate_r2_media_key,
+    classify_publish_error, recover_stuck_publishing_jobs, recover_stuck_publishing_jobs_before,
+    sanitize_release_url, validate_job_id, validate_r2_media_key,
 };
 pub use r2_sync::{merge_job_lists, sync_queue_with_r2};
 
@@ -196,9 +196,10 @@ pub async fn schedule_job(
 
     // Reconcile & push full active queue to R2 if configured so GitHub Actions cron picks it up safely.
     if let Err(err) = sync_queue_with_r2_unlocked(db, cfg, &[]).await {
-        // Avoid leaking orphaned media in R2 if queue push failed.
+        // Roll back staged R2 media and the local SQLite row so a failed queue push never leaves
+        // an orphaned `ScheduledQueue` job that poisons idempotency or publishes silently later.
         cleanup_r2_if_any(cfg, &mut job).await;
-        let _ = db.upsert_job(&job);
+        let _ = db.delete_job(&job.id);
         return Err(err);
     }
 
@@ -390,7 +391,7 @@ pub async fn run_due_queue_with_options(
 
     if mutated {
         if remote_r2_queue {
-            let r2 = R2Client::from_config_with_options(cfg, require_encryption)?;
+            let r2 = R2Client::from_config_with_options_async(cfg, require_encryption).await?;
             let mut pushed = if remote_etag.is_some() {
                 r2.push_queue_if_match(&jobs, remote_etag.as_deref()).await?
             } else {
@@ -463,6 +464,8 @@ pub async fn reschedule_job(
         ));
     }
 
+    let original_job = job.clone();
+
     // Clear embedded native schedule timestamps so when `run_due_queue` executes this
     // `ScheduledQueue` job at `now >= new_scheduled_for`, YouTube/Facebook publish cleanly instead
     // of rejecting a past `publishAt`/`scheduled_publish_time`.
@@ -473,15 +476,17 @@ pub async fn reschedule_job(
     }
 
     // If a previously failed job cleaned up its R2 object, re-stage from local media when R2 is configured.
+    let mut staged_new_r2 = false;
     if job.r2_object_key.is_none() && payload_needs_video(&job.payload) {
         if let Some(ref local) = job.local_video_path {
             let local_path = Path::new(local);
             if local_video_ready(local_path).unwrap_or(false) {
-                if let Ok(r2) = R2Client::from_config(cfg) {
+                if let Ok(r2) = R2Client::from_config_async(cfg).await {
                     validate_job_id(&job.id)?;
                     let key = format!("_media/{}.mp4", job.id);
                     r2.upload_media_file(local_path, &key).await?;
                     job.r2_object_key = Some(key);
+                    staged_new_r2 = true;
                 }
             }
         }
@@ -494,7 +499,13 @@ pub async fn reschedule_job(
     job.error_category = None;
     job.updated_at = Utc::now();
     db.upsert_job(&job)?;
-    sync_queue_with_r2_unlocked(db, cfg, &[]).await?;
+    if let Err(err) = sync_queue_with_r2_unlocked(db, cfg, &[]).await {
+        if staged_new_r2 {
+            cleanup_r2_if_any(cfg, &mut job).await;
+        }
+        let _ = db.upsert_job(&original_job);
+        return Err(err);
+    }
     Ok(job)
 }
 
@@ -638,7 +649,8 @@ pub async fn delete_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<
         .lock()
         .await;
 
-    if let Some(mut job) = db.get_job(job_id)? {
+    let mut existing = db.get_job(job_id)?;
+    if let Some(ref job) = existing {
         if job.status == JobStatus::Publishing {
             return Err(KanalCastError::Validation(
                 "Cannot delete a job while it is actively publishing.".into(),
@@ -649,10 +661,14 @@ pub async fn delete_job(db: &Database, cfg: &AppConfig, job_id: &str) -> Result<
                 "Resolve or cancel this Needs Review job before deleting it so duplicate-post protection is preserved.".into(),
             ));
         }
-        cleanup_r2_if_any(cfg, &mut job).await;
+    }
+    // Push the deletion tombstone to R2 before deleting locally so a transient R2 error cannot
+    // cause the next sync to resurrect a deleted job.
+    sync_queue_with_r2_unlocked(db, cfg, &[job_id]).await?;
+    if let Some(ref mut job) = existing {
+        cleanup_r2_if_any(cfg, job).await;
     }
     db.delete_job(job_id)?;
-    sync_queue_with_r2_unlocked(db, cfg, &[job_id]).await?;
     Ok(())
 }
 
