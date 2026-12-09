@@ -45,7 +45,7 @@ import type {
   WhisperStatus,
 } from './types';
 
-export const APP_VERSION = '0.4.0';
+export const APP_VERSION = '0.4.1';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -323,7 +323,8 @@ export const api = {
     invoke<VisionStatus>('delete_vision_model_cmd', { modelId }),
   readLocalSrtIfExists: (rootDir: string, videoPath?: string | null) =>
     invoke<LocalSrtLookup | null>('read_local_srt_if_exists_cmd', { rootDir, videoPath }),
-  lintTitle: (title: string) => invoke<TitleScore>('lint_title_cmd', { title }),
+  lintTitle: (title: string, language?: string | null) =>
+    invoke<TitleScore>('lint_title_cmd', { title, language: language ?? null }),
   writeSrt: (outputPath: string, srtContent: string) =>
     invoke<string>('write_srt_file_cmd', { outputPath, srtContent }),
   renderClip: (

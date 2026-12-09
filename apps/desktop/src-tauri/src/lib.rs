@@ -5,7 +5,7 @@ mod security;
 mod state;
 mod webview_perf;
 
-use kanalcast_core::application::{CoreServices, LocalCorePorts};
+use kanalcast_core::services::CoreServices;
 use kanalcast_core::config::{db_path, AppConfig};
 use kanalcast_core::db::Database;
 use state::{
@@ -53,7 +53,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
             let db = Arc::new(Database::open(&db_path()?)?);
-            let services = Arc::new(CoreServices::new(LocalCorePorts::new(Arc::clone(&db))));
+            let services = Arc::new(CoreServices::new(Arc::clone(&db)));
             app.manage(DbState(Arc::clone(&db)));
             app.manage(ServicesState(services));
 

@@ -9,6 +9,14 @@ use std::collections::HashMap;
 const WEEKDAYS_ID: [&str; 7] = [
     "Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu",
 ];
+const WEEKDAYS_EN: [&str; 7] = [
+    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+];
+
+fn weekday_name(idx: usize, en: bool) -> &'static str {
+    let table = if en { &WEEKDAYS_EN } else { &WEEKDAYS_ID };
+    table.get(idx).copied().unwrap_or(if en { "Monday" } else { "Senin" })
+}
 
 /// Builds a unified cross-platform Algorithm & Content Intelligence report from local SQLite
 /// metric snapshots. Strictly uses real synced data with zero fabricated benchmarks or priors.
@@ -85,6 +93,26 @@ pub fn build_algorithm_report_with_realtime(
     ig_online_updated_at: Option<DateTime<Utc>>,
     yt_trending_pulse: Option<&YoutubeTrendingPulse>,
 ) -> AlgorithmReport {
+    build_algorithm_report_localized(
+        snapshots,
+        timezone,
+        ig_online_followers_pacific,
+        ig_online_updated_at,
+        yt_trending_pulse,
+        "id",
+    )
+}
+
+/// Extended localized report builder (`ui_language`: `"en"` or `"id"`).
+pub fn build_algorithm_report_localized(
+    snapshots: &[VideoMetricSnapshot],
+    timezone: &str,
+    ig_online_followers_pacific: Option<Vec<u64>>,
+    ig_online_updated_at: Option<DateTime<Utc>>,
+    yt_trending_pulse: Option<&YoutubeTrendingPulse>,
+    ui_language: &str,
+) -> AlgorithmReport {
+    let en = ui_language.eq_ignore_ascii_case("en");
     let tz: Tz = timezone.parse().unwrap_or(chrono_tz::Asia::Jakarta);
     let ig_ref_ts = ig_online_updated_at.unwrap_or_else(Utc::now);
     let ig_online_local = ig_online_followers_pacific
@@ -103,7 +131,11 @@ pub fn build_algorithm_report_with_realtime(
 
         let total_views: u64 = posts.iter().map(|p| p.views).sum();
         let total_watch_hours: f64 =
-            posts.iter().map(|p| p.watch_time_minutes).sum::<f64>() / 60.0;
+            posts
+                .iter()
+                .map(|p| if p.watch_time_minutes.is_finite() { p.watch_time_minutes } else { 0.0 })
+                .sum::<f64>()
+                / 60.0;
 
         let avg_engagement_rate =
             avg_view_ratio_pct(&posts, |p| p.likes + p.comments + p.shares + p.saves);
@@ -112,7 +144,7 @@ pub fn build_algorithm_report_with_realtime(
             let valid: Vec<f64> = posts
                 .iter()
                 .map(|p| p.avg_view_percentage)
-                .filter(|v| *v > 0.0)
+                .filter(|v| v.is_finite() && *v > 0.0)
                 .collect();
             if valid.is_empty() {
                 0.0
@@ -136,6 +168,7 @@ pub fn build_algorithm_report_with_realtime(
                 &posts,
                 avg_engagement_rate,
                 avg_view_percentage,
+                en,
                 &mut diagnostics,
             );
             health_accumulator.push(platform_score);
@@ -147,8 +180,16 @@ pub fn build_algorithm_report_with_realtime(
             severity: "info".into(),
             platform: None,
             metric: "Cold Start Mode".into(),
-            summary: "Belum ada data analitik tersinkronisasi dari 5 platform.".into(),
-            action: "Hubungkan API YouTube/Meta/Threads/TikTok di menu Pengaturan lalu klik 'Sync Analytics Sekarang' untuk menarik metrik asli akunmu.".into(),
+            summary: if en {
+                "No synced analytics data from the 5 platforms yet.".into()
+            } else {
+                "Belum ada data analitik tersinkronisasi dari 5 platform.".into()
+            },
+            action: if en {
+                "Connect YouTube/Meta/Threads/TikTok APIs in Settings and click 'Sync Analytics Now' to pull real channel metrics.".into()
+            } else {
+                "Hubungkan API YouTube/Meta/Threads/TikTok di menu Pengaturan lalu klik 'Sync Analytics Sekarang' untuk menarik metrik asli akunmu.".into()
+            },
         });
     }
 
@@ -157,10 +198,10 @@ pub fn build_algorithm_report_with_realtime(
         platform_heatmaps,
         platform_heatmap_sources,
         best_slots,
-    } = compute_best_times(snapshots, tz, ig_online_local.as_deref());
+    } = compute_best_times(snapshots, tz, ig_online_local.as_deref(), en);
 
     let (industry_heatmaps, industry_heatmap_sources, industry_best_slots) =
-        build_industry_research_times();
+        build_industry_research_times_localized(en);
 
     let mut top_performing = snapshots.to_vec();
     top_performing.sort_by_key(|v| std::cmp::Reverse(v.views));
@@ -214,6 +255,7 @@ fn evaluate_platform_health(
     posts: &[&VideoMetricSnapshot],
     avg_eng: f64,
     avg_view_pct: f64,
+    en: bool,
     diagnostics: &mut Vec<DiagnosticFinding>,
 ) -> f64 {
     let mut score: f64 = 70.0;
@@ -226,8 +268,16 @@ fn evaluate_platform_health(
                     severity: "good".into(),
                     platform: Some(Platform::Youtube),
                     metric: format!("Avg View Percentage {avg_view_pct:.1}%"),
-                    summary: "Retensi YouTube melampaui ambang distribusi Browse/Suggested (>=45%).".into(),
-                    action: "Pertahankan pacing visual dan narasi; fokus uji variasi thumbnail dan judul untuk memperluas impresi.".into(),
+                    summary: if en {
+                        "YouTube retention exceeds the Browse/Suggested distribution threshold (>=45%).".into()
+                    } else {
+                        "Retensi YouTube melampaui ambang distribusi Browse/Suggested (>=45%).".into()
+                    },
+                    action: if en {
+                        "Keep your visual and narrative pacing; focus on testing thumbnail and title variations to expand impressions.".into()
+                    } else {
+                        "Pertahankan pacing visual dan narasi; fokus uji variasi thumbnail dan judul untuk memperluas impresi.".into()
+                    },
                 });
             } else if avg_view_pct > 0.0 && avg_view_pct < 35.0 {
                 score -= 16.0;
@@ -235,8 +285,16 @@ fn evaluate_platform_health(
                     severity: "warn".into(),
                     platform: Some(Platform::Youtube),
                     metric: format!("Avg View Percentage {avg_view_pct:.1}%"),
-                    summary: "Retensi rata-rata di bawah 35% menghambat rekomendasi algoritma Browse.".into(),
-                    action: "Periksa kurva drop-off di 30 detik pertama; potong intro yang bertele-tele dan langsung tampilkan inti topik di 5 detik awal.".into(),
+                    summary: if en {
+                        "Average retention below 35% limits Browse algorithm recommendations.".into()
+                    } else {
+                        "Retensi rata-rata di bawah 35% menghambat rekomendasi algoritma Browse.".into()
+                    },
+                    action: if en {
+                        "Inspect the first 30s drop-off curve; trim slow intros and deliver the core topic within the first 5 seconds.".into()
+                    } else {
+                        "Periksa kurva drop-off di 30 detik pertama; potong intro yang bertele-tele dan langsung tampilkan inti topik di 5 detik awal.".into()
+                    },
                 });
             }
 
@@ -251,12 +309,27 @@ fn evaluate_platform_health(
                         diagnostics.push(DiagnosticFinding {
                             severity: "warn".into(),
                             platform: Some(Platform::Youtube),
-                            metric: format!("Intro Drop-Off ({:.0}% tersisa)", early.watch_pct),
-                            summary: format!(
-                                "Video '{}' kehilangan >38% penonton di 10% durasi awal.",
-                                p.title
-                            ),
-                            action: "Cocokkan kalimat pembuka 10 detik pertama secara langsung dengan janji judul dan thumbnail.".into(),
+                            metric: if en {
+                                format!("Intro Drop-Off ({:.0}% remaining)", early.watch_pct)
+                            } else {
+                                format!("Intro Drop-Off ({:.0}% tersisa)", early.watch_pct)
+                            },
+                            summary: if en {
+                                format!(
+                                    "Video '{}' loses >38% of viewers in the first 10% of runtime.",
+                                    p.title
+                                )
+                            } else {
+                                format!(
+                                    "Video '{}' kehilangan >38% penonton di 10% durasi awal.",
+                                    p.title
+                                )
+                            },
+                            action: if en {
+                                "Align the opening 10 seconds directly with the promise made by your title and thumbnail.".into()
+                            } else {
+                                "Cocokkan kalimat pembuka 10 detik pertama secara langsung dengan janji judul dan thumbnail.".into()
+                            },
                         });
                         break;
                     }
@@ -282,8 +355,16 @@ fn evaluate_platform_health(
                         severity: "tip".into(),
                         platform: Some(Platform::Youtube),
                         metric: format!("Search {avg_search:.0}% vs Browse {avg_browse:.0}%"),
-                        summary: "Trafik masih didominasi pencarian (evergreen), potensi rekomendasi Browse/Suggested belum terbuka maksimal.".into(),
-                        action: "Buat judul yang memicu rasa ingin tahu lebih luas dan gunakan thumbnail dengan 1 subjek kontras.".into(),
+                        summary: if en {
+                            "Traffic is still search-heavy (evergreen); Browse/Suggested recommendation reach is underutilized.".into()
+                        } else {
+                            "Trafik masih didominasi pencarian (evergreen), potensi rekomendasi Browse/Suggested belum terbuka maksimal.".into()
+                        },
+                        action: if en {
+                            "Craft broader curiosity-driven titles and pair them with a single high-contrast thumbnail focal subject.".into()
+                        } else {
+                            "Buat judul yang memicu rasa ingin tahu lebih luas dan gunakan thumbnail dengan 1 subjek kontras.".into()
+                        },
                     });
                 }
             }
@@ -296,8 +377,16 @@ fn evaluate_platform_health(
                     severity: "good".into(),
                     platform: Some(Platform::Instagram),
                     metric: format!("Save+Share Rate {save_share_rate:.2}%"),
-                    summary: "Sinyal distribusi Reels (Saves & DM Shares) sangat kuat.".into(),
-                    action: "Pertahankan format visual padat 30-45 detik dengan poin utama yang mudah disimpan.".into(),
+                    summary: if en {
+                        "Strong Reels distribution signals (Saves & DM Shares).".into()
+                    } else {
+                        "Sinyal distribusi Reels (Saves & DM Shares) sangat kuat.".into()
+                    },
+                    action: if en {
+                        "Keep tight 30-45s visual pacing with a clear, save-worthy takeaway.".into()
+                    } else {
+                        "Pertahankan format visual padat 30-45 detik dengan poin utama yang mudah disimpan.".into()
+                    },
                 });
             } else {
                 score -= 6.0;
@@ -305,8 +394,16 @@ fn evaluate_platform_health(
                     severity: "tip".into(),
                     platform: Some(Platform::Instagram),
                     metric: format!("Save+Share Rate {save_share_rate:.2}%"),
-                    summary: "Algoritma Reels memprioritaskan Shares & Saves dibanding sekadar Likes.".into(),
-                    action: "Akhiri klip Reels dengan ringkasan 1 kalimat yang layak disimpan atau dikirim ke teman.".into(),
+                    summary: if en {
+                        "Reels ranking prioritizes Shares & Saves over passive Likes.".into()
+                    } else {
+                        "Algoritma Reels memprioritaskan Shares & Saves dibanding sekadar Likes.".into()
+                    },
+                    action: if en {
+                        "End each Reel with a crisp 1-sentence takeaway worth saving or sending to a friend.".into()
+                    } else {
+                        "Akhiri klip Reels dengan ringkasan 1 kalimat yang layak disimpan atau dikirim ke teman.".into()
+                    },
                 });
             }
         }
@@ -319,8 +416,16 @@ fn evaluate_platform_health(
                     severity: "warn".into(),
                     platform: Some(Platform::Tiktok),
                     metric: format!("Engagement Rate {avg_eng:.2}%"),
-                    summary: "Interaksi TikTok masih rendah (<3%).".into(),
-                    action: "Pastikan 2 detik pertama langsung menampilkan visual paling kontras dan teks hook jelas di zona aman atas.".into(),
+                    summary: if en {
+                        "TikTok engagement is currently low (<3%).".into()
+                    } else {
+                        "Interaksi TikTok masih rendah (<3%).".into()
+                    },
+                    action: if en {
+                        "Open the first 2 seconds with your highest-contrast frame and a clear hook banner inside the top safe zone.".into()
+                    } else {
+                        "Pastikan 2 detik pertama langsung menampilkan visual paling kontras dan teks hook jelas di zona aman atas.".into()
+                    },
                 });
             }
         }
@@ -331,8 +436,16 @@ fn evaluate_platform_health(
                     severity: "good".into(),
                     platform: Some(Platform::Facebook),
                     metric: format!("Facebook Engagement {avg_eng:.2}%"),
-                    summary: "Interaksi Facebook Video/Reels melampaui ambang distribusi Page (>=4%).".into(),
-                    action: "Pertahankan pancingan diskusi di akhir video dan balas komentar awal untuk menjaga momentum Page.".into(),
+                    summary: if en {
+                        "Facebook Video/Reels engagement exceeds the Page distribution threshold (>=4%).".into()
+                    } else {
+                        "Interaksi Facebook Video/Reels melampaui ambang distribusi Page (>=4%).".into()
+                    },
+                    action: if en {
+                        "Keep your end-of-video discussion prompt and reply to early comments to sustain Page momentum.".into()
+                    } else {
+                        "Pertahankan pancingan diskusi di akhir video dan balas komentar awal untuk menjaga momentum Page.".into()
+                    },
                 });
             } else if avg_eng > 0.0 && avg_eng < 1.5 {
                 score -= 5.0;
@@ -340,8 +453,16 @@ fn evaluate_platform_health(
                     severity: "tip".into(),
                     platform: Some(Platform::Facebook),
                     metric: format!("Facebook Engagement {avg_eng:.2}%"),
-                    summary: "Interaksi Page Facebook masih rendah (<1.5%).".into(),
-                    action: "Gunakan hook 3 detik pertama lebih tegas dan tambahkan pertanyaan diskusi pada komentar pertama.".into(),
+                    summary: if en {
+                        "Facebook Page interaction is currently low (<1.5%).".into()
+                    } else {
+                        "Interaksi Page Facebook masih rendah (<1.5%).".into()
+                    },
+                    action: if en {
+                        "Use a punchier 3-second opening hook and pin a discussion question in the first comment.".into()
+                    } else {
+                        "Gunakan hook 3 detik pertama lebih tegas dan tambahkan pertanyaan diskusi pada komentar pertama.".into()
+                    },
                 });
             }
         }
@@ -353,8 +474,16 @@ fn evaluate_platform_health(
                     severity: "good".into(),
                     platform: Some(Platform::Threads),
                     metric: format!("Reply+Repost Rate {convo_rate:.2}%"),
-                    summary: "Sinyal percakapan Threads (Replies, Reposts, Quotes) kuat dan mendorong distribusi feed.".into(),
-                    action: "Pertahankan pola 1 temuan ringkas dan 1 pertanyaan terbuka untuk memicu diskusi organik.".into(),
+                    summary: if en {
+                        "Strong Threads conversation signals (Replies, Reposts, Quotes) driving feed reach.".into()
+                    } else {
+                        "Sinyal percakapan Threads (Replies, Reposts, Quotes) kuat dan mendorong distribusi feed.".into()
+                    },
+                    action: if en {
+                        "Keep pairing 1 concise insight with 1 open-ended question to spark organic replies.".into()
+                    } else {
+                        "Pertahankan pola 1 temuan ringkas dan 1 pertanyaan terbuka untuk memicu diskusi organik.".into()
+                    },
                 });
             } else {
                 score -= 5.0;
@@ -362,8 +491,16 @@ fn evaluate_platform_health(
                     severity: "tip".into(),
                     platform: Some(Platform::Threads),
                     metric: format!("Reply+Repost Rate {convo_rate:.2}%"),
-                    summary: "Distribusi Threads sangat bergantung pada balasan (replies) di 1 jam pertama.".into(),
-                    action: "Tutup post dengan pertanyaan spesifik dan balas 3-5 komentar pertama secara aktif.".into(),
+                    summary: if en {
+                        "Threads reach depends heavily on replies within the first hour.".into()
+                    } else {
+                        "Distribusi Threads sangat bergantung pada balasan (replies) di 1 jam pertama.".into()
+                    },
+                    action: if en {
+                        "Close posts with a specific question and actively reply to the first 3-5 comments.".into()
+                    } else {
+                        "Tutup post dengan pertanyaan spesifik dan balas 3-5 komentar pertama secara aktif.".into()
+                    },
                 });
             }
         }
@@ -392,6 +529,7 @@ fn compute_best_times(
     snapshots: &[VideoMetricSnapshot],
     tz: Tz,
     ig_online_local: Option<&[u64]>,
+    en: bool,
 ) -> BestTimesResult {
     let mut platform_heatmaps: HashMap<String, HeatmapMatrix> = HashMap::new();
     let mut platform_heatmap_sources: HashMap<String, String> = HashMap::new();
@@ -421,8 +559,13 @@ fn compute_best_times(
         } else {
             0.0
         };
+        let safe_view_pct = if snap.avg_view_percentage.is_finite() {
+            snap.avg_view_percentage.clamp(0.0, 200.0)
+        } else {
+            0.0
+        };
         let quality = ((snap.views as f64 / plat_max_views) * 0.65
-            + (snap.avg_view_percentage / 100.0) * 0.25
+            + (safe_view_pct / 100.0) * 0.25
             + eng.min(1.0) * 0.10)
             .clamp(0.15, 1.0);
 
@@ -529,7 +672,7 @@ fn compute_best_times(
                 candidates.push(BestTimeSlot {
                     platform,
                     weekday: *wd,
-                    weekday_label: WEEKDAYS_ID[*wd as usize].to_string(),
+                    weekday_label: weekday_name(*wd as usize, en).to_string(),
                     hour_local: *hr,
                     score: (*sum / *cnt as f64) * 100.0,
                     source: format!("empirical ({cnt} posts)"),
@@ -550,7 +693,7 @@ fn compute_best_times(
                     candidates.push(BestTimeSlot {
                         platform,
                         weekday: today_wd,
-                        weekday_label: WEEKDAYS_ID[today_wd as usize].to_string(),
+                        weekday_label: weekday_name(today_wd as usize, en).to_string(),
                         hour_local: hr,
                         score: score.clamp(10.0, 100.0),
                         source: "Instagram online_followers (realtime)".into(),
@@ -602,6 +745,7 @@ fn pick_top_spaced_slots(
     matrix: &HeatmapMatrix,
     source: &str,
     limit: usize,
+    en: bool,
 ) -> Vec<BestTimeSlot> {
     let mut all: Vec<(u8, u8, f64)> = Vec::with_capacity(7 * 24);
     for (d, row) in matrix.iter().enumerate() {
@@ -631,7 +775,7 @@ fn pick_top_spaced_slots(
         picked.push(BestTimeSlot {
             platform,
             weekday: wd,
-            weekday_label: WEEKDAYS_ID[wd as usize].to_string(),
+            weekday_label: weekday_name(wd as usize, en).to_string(),
             hour_local: hr,
             score: score.clamp(10.0, 100.0),
             source: source.to_string(),
@@ -647,6 +791,16 @@ fn pick_top_spaced_slots(
 /// 2025-2026 cross-platform studies (Buffer, Sprout Social & Hootsuite).
 /// These datasets describe audience local-time behavior and are explicitly separated from own-account telemetry.
 pub fn build_industry_research_times() -> (
+    HashMap<String, HeatmapMatrix>,
+    HashMap<String, String>,
+    Vec<BestTimeSlot>,
+) {
+    build_industry_research_times_localized(false)
+}
+
+fn build_industry_research_times_localized(
+    en: bool,
+) -> (
     HashMap<String, HeatmapMatrix>,
     HashMap<String, String>,
     Vec<BestTimeSlot>,
@@ -721,7 +875,7 @@ pub fn build_industry_research_times() -> (
                 combined[d][h] += mat[d][h] / 5.0;
             }
         }
-        slots.extend(pick_top_spaced_slots(platform, &mat, src, 2));
+        slots.extend(pick_top_spaced_slots(platform, &mat, src, 2, en));
         heatmaps.insert(platform.as_str().to_string(), mat);
         sources.insert(platform.as_str().to_string(), src.to_string());
     }
@@ -815,5 +969,37 @@ mod tests {
         assert!(rep.best_slots.is_empty());
         assert!(rep.youtube_trending_updated_at.is_some());
         assert!(rep.industry_heatmaps.contains_key("youtube"));
+    }
+
+    #[test]
+    fn nan_view_percentage_never_corrupts_heatmap_and_english_localization_works() {
+        let snap = VideoMetricSnapshot {
+            id: "yt_nan".into(),
+            platform: Platform::Youtube,
+            remote_post_id: "vid1".into(),
+            title: "Test".into(),
+            published_at: Utc.with_ymd_and_hms(2026, 11, 29, 12, 0, 0).unwrap(),
+            captured_at: Utc::now(),
+            views: 1000,
+            likes: 50,
+            comments: 5,
+            shares: 2,
+            saves: 0,
+            reach: 1000,
+            watch_time_minutes: f64::NAN,
+            avg_view_duration_sec: 10.0,
+            avg_view_percentage: f64::NAN,
+            duration_sec: 60.0,
+            subs_gained: 1,
+            traffic_sources: HashMap::new(),
+            retention_curve: Vec::new(),
+        };
+        let rep = build_algorithm_report_localized(&[snap], "Asia/Jakarta", None, None, None, "en");
+        assert!(rep.heatmap_wib.iter().flatten().all(|v| v.is_finite()));
+        assert!(rep.best_slots.iter().all(|s| s.score.is_finite()));
+        assert!(rep.industry_best_slots.iter().all(|s| WEEKDAYS_EN.contains(&s.weekday_label.as_str())));
+
+        let empty_en = build_algorithm_report_localized(&[], "Asia/Jakarta", None, None, None, "en");
+        assert!(empty_en.diagnostics[0].summary.contains("No synced analytics"));
     }
 }

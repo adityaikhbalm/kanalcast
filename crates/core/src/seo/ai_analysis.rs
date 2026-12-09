@@ -1,5 +1,5 @@
 use super::llm::{call_configured_llm, extract_json_object};
-use super::montage::{
+use super::utterances::{
     build_utterances_from_transcript, complete_utterance_boundaries, parse_utterance_id_val,
     refine_segment_with_pauses, snap_sec_range_to_utterances, TranscriptUtterance,
 };
@@ -1147,35 +1147,43 @@ pub async fn enhance_seo_with_llm(
     }
     if let Some(c) = parsed["instagram_caption"].as_str() {
         let clean = sanitize(c);
-        out.instagram_caption = if clean.chars().count() > 2200 {
-            truncate_on_word_boundary(&clean, 2200)
-        } else {
-            clean
-        };
+        if !clean.is_empty() {
+            out.instagram_caption = if clean.chars().count() > 2200 {
+                truncate_on_word_boundary(&clean, 2200)
+            } else {
+                clean
+            };
+        }
     }
     if let Some(c) = parsed["tiktok_caption"].as_str() {
         let clean = sanitize(c);
-        out.tiktok_caption = if clean.chars().count() > 2000 {
-            truncate_on_word_boundary(&clean, 2000)
-        } else {
-            clean
-        };
+        if !clean.is_empty() {
+            out.tiktok_caption = if clean.chars().count() > 2000 {
+                truncate_on_word_boundary(&clean, 2000)
+            } else {
+                clean
+            };
+        }
     }
     if let Some(c) = parsed["facebook_caption"].as_str() {
         let clean = sanitize(c);
-        out.facebook_caption = if clean.chars().count() > 5000 {
-            truncate_on_word_boundary(&clean, 5000)
-        } else {
-            clean
-        };
+        if !clean.is_empty() {
+            out.facebook_caption = if clean.chars().count() > 5000 {
+                truncate_on_word_boundary(&clean, 5000)
+            } else {
+                clean
+            };
+        }
     }
     if let Some(c) = parsed["threads_post"].as_str() {
         let clean = sanitize(c);
-        out.threads_post = if clean.chars().count() > 495 {
-            truncate_on_word_boundary(&clean, 495)
-        } else {
-            clean
-        };
+        if !clean.is_empty() {
+            out.threads_post = if clean.chars().count() > 495 {
+                truncate_on_word_boundary(&clean, 495)
+            } else {
+                clean
+            };
+        }
     }
 
     Ok(out)

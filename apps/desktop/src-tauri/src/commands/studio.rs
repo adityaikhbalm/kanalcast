@@ -5,7 +5,7 @@ use crate::security::{
 };
 use crate::state::{AutoQcCancelState, DbState, RenderCancelState, ServicesState};
 use kanalcast_core::config::{atomic_write_file, AppConfig};
-use kanalcast_core::domain::{Draft, RenderRequest};
+use kanalcast_core::validation::validate_render_preset;
 use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
 use kanalcast_core::models::{
     AudioPeak, AutoQcReport, ClipPreset, ClipResult, Platform, ProjectImport, RenderProgressEvent,
@@ -51,11 +51,9 @@ pub async fn capture_thumbnail_cmd(
 pub async fn delete_project_cmd(
     app: tauri::AppHandle,
     db_state: tauri::State<'_, DbState>,
-    services: tauri::State<'_, ServicesState>,
     project_id: String,
 ) -> Result<(), String> {
     let db = db_state.0.clone();
-    let svc = services.0.clone();
     let pid = project_id.clone();
     let paths_to_revoke = tokio::task::spawn_blocking(move || {
         let mut paths = Vec::new();
@@ -70,7 +68,7 @@ pub async fn delete_project_cmd(
         if let Ok(Some(ws_json)) = db.get_studio_workspace(&pid) {
             paths.extend(extract_workspace_media_paths_from_json(&ws_json));
         }
-        svc.delete_project(&pid).map_err(map_err)?;
+        db.delete_project(&pid).map_err(map_err)?;
         Ok::<Vec<String>, String>(paths)
     })
     .await
@@ -331,7 +329,7 @@ pub async fn render_vertical_clip_cmd(
     let out_p = PathBuf::from(output_path.trim());
     let srt_clean = srt_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
-    let (validated, out_p, srt_clean) = tokio::task::spawn_blocking(move || {
+    let (validated_in, validated_preset, out_p, srt_clean) = tokio::task::spawn_blocking(move || {
         reject_unsafe_ipc_path(&in_p, "input media", true)?;
         if is_inside_data_dir(&in_p) {
             return Err("Refusing to read input media inside KanalCast config directory.".into());
@@ -369,10 +367,9 @@ pub async fn render_vertical_clip_cmd(
         }
         validate_allowed_extension(&out_p, &["mp4", "mov", "mkv"], "video output")?;
 
-        let validated = RenderRequest::<Draft>::from_clip_preset(in_p, preset)
-            .and_then(RenderRequest::validate)
-            .map_err(map_err)?;
-        Ok::<_, String>((validated, out_p, srt_clean))
+        let (validated_in, validated_preset) =
+            validate_render_preset(in_p, preset).map_err(map_err)?;
+        Ok::<_, String>((validated_in, validated_preset, out_p, srt_clean))
     })
     .await
     .map_err(map_err)??;
@@ -386,7 +383,7 @@ pub async fn render_vertical_clip_cmd(
     let cancel_flag_run = Arc::clone(&cancel_flag);
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
-        let (validated_in, mut effective_preset) = validated.into_preset_and_path();
+        let mut effective_preset = validated_preset;
         if effective_preset.vision_subject_mode.is_none() {
             effective_preset.vision_subject_mode = Some(cfg.vision_subject_mode.clone());
         }

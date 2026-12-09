@@ -1,6 +1,7 @@
-use kanalcast_core::config::data_dir;
 use kanalcast_core::http::sanitize_error_text;
-use kanalcast_core::path_safety::{is_unc_or_device_path, reject_unsafe_local_path};
+use kanalcast_core::path_safety::{
+    is_inside_data_dir as core_is_inside_data_dir, is_unc_or_device_path, reject_unsafe_local_path,
+};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -9,50 +10,12 @@ pub fn map_err<E: std::fmt::Display>(e: E) -> String {
     sanitize_error_text(&e.to_string(), 600)
 }
 
-pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
-    let anchored: PathBuf = if path.is_relative() {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
-    let mut existing: Option<PathBuf> = None;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor: &Path = anchored.as_path();
-    loop {
-        if cursor.exists() {
-            if let Ok(canon) = std::fs::canonicalize(cursor) {
-                existing = Some(canon);
-                break;
-            }
-        }
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        cursor = parent;
-    }
-    let mut out = existing.unwrap_or(anchored);
-    for part in tail.into_iter().rev() {
-        out.push(part);
-    }
-    #[cfg(windows)]
-    {
-        let raw = out.to_string_lossy();
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        PathBuf::from(stripped.to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        out
-    }
+pub fn is_inside_data_dir(path: &Path) -> bool {
+    core_is_inside_data_dir(path)
+}
+
+fn is_canonical_inside_data_dir(canon: &Path) -> bool {
+    core_is_inside_data_dir(canon)
 }
 
 fn normalize_canonical_for_compare(canon: &Path) -> PathBuf {
@@ -66,29 +29,6 @@ fn normalize_canonical_for_compare(canon: &Path) -> PathBuf {
     {
         canon.to_path_buf()
     }
-}
-
-fn cached_normalized_data_dir() -> Option<&'static Path> {
-    static DATA_DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DATA_DIR_CACHE
-        .get_or_init(|| data_dir().ok().map(|d| normalize_path_for_compare(&d)))
-        .as_deref()
-}
-
-pub fn is_inside_data_dir(path: &Path) -> bool {
-    let Some(norm_dir) = cached_normalized_data_dir() else {
-        // Fail closed if KanalCast config directory cannot be resolved.
-        return true;
-    };
-    let norm_target = normalize_path_for_compare(path);
-    norm_target.starts_with(norm_dir)
-}
-
-fn is_canonical_inside_data_dir(canon: &Path) -> bool {
-    let Some(norm_dir) = cached_normalized_data_dir() else {
-        return true;
-    };
-    normalize_canonical_for_compare(canon).starts_with(norm_dir)
 }
 
 pub fn reject_unsafe_ipc_path(path: &Path, label: &str, reject_symlink: bool) -> Result<(), String> {

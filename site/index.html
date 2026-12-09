@@ -60,6 +60,12 @@
       nav { display: flex; gap: 16px; flex-wrap: wrap; font-size: 14px; }
       a { color: var(--accent); text-decoration: none; }
       a:hover { text-decoration: underline; }
+      a:focus-visible,
+      button:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+        border-radius: 4px;
+      }
       .hero { padding: 36px 0 28px; }
       h1 {
         margin: 0 0 12px;
@@ -115,10 +121,10 @@
     <div class="wrap">
       <header>
         <div class="brand">Kanal<span>Cast</span></div>
-        <nav>
+        <nav aria-label="Primary">
           <a href="./privacy.html">Privacy Policy</a>
           <a href="./terms.html">Terms of Service</a>
-          <a href="https://github.com/adityaikhbalm/kanalcast">GitHub</a>
+          <a href="https://github.com/adityaikhbalm/kanalcast" rel="noopener noreferrer">GitHub</a>
         </nav>
       </header>
 
@@ -131,10 +137,18 @@
             TikTok, paired with an FFmpeg 9:16 clipper, SEO chapter tooling, and retention analytics.
           </p>
           <div class="cta-row">
-            <a class="btn btn-primary" href="https://github.com/adityaikhbalm/kanalcast/releases">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/adityaikhbalm/kanalcast/releases"
+              rel="noopener noreferrer"
+            >
               Download Latest Release
             </a>
-            <a class="btn" href="https://github.com/adityaikhbalm/kanalcast/blob/main/docs/API_SETUP.md">
+            <a
+              class="btn"
+              href="https://github.com/adityaikhbalm/kanalcast/blob/main/docs/API_SETUP.md"
+              rel="noopener noreferrer"
+            >
               API Setup Guide
             </a>
           </div>
@@ -156,10 +170,12 @@
             </p>
           </article>
           <article class="card">
-            <h2>FFmpeg 9:16 &amp; Analytics</h2>
+            <h2>FFmpeg 9:16, Vision &amp; Analytics</h2>
             <p>
-              Safe-zone vertical framing (Pad Blur, Pad Solid, Crop), -14 LUFS audio normalization, auto
-              00:00 chapters, .srt subtitles, retention curves, and local WIB best-time heatmaps.
+              Safe-zone vertical framing (Pad Blur, Pad Solid, Crop, Split-Top Face, Split-Top
+              Screen), Highlight Montage v2, local ONNX AI Vision subject tracking, -14 LUFS audio
+              normalization, auto 00:00 chapters, .srt/.ass subtitles, retention curves, and
+              configurable local-timezone best-time heatmaps.
             </p>
           </article>
         </section>

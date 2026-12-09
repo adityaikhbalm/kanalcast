@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 fn intro_pad_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"INTRO_HEAD_PAD_F\s*=\s*(\d+)").unwrap())
+    RE.get_or_init(|| Regex::new(r"INTRO_HEAD_PAD_F\s*=\s*(\d+)").expect("valid static intro_pad regex"))
 }
 
 fn transition_re() -> &'static Regex {
@@ -20,27 +20,29 @@ fn transition_re() -> &'static Regex {
         Regex::new(
             r#""(\d+_\d+)"\s*:\s*\{[^}]*"tail_pad_f"\s*:\s*(\d+)[^}]*"hold_dark_f"\s*:\s*(\d+)[^}]*"head_pad_f"\s*:\s*(\d+)"#,
         )
-        .unwrap()
+        .expect("valid static transition regex")
     })
 }
 
 fn part_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)^part\s+\d+\s*[-–:]\s*").unwrap())
+    RE.get_or_init(|| Regex::new(r"(?i)^part\s+\d+\s*[-–:]\s*").expect("valid static part_prefix regex"))
 }
 
 fn explainer_parens_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\s*\(3D Explainer\)").unwrap())
+    RE.get_or_init(|| Regex::new(r"\s*\(3D Explainer\)").expect("valid static explainer_parens regex"))
 }
 
 /// Imports either a structured episode project (such as Raea `parts_manifest.json` + `content/` +
 /// `out_final/*MASTER.mp4`) or any generic folder/video file into a unified `ProjectImport`.
 pub fn import_project(path: &Path, cfg: &AppConfig) -> Result<ProjectImport> {
+    crate::path_safety::reject_unsafe_local_path(path, "project import", true)
+        .map_err(KanalCastError::Validation)?;
     if !path.exists() {
         return Err(KanalCastError::Validation(format!(
             "Path does not exist: {}",
-            path.display()
+            crate::http::redact_local_paths(&path.display().to_string())
         )));
     }
 
@@ -343,7 +345,7 @@ fn parse_manifest_chapters(
             .map(|arr| {
                 arr.iter()
                     .map(|s| s["frames"].as_u64().unwrap_or(0))
-                    .sum()
+                    .fold(0u64, u64::saturating_add)
             })
             .unwrap_or(0);
 
@@ -366,9 +368,12 @@ fn parse_manifest_chapters(
         let start_sec = if idx == 0 {
             0.0
         } else {
-            (cursor_f + head_pad) as f64 / fps
+            cursor_f.saturating_add(head_pad) as f64 / fps
         };
-        let end_f = cursor_f + head_pad + live_frames + tail_pad;
+        let end_f = cursor_f
+            .saturating_add(head_pad)
+            .saturating_add(live_frames)
+            .saturating_add(tail_pad);
         let end_sec = end_f as f64 / fps;
 
         let raw_title = part["title"]
@@ -385,7 +390,7 @@ fn parse_manifest_chapters(
             narration_excerpt: None,
         });
 
-        cursor_f = end_f + hold_dark;
+        cursor_f = end_f.saturating_add(hold_dark);
     }
 
     Ok(chapters)

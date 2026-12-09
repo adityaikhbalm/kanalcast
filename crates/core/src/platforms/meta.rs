@@ -1,8 +1,9 @@
 use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
-    api_client, error_snippet, extract_safe_json_error, format_reqwest_error, upload_client,
-    validate_https_url_hosts, validate_numeric_id, validate_public_https_url,
+    api_client, error_snippet, extract_safe_json_error, format_reqwest_error,
+    format_retry_after_suffix, read_response_json_capped, read_response_text_capped,
+    upload_client, validate_https_url_hosts, validate_numeric_id, validate_public_https_url,
 };
 use crate::models::{
     FacebookOptions, InstagramOptions, Platform, PublishOutcome, VideoMetricSnapshot,
@@ -12,6 +13,8 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
+
+const MAX_META_JSON_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MetaDiscoveryResult {
@@ -69,10 +72,33 @@ impl MetaClient {
         })
     }
 
+    pub async fn from_config_async(cfg: &AppConfig) -> Result<Self> {
+        let app_id = SecretStore::get_async(SecretKey::MetaAppId)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "meta".into(),
+                message: "Missing META_APP_ID secret.".into(),
+            })?;
+        let app_secret = SecretStore::get_async(SecretKey::MetaAppSecret)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "meta".into(),
+                message: "Missing META_APP_SECRET secret.".into(),
+            })?;
+        Ok(Self {
+            http: api_client(),
+            upload_http: upload_client(),
+            app_id,
+            app_secret,
+            page_id: cfg.meta_page_id.clone(),
+            ig_user_id: cfg.meta_ig_user_id.clone(),
+        })
+    }
+
     pub fn build_auth_url(&self, redirect_uri: &str, state: &str) -> String {
         let mut url =
             url::Url::parse(&format!("https://www.facebook.com/{META_GRAPH_VERSION}/dialog/oauth"))
-                .unwrap();
+                .expect("valid static Meta OAuth URL");
         url.query_pairs_mut()
             .append_pair("client_id", &self.app_id)
             .append_pair("redirect_uri", redirect_uri)
@@ -89,7 +115,7 @@ impl MetaClient {
     ) -> Result<(String, Option<u64>)> {
         // Use POST form bodies instead of GET query params so client_secret, code, and tokens
         // never appear in URL query strings (RFC 6749 / RFC 6750).
-        let short_resp: serde_json::Value = self
+        let short_http = self
             .http
             .post(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/oauth/access_token"
@@ -101,9 +127,23 @@ impl MetaClient {
                 ("code", code),
             ])
             .send()
-            .await?
-            .json()
             .await?;
+        let (short_status, short_headers, short_text, short_resp) =
+            read_response_json_capped(short_http, 2 * 1024 * 1024, "meta").await?;
+        if !short_status.is_success() {
+            let detail = if short_resp.is_object() {
+                extract_safe_json_error(&short_resp)
+            } else {
+                error_snippet(&short_text, 280)
+            };
+            return Err(KanalCastError::Auth {
+                platform: "meta".into(),
+                message: format!(
+                    "Meta code exchange failed ({short_status}){}: {detail}",
+                    format_retry_after_suffix(&short_headers)
+                ),
+            });
+        }
 
         let short_token = short_resp["access_token"]
             .as_str()
@@ -115,7 +155,7 @@ impl MetaClient {
                 ),
             })?;
 
-        let long_resp: serde_json::Value = self
+        let long_http = self
             .http
             .post(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/oauth/access_token"
@@ -127,9 +167,23 @@ impl MetaClient {
                 ("fb_exchange_token", short_token),
             ])
             .send()
-            .await?
-            .json()
             .await?;
+        let (long_status, long_headers, long_text, long_resp) =
+            read_response_json_capped(long_http, 2 * 1024 * 1024, "meta").await?;
+        if !long_status.is_success() {
+            let detail = if long_resp.is_object() {
+                extract_safe_json_error(&long_resp)
+            } else {
+                error_snippet(&long_text, 280)
+            };
+            return Err(KanalCastError::Auth {
+                platform: "meta".into(),
+                message: format!(
+                    "Meta long-lived token exchange failed ({long_status}){}: {detail}",
+                    format_retry_after_suffix(&long_headers)
+                ),
+            });
+        }
 
         let token = long_resp["access_token"]
             .as_str()
@@ -166,13 +220,12 @@ impl MetaClient {
             .send()
             .await
         {
-            Ok(r) => match r.json().await {
-                Ok(v) => v,
+            Ok(r) => match read_response_json_capped(r, MAX_META_JSON_BYTES, "meta").await {
+                Ok((_, _, _, v)) => v,
                 Err(e) => {
                     return MetaDiscoveryResult {
                         diagnostic: Some(format!(
-                            "Failed to parse Meta /me/accounts response: {}",
-                            format_reqwest_error(&e)
+                            "Failed to parse Meta /me/accounts response: {e}"
                         )),
                         ..Default::default()
                     };
@@ -189,69 +242,7 @@ impl MetaClient {
             }
         };
 
-        if resp["error"].is_object() {
-            return MetaDiscoveryResult {
-                diagnostic: Some(format!(
-                    "Meta Graph API /me/accounts error: {}",
-                    extract_safe_json_error(&resp)
-                )),
-                ..Default::default()
-            };
-        }
-
-        let Some(arr) = resp["data"].as_array() else {
-            return MetaDiscoveryResult {
-                diagnostic: Some(
-                    "Meta /me/accounts returned no page list. Check Facebook Login permissions."
-                        .into(),
-                ),
-                ..Default::default()
-            };
-        };
-
-        let mut out = MetaDiscoveryResult {
-            pages_found: arr.len(),
-            ..Default::default()
-        };
-
-        for item in arr {
-            let pid = item["id"].as_str().map(String::from);
-            let pname = item["name"].as_str().map(String::from);
-            let ig_obj = if item["instagram_business_account"]["id"].is_string() {
-                &item["instagram_business_account"]
-            } else {
-                &item["connected_instagram_account"]
-            };
-            let iid = ig_obj["id"].as_str().map(String::from);
-            let iuser = ig_obj["username"].as_str().map(String::from);
-
-            if out.page_id.is_none() {
-                out.page_id = pid.clone();
-                out.page_name = pname.clone();
-            }
-            if iid.is_some() {
-                out.page_id = pid.or(out.page_id);
-                out.page_name = pname.or(out.page_name);
-                out.ig_user_id = iid;
-                out.ig_username = iuser;
-                break;
-            }
-        }
-
-        if out.pages_found == 0 {
-            out.diagnostic = Some(
-                "Meta returned 0 Facebook Pages for this token. Ensure: (1) you have a Facebook Page, (2) you selected/checked that Page in the Facebook Login consent screen, and (3) your Instagram account is switched to Professional (Creator/Business) and linked to that Page."
-                    .into(),
-            );
-        } else if out.ig_user_id.is_none() {
-            out.diagnostic = Some(format!(
-                "Found Facebook Page '{}' (ID {}), but no linked Instagram Business/Creator account was returned. Link your Professional Instagram account to this Facebook Page in Meta Accounts Center, then re-detect.",
-                out.page_name.as_deref().unwrap_or("Page"),
-                out.page_id.as_deref().unwrap_or("")
-            ));
-        }
-
-        out
+        parse_meta_discovery_json(&resp)
     }
 
     /// Best-effort lookup of the user's Facebook Page ID and linked Instagram Business Account ID
@@ -264,20 +255,17 @@ impl MetaClient {
         (d.page_id, d.ig_user_id)
     }
 
-    fn access_token(&self) -> Result<String> {
-        SecretStore::get(SecretKey::MetaAccessToken).ok_or_else(|| KanalCastError::Auth {
-            platform: "meta".into(),
-            message: "Missing META_ACCESS_TOKEN. Run `kanalcast auth meta` first.".into(),
-        })
+    async fn access_token(&self) -> Result<String> {
+        SecretStore::get_async(SecretKey::MetaAccessToken)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "meta".into(),
+                message: "Missing META_ACCESS_TOKEN. Run `kanalcast auth meta` first.".into(),
+            })
     }
 
     /// Resolves Page Access Token from the stored User/System Access Token.
     async fn resolve_page_token(&self, user_token: &str) -> Result<String> {
-        if self.page_id.is_empty() {
-            return Err(KanalCastError::Config(
-                "META_PAGE_ID is not configured.".into(),
-            ));
-        }
         if self.page_id.trim().is_empty() {
             return Err(KanalCastError::Config(
                 "META_PAGE_ID is not configured. Open Settings -> Accounts and auto-detect or enter your Facebook Page ID.".into(),
@@ -293,14 +281,14 @@ impl MetaClient {
             .query(&[("fields", "access_token")])
             .send()
             .await?;
-        let status = http_resp.status();
-        let text = http_resp.text().await?;
-        let resp: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let (status, headers, text, resp) =
+            read_response_json_capped(http_resp, MAX_META_JSON_BYTES, "facebook").await?;
         if !status.is_success() || resp["error"].is_object() {
             return Err(KanalCastError::PlatformApi {
                 platform: "facebook".into(),
                 message: format!(
-                    "Failed to resolve Facebook Page token ({status}): {}",
+                    "Failed to resolve Facebook Page token ({status}){}: {}",
+                    format_retry_after_suffix(&headers),
                     error_snippet(&text, 400)
                 ),
             });
@@ -353,7 +341,9 @@ impl MetaClient {
         match c_resp {
             Ok(r) if r.status().is_success() => {}
             Ok(r) => {
-                let txt = r.text().await.unwrap_or_default();
+                let txt = read_response_text_capped(r, 512 * 1024, "facebook")
+                    .await
+                    .unwrap_or_default();
                 notes.push(format!(
                     "FB first comment skipped: {}",
                     error_snippet(&txt, 160)
@@ -374,13 +364,13 @@ impl MetaClient {
         source: MediaSource<'_>,
         opts: &InstagramOptions,
     ) -> Result<PublishOutcome> {
-        if self.ig_user_id.is_empty() {
+        if self.ig_user_id.trim().is_empty() {
             return Err(KanalCastError::Config(
                 "META_IG_USER_ID is not configured.".into(),
             ));
         }
         let ig_user_id = validate_numeric_id(&self.ig_user_id, "META_IG_USER_ID")?;
-        let token = self.access_token()?;
+        let token = self.access_token().await?;
 
         // Step 1: Create REELS container (resumable binary upload or HTTPS video_url)
         let mut params = vec![
@@ -397,7 +387,8 @@ impl MetaClient {
                 params.push(("upload_type".into(), "resumable".into()));
             }
             MediaSource::PublicUrl(url) => {
-                params.push(("video_url".into(), url.to_string()));
+                let clean_url = validate_public_https_url(url, "Instagram video_url")?;
+                params.push(("video_url".into(), clean_url.to_string()));
             }
         }
 
@@ -420,7 +411,7 @@ impl MetaClient {
             ));
         }
 
-        let create_resp: serde_json::Value = self
+        let create_http = self
             .http
             .post(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/{ig_user_id}/media"
@@ -428,9 +419,23 @@ impl MetaClient {
             .bearer_auth(&token)
             .form(&params)
             .send()
-            .await?
-            .json()
             .await?;
+        let (create_status, create_headers, create_text, create_resp) =
+            read_response_json_capped(create_http, MAX_META_JSON_BYTES, "instagram").await?;
+        if !create_status.is_success() {
+            let detail = if create_resp.is_object() {
+                extract_safe_json_error(&create_resp)
+            } else {
+                error_snippet(&create_text, 280)
+            };
+            return Err(KanalCastError::PlatformApi {
+                platform: "instagram".into(),
+                message: format!(
+                    "Failed to create IG container ({create_status}){}: {detail}",
+                    format_retry_after_suffix(&create_headers)
+                ),
+            });
+        }
 
         let creation_id_raw = create_resp["id"]
             .as_str()
@@ -475,10 +480,16 @@ impl MetaClient {
                 .await?;
             if !xfer.status().is_success() {
                 let st = xfer.status();
-                let text = xfer.text().await.unwrap_or_default();
+                let retry_suffix = format_retry_after_suffix(xfer.headers());
+                let text = read_response_text_capped(xfer, 512 * 1024, "instagram")
+                    .await
+                    .unwrap_or_default();
                 return Err(KanalCastError::PlatformApi {
                     platform: "instagram".into(),
-                    message: format!("IG direct rupload failed ({st}): {}", error_snippet(&text, 300)),
+                    message: format!(
+                        "IG direct rupload failed ({st}){retry_suffix}: {}",
+                        error_snippet(&text, 300)
+                    ),
                 });
             }
         }
@@ -496,10 +507,8 @@ impl MetaClient {
                 .query(&[("fields", "status_code,status")])
                 .send()
                 .await?;
-            let http_status = status_http.status();
-            let status_text = status_http.text().await?;
-            let status_resp: serde_json::Value =
-                serde_json::from_str(&status_text).unwrap_or_default();
+            let (http_status, status_headers, status_text, status_resp) =
+                read_response_json_capped(status_http, MAX_META_JSON_BYTES, "instagram").await?;
             if !http_status.is_success() || status_resp["error"].is_object() {
                 let detail = if status_resp.is_object() {
                     extract_safe_json_error(&status_resp)
@@ -508,7 +517,10 @@ impl MetaClient {
                 };
                 return Err(KanalCastError::PlatformApi {
                     platform: "instagram".into(),
-                    message: format!("IG container status check failed ({http_status}): {detail}"),
+                    message: format!(
+                        "IG container status check failed ({http_status}){}: {detail}",
+                        format_retry_after_suffix(&status_headers)
+                    ),
                 });
             }
 
@@ -542,7 +554,7 @@ impl MetaClient {
         }
 
         // Step 3: Publish container
-        let pub_resp: serde_json::Value = self
+        let pub_http = self
             .http
             .post(format!(
                 "https://graph.facebook.com/{META_GRAPH_VERSION}/{ig_user_id}/media_publish"
@@ -550,9 +562,23 @@ impl MetaClient {
             .bearer_auth(&token)
             .form(&[("creation_id", creation_id.as_str())])
             .send()
-            .await?
-            .json()
             .await?;
+        let (pub_status, pub_headers, pub_text, pub_resp) =
+            read_response_json_capped(pub_http, MAX_META_JSON_BYTES, "instagram").await?;
+        if !pub_status.is_success() {
+            let detail = if pub_resp.is_object() {
+                extract_safe_json_error(&pub_resp)
+            } else {
+                error_snippet(&pub_text, 280)
+            };
+            return Err(KanalCastError::PlatformApi {
+                platform: "instagram".into(),
+                message: format!(
+                    "IG media_publish failed ({pub_status}){}: {detail}",
+                    format_retry_after_suffix(&pub_headers)
+                ),
+            });
+        }
 
         let media_id_raw = pub_resp["id"]
             .as_str()
@@ -575,7 +601,12 @@ impl MetaClient {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+            Ok(resp) if resp.status().is_success() => {
+                read_response_json_capped(resp, 512 * 1024, "instagram")
+                    .await
+                    .map(|(_, _, _, v)| v)
+                    .unwrap_or_default()
+            }
             _ => serde_json::Value::Null,
         };
 
@@ -601,7 +632,9 @@ impl MetaClient {
                 match c_resp {
                     Ok(r) if r.status().is_success() => {}
                     Ok(r) => {
-                        let txt = r.text().await.unwrap_or_default();
+                        let txt = read_response_text_capped(r, 512 * 1024, "instagram")
+                            .await
+                            .unwrap_or_default();
                         notes.push(format!("IG first comment skipped: {}", error_snippet(&txt, 160)));
                     }
                     Err(e) => notes.push(format!("IG first comment skipped: {}", format_reqwest_error(&e))),
@@ -643,12 +676,12 @@ impl MetaClient {
             ));
         }
         let page_id = validate_numeric_id(&self.page_id, "META_PAGE_ID")?;
-        let user_token = self.access_token()?;
+        let user_token = self.access_token().await?;
         let page_token = self.resolve_page_token(&user_token).await?;
 
         if opts.as_reel {
             // Facebook Reels API (3-phase start -> transfer via binary or file_url -> finish)
-            let start: serde_json::Value = self
+            let start_http = self
                 .http
                 .post(format!(
                     "https://graph.facebook.com/{META_GRAPH_VERSION}/{page_id}/video_reels"
@@ -656,9 +689,23 @@ impl MetaClient {
                 .bearer_auth(&page_token)
                 .form(&[("upload_phase", "start")])
                 .send()
-                .await?
-                .json()
                 .await?;
+            let (start_st, start_headers, start_text, start) =
+                read_response_json_capped(start_http, MAX_META_JSON_BYTES, "facebook").await?;
+            if !start_st.is_success() {
+                let detail = if start.is_object() {
+                    extract_safe_json_error(&start)
+                } else {
+                    error_snippet(&start_text, 280)
+                };
+                return Err(KanalCastError::PlatformApi {
+                    platform: "facebook".into(),
+                    message: format!(
+                        "FB Reel start failed ({start_st}){}: {detail}",
+                        format_retry_after_suffix(&start_headers)
+                    ),
+                });
+            }
 
             let video_id_raw = start["video_id"]
                 .as_str()
@@ -699,19 +746,27 @@ impl MetaClient {
                         .await?
                 }
                 MediaSource::PublicUrl(url) => {
+                    let clean_url = validate_public_https_url(url, "Facebook Reel file_url")?;
                     self.upload_http
                         .post(&upload_url)
                         .header("Authorization", format!("OAuth {page_token}"))
-                        .header("file_url", url)
+                        .header("file_url", clean_url.as_str())
                         .send()
                         .await?
                 }
             };
             if !xfer.status().is_success() {
-                let text = xfer.text().await.unwrap_or_default();
+                let st = xfer.status();
+                let retry_suffix = format_retry_after_suffix(xfer.headers());
+                let text = read_response_text_capped(xfer, 512 * 1024, "facebook")
+                    .await
+                    .unwrap_or_default();
                 return Err(KanalCastError::PlatformApi {
                     platform: "facebook".into(),
-                    message: format!("FB Reel transfer failed: {}", error_snippet(&text, 300)),
+                    message: format!(
+                        "FB Reel transfer failed ({st}){retry_suffix}: {}",
+                        error_snippet(&text, 300)
+                    ),
                 });
             }
 
@@ -733,7 +788,7 @@ impl MetaClient {
                 false
             };
 
-            let fin: serde_json::Value = self
+            let fin_http = self
                 .http
                 .post(format!(
                     "https://graph.facebook.com/{META_GRAPH_VERSION}/{page_id}/video_reels"
@@ -741,14 +796,22 @@ impl MetaClient {
                 .bearer_auth(&page_token)
                 .form(&finish_params)
                 .send()
-                .await?
-                .json()
                 .await?;
+            let (fin_st, fin_headers, fin_text, fin) =
+                read_response_json_capped(fin_http, MAX_META_JSON_BYTES, "facebook").await?;
 
-            if fin["error"].is_object() {
+            if !fin_st.is_success() || fin["error"].is_object() {
+                let detail = if fin.is_object() {
+                    extract_safe_json_error(&fin)
+                } else {
+                    error_snippet(&fin_text, 280)
+                };
                 return Err(KanalCastError::PlatformApi {
                     platform: "facebook".into(),
-                    message: format!("FB Reel finish failed: {}", extract_safe_json_error(&fin)),
+                    message: format!(
+                        "FB Reel finish failed ({fin_st}){}: {detail}",
+                        format_retry_after_suffix(&fin_headers)
+                    ),
                 });
             }
 
@@ -806,7 +869,7 @@ impl MetaClient {
                     form = form.text("published", "true");
                     false
                 };
-                let json = self
+                let http_resp = self
                     .upload_http
                     .post(format!(
                         "https://graph-video.facebook.com/{META_GRAPH_VERSION}/{page_id}/videos"
@@ -814,14 +877,29 @@ impl MetaClient {
                     .bearer_auth(&page_token)
                     .multipart(form)
                     .send()
-                    .await?
-                    .json()
                     .await?;
+                let (st, headers, raw, json) =
+                    read_response_json_capped(http_resp, MAX_META_JSON_BYTES, "facebook").await?;
+                if !st.is_success() {
+                    let detail = if json.is_object() {
+                        extract_safe_json_error(&json)
+                    } else {
+                        error_snippet(&raw, 280)
+                    };
+                    return Err(KanalCastError::PlatformApi {
+                        platform: "facebook".into(),
+                        message: format!(
+                            "FB video publish failed ({st}){}: {detail}",
+                            format_retry_after_suffix(&headers)
+                        ),
+                    });
+                }
                 (json, native)
             }
             MediaSource::PublicUrl(url) => {
+                let clean_url = validate_public_https_url(url, "Facebook video file_url")?;
                 let mut body = serde_json::json!({
-                    "file_url": url,
+                    "file_url": clean_url.as_str(),
                     "title": opts.title,
                     "description": opts.description,
                 });
@@ -833,7 +911,7 @@ impl MetaClient {
                     body["published"] = serde_json::json!(true);
                     false
                 };
-                let json = self
+                let http_resp = self
                     .http
                     .post(format!(
                         "https://graph.facebook.com/{META_GRAPH_VERSION}/{page_id}/videos"
@@ -841,9 +919,23 @@ impl MetaClient {
                     .bearer_auth(&page_token)
                     .json(&body)
                     .send()
-                    .await?
-                    .json()
                     .await?;
+                let (st, headers, raw, json) =
+                    read_response_json_capped(http_resp, MAX_META_JSON_BYTES, "facebook").await?;
+                if !st.is_success() {
+                    let detail = if json.is_object() {
+                        extract_safe_json_error(&json)
+                    } else {
+                        error_snippet(&raw, 280)
+                    };
+                    return Err(KanalCastError::PlatformApi {
+                        platform: "facebook".into(),
+                        message: format!(
+                            "FB video publish failed ({st}){}: {detail}",
+                            format_retry_after_suffix(&headers)
+                        ),
+                    });
+                }
                 (json, native)
             }
         };
@@ -879,11 +971,11 @@ impl MetaClient {
     }
 
     pub async fn sync_instagram_analytics(&self, limit: usize) -> Result<Vec<VideoMetricSnapshot>> {
-        if self.ig_user_id.is_empty() {
+        if self.ig_user_id.trim().is_empty() {
             return Ok(Vec::new());
         }
         let ig_user_id = validate_numeric_id(&self.ig_user_id, "META_IG_USER_ID")?;
-        let token = self.access_token()?;
+        let token = self.access_token().await?;
         let list_http = self
             .http
             .get(format!(
@@ -896,14 +988,14 @@ impl MetaClient {
             ])
             .send()
             .await?;
-        let list_status = list_http.status();
-        let list_text = list_http.text().await?;
-        let list: serde_json::Value = serde_json::from_str(&list_text).unwrap_or_default();
+        let (list_status, list_headers, list_text, list) =
+            read_response_json_capped(list_http, MAX_META_JSON_BYTES, "instagram").await?;
         if !list_status.is_success() || list["error"].is_object() {
             return Err(KanalCastError::PlatformApi {
                 platform: "instagram".into(),
                 message: format!(
-                    "Instagram media list failed ({list_status}): {}",
+                    "Instagram media list failed ({list_status}){}: {}",
+                    format_retry_after_suffix(&list_headers),
                     error_snippet(&list_text, 400)
                 ),
             });
@@ -933,7 +1025,12 @@ impl MetaClient {
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+                Ok(resp) if resp.status().is_success() => {
+                    read_response_json_capped(resp, 1024 * 1024, "instagram")
+                        .await
+                        .map(|(_, _, _, v)| v)
+                        .unwrap_or_default()
+                }
                 _ => serde_json::Value::Null,
             };
 
@@ -954,31 +1051,17 @@ impl MetaClient {
                     .await
                 {
                     Ok(resp) if resp.status().is_success() => {
-                        resp.json().await.unwrap_or_default()
+                        read_response_json_capped(resp, 1024 * 1024, "instagram")
+                            .await
+                            .map(|(_, _, _, v)| v)
+                            .unwrap_or_default()
                     }
                     _ => serde_json::Value::Null,
                 };
             }
 
-            let mut views = 0u64;
-            let mut reach = 0u64;
-            let mut saves = 0u64;
-            let mut likes = 0u64;
-            let mut comments = 0u64;
-            let mut shares = 0u64;
-
-            for m in insights["data"].as_array().cloned().unwrap_or_default() {
-                let val = m["values"][0]["value"].as_u64().unwrap_or(0);
-                match m["name"].as_str().unwrap_or("") {
-                    "views" => views = val,
-                    "reach" => reach = val,
-                    "saved" => saves = val,
-                    "likes" => likes = val,
-                    "comments" => comments = val,
-                    "shares" => shares = val,
-                    _ => {}
-                }
-            }
+            let (views, reach, saves, likes, comments, shares) =
+                parse_instagram_insights_json(&insights);
 
             out.push(VideoMetricSnapshot {
                 id: format!("ig_{}_{}", id, Utc::now().format("%Y%m%d")),
@@ -1008,11 +1091,11 @@ impl MetaClient {
     /// Fetches realtime 24-hour active follower distribution from Instagram Graph API (`online_followers`).
     /// Requires an Instagram Business/Creator account with >= 100 followers; returns empty Vec when unavailable.
     pub async fn fetch_instagram_online_followers(&self) -> Result<Vec<u64>> {
-        if self.ig_user_id.is_empty() {
+        if self.ig_user_id.trim().is_empty() {
             return Ok(Vec::new());
         }
         let ig_user_id = validate_numeric_id(&self.ig_user_id, "META_IG_USER_ID")?;
-        let token = self.access_token()?;
+        let token = self.access_token().await?;
         let resp = self
             .http
             .get(format!(
@@ -1026,7 +1109,10 @@ impl MetaClient {
         if !resp.status().is_success() {
             return Ok(Vec::new());
         }
-        let json: serde_json::Value = resp.json().await.unwrap_or_default();
+        let json: serde_json::Value = read_response_json_capped(resp, 1024 * 1024, "instagram")
+            .await
+            .map(|(_, _, _, v)| v)
+            .unwrap_or_default();
         if json["error"].is_object() {
             return Ok(Vec::new());
         }
@@ -1061,16 +1147,11 @@ impl MetaClient {
     }
 
     pub async fn sync_facebook_analytics(&self, limit: usize) -> Result<Vec<VideoMetricSnapshot>> {
-        if self.page_id.is_empty() {
+        if self.page_id.trim().is_empty() {
             return Ok(Vec::new());
         }
-        if self.page_id.trim().is_empty() {
-            return Err(KanalCastError::Config(
-                "META_PAGE_ID is not configured. Open Settings -> Accounts and auto-detect or enter your Facebook Page ID.".into(),
-            ));
-        }
         let page_id = validate_numeric_id(&self.page_id, "META_PAGE_ID")?;
-        let user_token = self.access_token()?;
+        let user_token = self.access_token().await?;
         let page_token = self.resolve_page_token(&user_token).await?;
 
         let list_http = self
@@ -1085,14 +1166,14 @@ impl MetaClient {
             ])
             .send()
             .await?;
-        let list_status = list_http.status();
-        let list_text = list_http.text().await?;
-        let list: serde_json::Value = serde_json::from_str(&list_text).unwrap_or_default();
+        let (list_status, list_headers, list_text, list) =
+            read_response_json_capped(list_http, MAX_META_JSON_BYTES, "facebook").await?;
         if !list_status.is_success() || list["error"].is_object() {
             return Err(KanalCastError::PlatformApi {
                 platform: "facebook".into(),
                 message: format!(
-                    "Facebook video list failed ({list_status}): {}",
+                    "Facebook video list failed ({list_status}){}: {}",
+                    format_retry_after_suffix(&list_headers),
                     error_snippet(&list_text, 400)
                 ),
             });
@@ -1136,12 +1217,22 @@ impl MetaClient {
                 .send()
                 .await
             {
-                Ok(resp) if resp.status().is_success() => resp.json().await.unwrap_or_default(),
+                Ok(resp) if resp.status().is_success() => {
+                    read_response_json_capped(resp, 1024 * 1024, "facebook")
+                        .await
+                        .map(|(_, _, _, v)| v)
+                        .unwrap_or_default()
+                }
                 _ => serde_json::Value::Null,
             };
 
-            if insights["error"].is_object() || insights["data"].as_array().map(|a| a.is_empty()).unwrap_or(true) {
-                insights = self
+            if insights["error"].is_object()
+                || insights["data"]
+                    .as_array()
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true)
+            {
+                insights = match self
                     .http
                     .get(format!(
                         "https://graph.facebook.com/{META_GRAPH_VERSION}/{id}/video_insights"
@@ -1152,43 +1243,19 @@ impl MetaClient {
                         "fb_reels_total_plays,post_video_likes_by_reaction_type,post_video_social_actions",
                     )])
                     .send()
-                    .await?
-                    .json()
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        read_response_json_capped(resp, 1024 * 1024, "facebook")
+                            .await
+                            .map(|(_, _, _, v)| v)
+                            .unwrap_or_default()
+                    }
+                    _ => serde_json::Value::Null,
+                };
             }
 
-            let mut views = 0u64;
-            let mut likes = 0u64;
-            let mut comments = 0u64;
-            let mut shares = 0u64;
-            for m in insights["data"].as_array().cloned().unwrap_or_default() {
-                let v = &m["values"][0]["value"];
-                match m["name"].as_str().unwrap_or("") {
-                    "total_video_views" | "fb_reels_total_plays" => {
-                        views = views.max(v.as_u64().unwrap_or(0));
-                    }
-                    "total_video_reactions_by_type_total" | "post_video_likes_by_reaction_type" => {
-                        if let Some(obj) = v.as_object() {
-                            likes = obj.values().filter_map(|x| x.as_u64()).sum();
-                        }
-                    }
-                    "post_video_social_actions" => {
-                        if let Some(obj) = v.as_object() {
-                            for (k, val) in obj {
-                                let count = val.as_u64().unwrap_or(0);
-                                let kl = k.to_ascii_lowercase();
-                                if kl.contains("comment") {
-                                    comments += count;
-                                } else if kl.contains("share") {
-                                    shares += count;
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            let (views, likes, comments, shares) = parse_facebook_insights_json(&insights);
 
             out.push(VideoMetricSnapshot {
                 id: format!("fb_{}_{}", id, Utc::now().format("%Y%m%d")),
@@ -1213,5 +1280,196 @@ impl MetaClient {
             });
         }
         Ok(out)
+    }
+}
+
+fn parse_meta_discovery_json(resp: &serde_json::Value) -> MetaDiscoveryResult {
+    if resp["error"].is_object() {
+        return MetaDiscoveryResult {
+            diagnostic: Some(format!(
+                "Meta Graph API /me/accounts error: {}",
+                extract_safe_json_error(resp)
+            )),
+            ..Default::default()
+        };
+    }
+
+    let Some(arr) = resp["data"].as_array() else {
+        return MetaDiscoveryResult {
+            diagnostic: Some(
+                "Meta /me/accounts returned no page list. Check Facebook Login permissions.".into(),
+            ),
+            ..Default::default()
+        };
+    };
+
+    let mut out = MetaDiscoveryResult {
+        pages_found: arr.len(),
+        ..Default::default()
+    };
+
+    for item in arr {
+        let pid = item["id"].as_str().map(String::from);
+        let pname = item["name"].as_str().map(String::from);
+        let ig_obj = if item["instagram_business_account"]["id"].is_string() {
+            &item["instagram_business_account"]
+        } else {
+            &item["connected_instagram_account"]
+        };
+        let iid = ig_obj["id"].as_str().map(String::from);
+        let iuser = ig_obj["username"].as_str().map(String::from);
+
+        if out.page_id.is_none() {
+            out.page_id = pid.clone();
+            out.page_name = pname.clone();
+        }
+        if iid.is_some() {
+            out.page_id = pid.or(out.page_id);
+            out.page_name = pname.or(out.page_name);
+            out.ig_user_id = iid;
+            out.ig_username = iuser;
+            break;
+        }
+    }
+
+    if out.pages_found == 0 {
+        out.diagnostic = Some(
+            "Meta returned 0 Facebook Pages for this token. Ensure: (1) you have a Facebook Page, (2) you selected/checked that Page in the Facebook Login consent screen, and (3) your Instagram account is switched to Professional (Creator/Business) and linked to that Page."
+                .into(),
+        );
+    } else if out.ig_user_id.is_none() {
+        out.diagnostic = Some(format!(
+            "Found Facebook Page '{}' (ID {}), but no linked Instagram Business/Creator account was returned. Link your Professional Instagram account to this Facebook Page in Meta Accounts Center, then re-detect.",
+            out.page_name.as_deref().unwrap_or("Page"),
+            out.page_id.as_deref().unwrap_or("")
+        ));
+    }
+
+    out
+}
+
+fn parse_instagram_insights_json(insights: &serde_json::Value) -> (u64, u64, u64, u64, u64, u64) {
+    let mut views = 0u64;
+    let mut reach = 0u64;
+    let mut saves = 0u64;
+    let mut likes = 0u64;
+    let mut comments = 0u64;
+    let mut shares = 0u64;
+    for m in insights["data"].as_array().cloned().unwrap_or_default() {
+        let val = m["values"][0]["value"].as_u64().unwrap_or(0);
+        match m["name"].as_str().unwrap_or("") {
+            "views" => views = val,
+            "reach" => reach = val,
+            "saved" => saves = val,
+            "likes" => likes = val,
+            "comments" => comments = val,
+            "shares" => shares = val,
+            _ => {}
+        }
+    }
+    (views, reach, saves, likes, comments, shares)
+}
+
+fn parse_facebook_insights_json(insights: &serde_json::Value) -> (u64, u64, u64, u64) {
+    let mut views = 0u64;
+    let mut likes = 0u64;
+    let mut comments = 0u64;
+    let mut shares = 0u64;
+    for m in insights["data"].as_array().cloned().unwrap_or_default() {
+        let v = &m["values"][0]["value"];
+        match m["name"].as_str().unwrap_or("") {
+            "total_video_views" | "fb_reels_total_plays" => {
+                views = views.max(v.as_u64().unwrap_or(0));
+            }
+            "total_video_reactions_by_type_total" | "post_video_likes_by_reaction_type" => {
+                if let Some(obj) = v.as_object() {
+                    likes = obj.values().filter_map(|x| x.as_u64()).sum();
+                }
+            }
+            "post_video_social_actions" => {
+                if let Some(obj) = v.as_object() {
+                    for (k, val) in obj {
+                        let count = val.as_u64().unwrap_or(0);
+                        let kl = k.to_ascii_lowercase();
+                        if kl.contains("comment") {
+                            comments += count;
+                        } else if kl.contains("share") {
+                            shares += count;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (views, likes, comments, shares)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_discovery_prefers_page_with_linked_instagram_account() {
+        let payload = serde_json::json!({
+            "data": [
+                { "id": "111", "name": "Unlinked Page" },
+                {
+                    "id": "222",
+                    "name": "Creator Page",
+                    "connected_instagram_account": { "id": "999", "username": "creator_ig" }
+                }
+            ]
+        });
+        let res = parse_meta_discovery_json(&payload);
+        assert_eq!(res.pages_found, 2);
+        assert_eq!(res.page_id.as_deref(), Some("222"));
+        assert_eq!(res.ig_user_id.as_deref(), Some("999"));
+        assert_eq!(res.ig_username.as_deref(), Some("creator_ig"));
+        assert!(res.diagnostic.is_none());
+    }
+
+    #[test]
+    fn meta_discovery_reports_graph_errors_and_missing_ig() {
+        let err_payload = serde_json::json!({
+            "error": { "code": 190, "message": "Invalid OAuth access token." }
+        });
+        let err_res = parse_meta_discovery_json(&err_payload);
+        assert!(err_res.diagnostic.unwrap_or_default().contains("190"));
+
+        let no_ig = serde_json::json!({
+            "data": [{ "id": "333", "name": "Solo Page" }]
+        });
+        let no_ig_res = parse_meta_discovery_json(&no_ig);
+        assert_eq!(no_ig_res.page_id.as_deref(), Some("333"));
+        assert!(no_ig_res.ig_user_id.is_none());
+        assert!(no_ig_res.diagnostic.is_some());
+    }
+
+    #[test]
+    fn meta_insights_parsers_handle_ig_and_fb_reels_metrics() {
+        let ig_json = serde_json::json!({
+            "data": [
+                { "name": "views", "values": [{ "value": 1200 }] },
+                { "name": "reach", "values": [{ "value": 980 }] },
+                { "name": "saved", "values": [{ "value": 45 }] },
+                { "name": "likes", "values": [{ "value": 110 }] },
+                { "name": "comments", "values": [{ "value": 12 }] },
+                { "name": "shares", "values": [{ "value": 24 }] }
+            ]
+        });
+        assert_eq!(
+            parse_instagram_insights_json(&ig_json),
+            (1200, 980, 45, 110, 12, 24)
+        );
+
+        let fb_json = serde_json::json!({
+            "data": [
+                { "name": "fb_reels_total_plays", "values": [{ "value": 5400 }] },
+                { "name": "post_video_likes_by_reaction_type", "values": [{ "value": { "LIKE": 80, "LOVE": 20 } }] },
+                { "name": "post_video_social_actions", "values": [{ "value": { "COMMENT": 9, "SHARE": 15 } }] }
+            ]
+        });
+        assert_eq!(parse_facebook_insights_json(&fb_json), (5400, 100, 9, 15));
     }
 }

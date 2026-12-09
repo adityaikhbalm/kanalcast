@@ -48,6 +48,49 @@ impl R2Client {
         Self::from_config_with_options(cfg, false)
     }
 
+    pub async fn from_config_async(cfg: &AppConfig) -> Result<Self> {
+        Self::from_config_with_options_async(cfg, false).await
+    }
+
+    pub async fn from_config_with_options_async(
+        cfg: &AppConfig,
+        require_encryption: bool,
+    ) -> Result<Self> {
+        if cfg.r2_account_id.is_empty() || cfg.r2_bucket.is_empty() {
+            return Err(KanalCastError::Config(
+                "Cloudflare R2 account_id and bucket must be configured.".into(),
+            ));
+        }
+        let account_id = validate_r2_account_id(&cfg.r2_account_id)?.to_string();
+        let bucket = validate_r2_bucket(&cfg.r2_bucket)?.to_string();
+        let access_key_id = SecretStore::get_async(SecretKey::R2AccessKeyId)
+            .await
+            .ok_or_else(|| KanalCastError::Config("Missing R2_ACCESS_KEY_ID secret.".into()))?;
+        let secret_access_key = SecretStore::get_async(SecretKey::R2SecretAccessKey)
+            .await
+            .ok_or_else(|| KanalCastError::Config("Missing R2_SECRET_ACCESS_KEY secret.".into()))?;
+
+        let encryption_key = match SecretStore::get_async(SecretKey::QueueEncryptionKey).await {
+            Some(hex_key) => Some(parse_hex_key(&hex_key)?),
+            None if require_encryption => {
+                return Err(KanalCastError::Crypto(
+                    "KANALCAST_QUEUE_KEY is required when --require-encryption is enabled.".into(),
+                ));
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            http: crate::http::upload_client(),
+            account_id,
+            bucket,
+            access_key_id,
+            secret_access_key,
+            encryption_key,
+            require_encryption,
+        })
+    }
+
     pub fn from_config_with_options(cfg: &AppConfig, require_encryption: bool) -> Result<Self> {
         if cfg.r2_account_id.is_empty() || cfg.r2_bucket.is_empty() {
             return Err(KanalCastError::Config(

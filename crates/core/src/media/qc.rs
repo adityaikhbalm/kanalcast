@@ -221,9 +221,16 @@ impl MediaEngine {
             .map(|p| p.duration_sec)
             .filter(|&d| d.is_finite() && d > 0.0);
 
-        let mut child = ChildKillGuard::new(
+        let child = ChildKillGuard::new(
             new_command(&self.ffmpeg_bin)
-                .args(["-hide_banner", "-nostats", "-protocol_whitelist", "file", "-i"])
+                .args([
+                    "-hide_banner",
+                    "-nostdin",
+                    "-nostats",
+                    "-protocol_whitelist",
+                    "file",
+                    "-i",
+                ])
                 .arg(video_path)
                 .args([
                     "-vf",
@@ -234,63 +241,100 @@ impl MediaEngine {
                     "null",
                     "-",
                 ])
+                .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| KanalCastError::Media(format!("Failed to start FFmpeg Auto-QC: {e}")))?,
         );
 
+        let mut child = child;
         let stderr = child.as_mut().and_then(|c| c.stderr.take()).ok_or_else(|| {
             child.kill_and_wait();
             KanalCastError::Media("FFmpeg Auto-QC stderr pipe was unavailable.".into())
         })?;
 
-        let mut relevant_lines: Vec<String> = Vec::new();
-        let mut volume_lines: Vec<String> = Vec::new();
-        let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(25);
-        let mut cancelled = false;
-        for line in BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
-            if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-                cancelled = true;
-                break;
-            }
-            if line.contains("mean_volume:") || line.contains("max_volume:") {
-                if volume_lines.len() < 16 {
-                    volume_lines.push(line.clone());
+        // Drain stderr on a dedicated bounded reader thread so cancellation and timeout polling
+        // stay responsive even when FFmpeg produces zero stderr output on clean videos.
+        let reader_handle = std::thread::spawn(move || {
+            const MAX_LINE_BYTES: usize = 8 * 1024;
+            let mut reader = BufReader::new(stderr);
+            let mut relevant_lines: Vec<String> = Vec::new();
+            let mut volume_lines: Vec<String> = Vec::new();
+            let mut tail_lines: VecDeque<String> = VecDeque::with_capacity(25);
+            let mut raw = Vec::with_capacity(256);
+            loop {
+                raw.clear();
+                match reader.read_until(b'\n', &mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if raw.len() > MAX_LINE_BYTES {
+                            raw.truncate(MAX_LINE_BYTES);
+                        }
+                        let line = String::from_utf8_lossy(&raw)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
+                        if line.contains("mean_volume:") || line.contains("max_volume:") {
+                            if volume_lines.len() < 16 {
+                                volume_lines.push(line.clone());
+                            }
+                        } else if relevant_lines.len() < 512
+                            && (line.contains("black_start:")
+                                || line.contains("freeze_start:")
+                                || line.contains("freeze_duration:")
+                                || line.contains("freeze_end:"))
+                        {
+                            relevant_lines.push(line.clone());
+                        }
+                        if tail_lines.len() >= 24 {
+                            tail_lines.pop_front();
+                        }
+                        tail_lines.push_back(line);
+                    }
                 }
-            } else if relevant_lines.len() < 512
-                && (line.contains("black_start:")
-                    || line.contains("freeze_start:")
-                    || line.contains("freeze_duration:")
-                    || line.contains("freeze_end:"))
-            {
-                relevant_lines.push(line.clone());
             }
-            if tail_lines.len() >= 24 {
-                tail_lines.pop_front();
+            (relevant_lines, volume_lines, tail_lines)
+        });
+
+        let timeout = std::time::Duration::from_secs(
+            probed_duration
+                .map(|d| (d * 2.0).clamp(180.0, 1800.0) as u64)
+                .unwrap_or(900),
+        );
+        let wait_res = child.wait_with_timeout_and_cancel(timeout, cancel_flag);
+        let (mut relevant_lines, volume_lines, tail_lines) =
+            reader_handle.join().unwrap_or_default();
+
+        let status = match wait_res {
+            Ok(Some(st)) => st,
+            Ok(None) => {
+                return Err(KanalCastError::Media(format!(
+                    "FFmpeg Auto-QC timed out after {}s.",
+                    timeout.as_secs()
+                )));
             }
-            tail_lines.push_back(line);
-        }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                return Err(KanalCastError::Validation("Auto-QC cancelled by user.".into()));
+            }
+            Err(e) => {
+                return Err(KanalCastError::Media(format!(
+                    "Failed waiting for FFmpeg Auto-QC: {e}"
+                )));
+            }
+        };
 
-        if cancelled || cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
-            child.kill_and_wait();
-            return Err(KanalCastError::Validation("Auto-QC cancelled by user.".into()));
-        }
-
-        let status = child
-            .wait()
-            .map_err(|e| KanalCastError::Media(format!("Failed waiting for FFmpeg Auto-QC: {e}")))?;
         if !status.success() {
             let tail_joined = tail_lines.into_iter().collect::<Vec<_>>().join("\n");
+            let safe_tail = crate::http::sanitize_error_text(&tail_joined, 1200);
             return Err(KanalCastError::Media(format!(
-                "FFmpeg Auto-QC failed:\n{tail_joined}"
+                "FFmpeg Auto-QC failed:\n{safe_tail}"
             )));
         }
 
         relevant_lines.extend(volume_lines);
         let combined = relevant_lines.join("\n");
         Ok(parse_auto_qc_stderr_with_duration(
-            &video_path.to_string_lossy(),
+            &crate::http::redact_local_paths(&video_path.to_string_lossy()),
             &combined,
             probed_duration,
         ))

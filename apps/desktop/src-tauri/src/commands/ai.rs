@@ -10,7 +10,7 @@ use kanalcast_core::process_guard::BackgroundConcurrency;
 use kanalcast_core::seo::{
     detect_ai_highlight_montages_with_exclusions, detect_ai_viral_clips_with_exclusions,
     detect_chapters_from_srt, enhance_seo_with_llm, fetch_available_models, generate_seo_package,
-    resolve_openai_models_url, score_title, test_llm_connection, transcribe_video_to_srt,
+    resolve_openai_models_url, score_title_localized, test_llm_connection, transcribe_video_to_srt,
 };
 use kanalcast_core::tracker::TrackOptions;
 use kanalcast_core::whisper::{load_words_sidecar, save_words_sidecar, transcribe_video_detailed};
@@ -212,8 +212,8 @@ pub async fn enhance_seo_ai_cmd(
 }
 
 #[tauri::command]
-pub fn lint_title_cmd(title: String) -> TitleScore {
-    score_title(&title)
+pub fn lint_title_cmd(title: String, language: Option<String>) -> TitleScore {
+    score_title_localized(&title, language.as_deref().unwrap_or("id"))
 }
 
 async fn load_words_for_project_srt(

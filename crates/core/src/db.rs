@@ -1014,6 +1014,31 @@ impl Database {
         Ok(cnt.max(0) as usize)
     }
 
+    /// Counts jobs for `platform` occupying the rolling 24-hour publishing quota window
+    /// `[window_start, window_end]`, including already published, natively scheduled,
+    /// queued, and in-flight publishing jobs so future schedules are accurately checked.
+    pub fn count_jobs_in_24h_window(
+        &self,
+        platform: Platform,
+        window_start: DateTime<Utc>,
+        window_end: DateTime<Utc>,
+    ) -> Result<usize> {
+        let conn = self.lock_conn()?;
+        let start_s = window_start.to_rfc3339();
+        let end_s = window_end.to_rfc3339();
+        let cnt: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM scheduled_jobs
+             WHERE platform = ?1
+               AND (
+                 (status IN ('published', 'publishing') AND updated_at >= ?2 AND updated_at <= ?3)
+                 OR (status IN ('scheduled_native', 'scheduled_queue') AND scheduled_for >= ?2 AND scheduled_for <= ?3)
+               )",
+            params![platform.as_str(), start_s, end_s],
+            |row| row.get(0),
+        )?;
+        Ok(cnt.max(0) as usize)
+    }
+
     pub fn export_publishing_logs_json(&self) -> Result<String> {
         let jobs = self.list_jobs(None)?;
         let attempts = self.list_all_job_attempts(1000)?;

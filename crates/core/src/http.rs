@@ -182,6 +182,40 @@ pub async fn read_response_text_capped(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Reads an HTTP response body with a hard byte cap while preserving HTTP status code and headers
+/// (e.g. `Retry-After`) so callers never lose rate-limit or error context on JSON decode failures.
+pub async fn read_response_json_capped(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<(
+    reqwest::StatusCode,
+    reqwest::header::HeaderMap,
+    String,
+    serde_json::Value,
+)> {
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let text = read_response_text_capped(resp, max_bytes, label).await?;
+    let json = serde_json::from_str::<serde_json::Value>(&text).unwrap_or_default();
+    Ok((status, headers, text, json))
+}
+
+/// Formats an optional ` (Retry-After: Ns)` suffix from response headers for error taxonomy.
+pub fn format_retry_after_suffix(headers: &reqwest::header::HeaderMap) -> String {
+    match parse_retry_after_secs(headers, 3600) {
+        Some(secs) => format!(" (Retry-After: {secs}s)"),
+        None => String::new(),
+    }
+}
+
+/// Redacts OS user home directory paths (`C:\Users\<name>`, `/Users/<name>`, `/home/<name>`).
+pub fn redact_local_paths(text: &str) -> String {
+    os_home_path_re()
+        .replace_all(text, "[user-home]")
+        .into_owned()
+}
+
 /// Parses an HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date) clamped to `max_secs`.
 pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap, max_secs: u64) -> Option<u64> {
     let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?.trim();
@@ -546,7 +580,7 @@ fn secret_query_re() -> &'static Regex {
         Regex::new(
             r#"(?i)(X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token|Signature|access_token|client_secret|refresh_token|fb_exchange_token|api_key|code_verifier|token|secret|password|key|code)=[^&\s"'<>,]+"#,
         )
-        .unwrap()
+        .expect("valid static secret query regex")
     })
 }
 
@@ -556,7 +590,7 @@ fn auth_header_re() -> &'static Regex {
         Regex::new(
             r#"(?i)\b(Bearer|Basic|OAuth|x-api-key|x-goog-api-key)(?:\s+|[:=]\s*)[A-Za-z0-9._\-~+/=,*]{8,}|\b(AWS4-HMAC-SHA256)\s+[^\r\n"']+"#,
         )
-        .unwrap()
+        .expect("valid static auth header regex")
     })
 }
 
@@ -566,7 +600,7 @@ fn json_secret_field_re() -> &'static Regex {
         Regex::new(
             r#"(?i)("(?:access_token|refresh_token|client_secret|api_key|app_secret|secret_access_key|fb_exchange_token|code_verifier|password|webhook_url)"\s*:\s*")[^"]+(")"#,
         )
-        .unwrap()
+        .expect("valid static json secret regex")
     })
 }
 
@@ -574,7 +608,7 @@ fn provider_key_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(r#"\b(?:sk-(?:ant-|proj-|airo-)?[A-Za-z0-9_*\-]{8,}|AIza[A-Za-z0-9_\-]{12,}|gsk_[A-Za-z0-9_\-]{12,}|AKIA[0-9A-Z]{16}|EAA[A-Za-z0-9]{16,}|(?:TH|IG)[A-Za-z0-9_\-]{16,}|ya29\.[A-Za-z0-9._\-]{12,}|1//0[A-Za-z0-9._\-]{12,}|act\.[A-Za-z0-9._\-]{12,}|rft\.[A-Za-z0-9._\-]{12,})"#)
-            .unwrap()
+            .expect("valid static provider key regex")
     })
 }
 
@@ -584,14 +618,15 @@ fn webhook_secret_path_re() -> &'static Regex {
         Regex::new(
             r#"(?i)(https?://(?:discord\.com|discordapp\.com)/api/webhooks/)\S+|(https?://hooks\.slack\.com/services/)\S+|(https?://api\.telegram\.org/)bot[0-9]+:[A-Za-z0-9_\-]+"#,
         )
-        .unwrap()
+        .expect("valid static webhook regex")
     })
 }
 
 fn os_home_path_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"(?i)(?:[A-Z]:\\Users\\[^\\/:*?"<>|\s]+|/(?:Users|home)/[^/\s]+)"#).unwrap()
+        Regex::new(r#"(?i)(?:[A-Z]:\\Users\\[^\\/:*?"<>|\s]+|/(?:Users|home)/[^/\s]+)"#)
+            .expect("valid static home path regex")
     })
 }
 

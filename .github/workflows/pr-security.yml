@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: pr-security-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   secret-scan:
@@ -73,33 +73,16 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify version consistency and privacy hygiene
+      - name: Verify version consistency, public site, em-dash & privacy hygiene
         run: |
+          python3 scripts/check_version_sync.py
+          node --check site/callback.js
           python3 - <<'PY'
-          import json, os, pathlib, re, subprocess, sys
+          import os, pathlib, re, subprocess, sys
 
           errors = []
 
-          # 1. Verify all 5 version declarations match identically.
-          cargo_v = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pathlib.Path("Cargo.toml").read_text(encoding="utf-8")).group(1)
-          root_pkg_v = json.loads(pathlib.Path("package.json").read_text(encoding="utf-8"))["version"]
-          desktop_pkg_v = json.loads(pathlib.Path("apps/desktop/package.json").read_text(encoding="utf-8"))["version"]
-          tauri_v = json.loads(pathlib.Path("apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
-          api_ts_text = pathlib.Path("apps/desktop/src/lib/api.ts").read_text(encoding="utf-8")
-          api_ts_m = re.search(r"APP_VERSION\s*=\s*'([^']+)'", api_ts_text) or re.search(r"version:\s*'([^']+)'", api_ts_text)
-          api_ts_v = api_ts_m.group(1) if api_ts_m else "MISSING"
-
-          versions = {
-              "Cargo.toml": cargo_v,
-              "package.json": root_pkg_v,
-              "apps/desktop/package.json": desktop_pkg_v,
-              "apps/desktop/src-tauri/tauri.conf.json": tauri_v,
-              "apps/desktop/src/lib/api.ts": api_ts_v,
-          }
-          if len(set(versions.values())) != 1:
-              errors.append(f"Version mismatch across manifests: {versions}")
-
-          # 2. Ensure no sensitive local files are tracked by git.
+          # 1. Ensure no sensitive local files are tracked by git.
           tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
           def is_forbidden_file(f: str) -> bool:
               name = pathlib.PurePosixPath(f).name
@@ -124,14 +107,56 @@ jobs:
           if forbidden_files:
               errors.append(f"Forbidden local/secret files tracked in git: {forbidden_files}")
 
-          # 3. Ensure no hardcoded personal github.io callback URLs exist in source/docs/site.
-          grep = subprocess.run(
-              ["git", "grep", "-in", "github.io/kanalcast/callback", "--", "crates/", "apps/", "docs/", "site/"],
-              capture_output=True,
-              text=True,
-          )
-          if grep.returncode == 0 and grep.stdout.strip():
-              errors.append(f"Hardcoded personal callback URL detected:\n{grep.stdout.strip()}")
+          # 2. Ensure no hardcoded personal github.io URLs exist in tracked repo files.
+          privacy_hits = []
+          privacy_allowlist = {".github/workflows/pr-security.yml"}
+          for f in tracked:
+              if f in privacy_allowlist:
+                  continue
+              p = pathlib.Path(f)
+              if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".ico", ".icns", ".woff2"):
+                  continue
+              try:
+                  txt = p.read_text(encoding="utf-8")
+              except UnicodeDecodeError:
+                  continue
+              low = txt.lower()
+              if "github.io/kanalcast/callback" in low or "adityaikhbalm.github.io" in low:
+                  privacy_hits.append(f)
+          if privacy_hits:
+              errors.append(f"Hardcoded personal github.io URL detected in: {privacy_hits}")
+
+          # 3. Validate site/*.html CSP meta and zero inline scripts.
+          site_issues = []
+          for html_path in sorted(pathlib.Path("site").glob("*.html")):
+              html = html_path.read_text(encoding="utf-8")
+              if 'http-equiv="Content-Security-Policy"' not in html:
+                  site_issues.append(f"{html_path}: missing Content-Security-Policy meta")
+              for m in re.finditer(r"<script\b([^>]*)>(.*?)</script>", html, re.I | re.S):
+                  attrs, body = m.group(1), m.group(2)
+                  if "src=" not in attrs.lower() or body.strip():
+                      site_issues.append(f"{html_path}: inline <script> forbidden")
+          if site_issues:
+              errors.append(f"Public site CSP/script violations: {site_issues}")
+
+          # 4. Enforce zero em-dash (\u2014) in UI, public site, and docs.
+          emdash_hits = []
+          for f in tracked:
+              if (
+                  f.startswith(("apps/desktop/src/", "site/", "docs/"))
+                  or f in ("README.md", "SECURITY.md", "CONTRIBUTING.md", ".env.example")
+              ):
+                  p = pathlib.Path(f)
+                  if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".ico", ".icns", ".woff2"):
+                      continue
+                  try:
+                      txt = p.read_text(encoding="utf-8")
+                  except UnicodeDecodeError:
+                      continue
+                  if "\u2014" in txt:
+                      emdash_hits.append(f)
+          if emdash_hits:
+              errors.append(f"Em-dash (U+2014) detected in: {emdash_hits}")
 
           summary_env = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_env:
@@ -141,9 +166,11 @@ jobs:
                   "",
                   "| Check | Status | Details |",
                   "| --- | --- | --- |",
-                  f"| Version Sync | {'PASS' if len(set(versions.values())) == 1 else 'FAIL'} | `{cargo_v}` across all 5 files |",
+                  "| Version Sync | PASS | Verified via `scripts/check_version_sync.py` |",
                   f"| Forbidden Files | {'PASS' if not forbidden_files else 'FAIL'} | {len(forbidden_files)} forbidden tracked files |",
-                  f"| Privacy URL Guard | {'PASS' if grep.returncode != 0 else 'FAIL'} | No hardcoded personal callback URLs |",
+                  f"| Privacy URL Guard | {'PASS' if not privacy_hits else 'FAIL'} | {len(privacy_hits)} personal github.io matches |",
+                  f"| Public Site Guard | {'PASS' if not site_issues else 'FAIL'} | CSP & external-only script check + `node --check` |",
+                  f"| Em-Dash Guard | {'PASS' if not emdash_hits else 'FAIL'} | {len(emdash_hits)} files with U+2014 |",
               ]
               summary_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -152,5 +179,5 @@ jobs:
                   print(f"::error::{err}")
               sys.exit(1)
 
-          print(f"All hygiene checks passed (version {cargo_v}).")
+          print("All hygiene checks passed.")
           PY

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use kanalcast_core::application::{CoreServices, LocalCorePorts, SystemTelemetry};
+use kanalcast_core::services::{CoreServices, SystemTelemetry};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::db::Database;
 use kanalcast_core::models::{PlatformCredentialStatus, WhisperStatus};
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct DbState(pub Arc<Database>);
 
-pub struct ServicesState(pub Arc<CoreServices<LocalCorePorts>>);
+pub struct ServicesState(pub Arc<CoreServices>);
 
 pub struct RenderCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
 

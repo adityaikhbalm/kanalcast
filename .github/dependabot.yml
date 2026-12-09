@@ -32,7 +32,9 @@ updates:
       prefix: "chore(deps)"
 
   - package-ecosystem: "npm"
-    directory: "/"
+    directories:
+      - "/"
+      - "/apps/desktop"
     schedule:
       interval: "monthly"
       time: "08:00"

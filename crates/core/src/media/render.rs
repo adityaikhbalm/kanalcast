@@ -226,6 +226,7 @@ impl MediaEngine {
         let raw_srt_opt = if preset.burn_subtitles {
             subtitle_srt_path.and_then(|p| {
                 const MAX_SRT_BYTES: u64 = 16 * 1024 * 1024;
+                crate::path_safety::reject_unsafe_local_path(p, "subtitle SRT", true).ok()?;
                 let meta = std::fs::metadata(p).ok()?;
                 if !meta.is_file() || meta.len() > MAX_SRT_BYTES {
                     return None;

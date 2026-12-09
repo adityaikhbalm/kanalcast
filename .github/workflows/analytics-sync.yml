@@ -31,26 +31,29 @@ jobs:
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build headless CLI
+        env:
+          CARGO_PROFILE_RELEASE_LTO: thin
         run: cargo build --locked --release -p kanalcast-cli
 
       - name: Sync 5-platform analytics into encrypted Cloudflare R2 snapshot
         env:
+          KANALCAST_TIMEZONE: ${{ vars.KANALCAST_TIMEZONE || 'Asia/Jakarta' }}
           YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
           YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
           YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           META_APP_ID: ${{ secrets.META_APP_ID }}
           META_APP_SECRET: ${{ secrets.META_APP_SECRET }}
           META_ACCESS_TOKEN: ${{ secrets.META_ACCESS_TOKEN }}
-          META_PAGE_ID: ${{ vars.META_PAGE_ID }}
-          META_IG_USER_ID: ${{ vars.META_IG_USER_ID }}
+          META_PAGE_ID: ${{ vars.META_PAGE_ID || secrets.META_PAGE_ID }}
+          META_IG_USER_ID: ${{ vars.META_IG_USER_ID || secrets.META_IG_USER_ID }}
           THREADS_APP_ID: ${{ secrets.THREADS_APP_ID }}
           THREADS_APP_SECRET: ${{ secrets.THREADS_APP_SECRET }}
           THREADS_ACCESS_TOKEN: ${{ secrets.THREADS_ACCESS_TOKEN }}
-          THREADS_USER_ID: ${{ vars.THREADS_USER_ID }}
+          THREADS_USER_ID: ${{ vars.THREADS_USER_ID || secrets.THREADS_USER_ID }}
           TIKTOK_CLIENT_KEY: ${{ secrets.TIKTOK_CLIENT_KEY }}
           TIKTOK_CLIENT_SECRET: ${{ secrets.TIKTOK_CLIENT_SECRET }}
           TIKTOK_REFRESH_TOKEN: ${{ secrets.TIKTOK_REFRESH_TOKEN }}
-          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
+          R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID || secrets.R2_ACCOUNT_ID }}
           R2_BUCKET: ${{ vars.R2_BUCKET || 'kanalcast-staging' }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

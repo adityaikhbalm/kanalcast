@@ -1,27 +1,49 @@
 use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
-    api_client, error_snippet, extract_safe_json_error, sanitize_error_text, upload_client,
-    validate_https_url_hosts,
+    api_client, error_snippet, extract_safe_json_error, format_retry_after_suffix,
+    read_response_json_capped, read_response_text_capped, redact_local_paths, sanitize_error_text,
+    upload_client, validate_https_url_hosts,
 };
 use crate::models::{
     Platform, PublishOutcome, RetentionPoint, TrendingVideo, VideoMetricSnapshot, YoutubeOptions,
 };
 use chrono::{DateTime, Utc};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use uuid::Uuid;
 
+static YOUTUBE_TOKEN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidates the in-memory YouTube OAuth access token cache immediately (e.g. on account switch or disconnect).
+pub fn invalidate_token_cache() {
+    YOUTUBE_TOKEN_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+fn token_fingerprint(client_id: &str, refresh_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(client_id.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(refresh_token.as_bytes());
+    hasher.finalize().into()
+}
+
 fn iso8601_duration_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?")
+            .expect("valid static ISO-8601 duration regex")
+    })
 }
 
 const CHUNK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB (YouTube requires multiples of 256 KiB)
+const MAX_YT_JSON_BYTES: usize = 8 * 1024 * 1024; // 8 MiB
 const SCOPES: &str = "https://www.googleapis.com/auth/youtube.upload \
                       https://www.googleapis.com/auth/youtube \
                       https://www.googleapis.com/auth/youtube.force-ssl \
@@ -65,8 +87,31 @@ impl YoutubeClient {
         })
     }
 
+    pub async fn from_config_async(cfg: &AppConfig) -> Result<Self> {
+        let client_id = SecretStore::get_async(SecretKey::YoutubeClientId)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "youtube".into(),
+                message: "Missing YOUTUBE_CLIENT_ID secret.".into(),
+            })?;
+        let client_secret = SecretStore::get_async(SecretKey::YoutubeClientSecret)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "youtube".into(),
+                message: "Missing YOUTUBE_CLIENT_SECRET secret.".into(),
+            })?;
+        Ok(Self {
+            http: api_client(),
+            upload_http: upload_client(),
+            client_id,
+            client_secret,
+            audit_locked_private: cfg.youtube_audit_locked_private,
+        })
+    }
+
     pub fn build_auth_url(&self, redirect_uri: &str, state: &str, challenge: &str) -> String {
-        let mut url = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth").unwrap();
+        let mut url = url::Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
+            .expect("valid static Google OAuth URL");
         url.query_pairs_mut()
             .append_pair("client_id", &self.client_id)
             .append_pair("redirect_uri", redirect_uri)
@@ -100,9 +145,8 @@ impl YoutubeClient {
             .send()
             .await?;
 
-        let status = resp.status();
-        let text = resp.text().await?;
-        let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let (status, headers, text, body) =
+            read_response_json_capped(resp, 2 * 1024 * 1024, "youtube").await?;
         if !status.is_success() {
             let detail = if body.is_object() {
                 extract_safe_json_error(&body)
@@ -111,7 +155,10 @@ impl YoutubeClient {
             };
             return Err(KanalCastError::Auth {
                 platform: "youtube".into(),
-                message: format!("Token exchange failed ({status}): {detail}"),
+                message: format!(
+                    "Token exchange failed ({status}){}: {detail}",
+                    format_retry_after_suffix(&headers)
+                ),
             });
         }
 
@@ -139,24 +186,35 @@ impl YoutubeClient {
         #[derive(Clone)]
         struct CachedYoutubeToken {
             token: String,
+            fingerprint: [u8; 32],
+            epoch: u64,
             expires_at: std::time::Instant,
         }
         static SINGLE_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedYoutubeToken>>> =
             std::sync::OnceLock::new();
         let lock = SINGLE_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(None));
         let mut cache_guard = lock.lock().await;
-        if let Some(ref cached) = *cache_guard {
-            if std::time::Instant::now() < cached.expires_at {
-                return Ok(cached.token.clone());
-            }
-        }
 
         let refresh_token = SecretStore::get_async(SecretKey::YoutubeRefreshToken)
             .await
-            .ok_or_else(|| KanalCastError::Auth {
-                platform: "youtube".into(),
-                message: "Missing YOUTUBE_REFRESH_TOKEN. Run `kanalcast auth youtube` first.".into(),
+            .ok_or_else(|| {
+                *cache_guard = None;
+                KanalCastError::Auth {
+                    platform: "youtube".into(),
+                    message: "Missing YOUTUBE_REFRESH_TOKEN. Run `kanalcast auth youtube` first."
+                        .into(),
+                }
             })?;
+        let current_fp = token_fingerprint(&self.client_id, &refresh_token);
+        let current_epoch = YOUTUBE_TOKEN_EPOCH.load(Ordering::Acquire);
+        if let Some(ref cached) = *cache_guard {
+            if cached.epoch == current_epoch
+                && cached.fingerprint == current_fp
+                && std::time::Instant::now() < cached.expires_at
+            {
+                return Ok(cached.token.clone());
+            }
+        }
 
         let resp = self
             .http
@@ -170,10 +228,8 @@ impl YoutubeClient {
             .send()
             .await?;
 
-        let status = resp.status();
-        let text =
-            crate::http::read_response_text_capped(resp, 2 * 1024 * 1024, "youtube").await?;
-        let body: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let (status, headers, text, body) =
+            read_response_json_capped(resp, 2 * 1024 * 1024, "youtube").await?;
         if !status.is_success() {
             let detail = if body.is_object() {
                 extract_safe_json_error(&body)
@@ -182,7 +238,10 @@ impl YoutubeClient {
             };
             return Err(KanalCastError::Auth {
                 platform: "youtube".into(),
-                message: format!("Failed to refresh YouTube token ({status}): {detail}"),
+                message: format!(
+                    "Failed to refresh YouTube token ({status}){}: {detail}",
+                    format_retry_after_suffix(&headers)
+                ),
             });
         }
 
@@ -198,8 +257,11 @@ impl YoutubeClient {
             .unwrap_or(3600)
             .saturating_sub(120)
             .clamp(60, 3500);
+        let stored_epoch = YOUTUBE_TOKEN_EPOCH.load(Ordering::Acquire);
         *cache_guard = Some(CachedYoutubeToken {
             token: access.clone(),
+            fingerprint: current_fp,
+            epoch: stored_epoch,
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
         });
         Ok(access)
@@ -212,14 +274,23 @@ impl YoutubeClient {
         video_path: &Path,
         opts: &YoutubeOptions,
     ) -> Result<PublishOutcome> {
-        if !video_path.exists() {
+        let meta = tokio::fs::metadata(video_path).await.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                KanalCastError::Validation(format!(
+                    "YouTube video file not found: {}",
+                    redact_local_paths(&video_path.display().to_string())
+                ))
+            } else {
+                KanalCastError::Io(e)
+            }
+        })?;
+        if !meta.is_file() {
             return Err(KanalCastError::Validation(format!(
-                "YouTube video file not found: {}",
-                video_path.display()
+                "YouTube video path is not a regular file: {}",
+                redact_local_paths(&video_path.display().to_string())
             )));
         }
-
-        let file_size = tokio::fs::metadata(video_path).await?.len();
+        let file_size = meta.len();
         if file_size == 0 {
             return Err(KanalCastError::Validation(
                 "YouTube video file is empty (0 bytes).".into(),
@@ -334,10 +405,16 @@ impl YoutubeClient {
 
         if !init_resp.status().is_success() {
             let st = init_resp.status();
-            let text = init_resp.text().await.unwrap_or_default();
+            let retry_suffix = format_retry_after_suffix(init_resp.headers());
+            let text = read_response_text_capped(init_resp, 1024 * 1024, "youtube")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::PlatformApi {
                 platform: "youtube".into(),
-                message: format!("Resumable init failed ({st}): {}", error_snippet(&text, 300)),
+                message: format!(
+                    "Resumable init failed ({st}){retry_suffix}: {}",
+                    error_snippet(&text, 300)
+                ),
             });
         }
 
@@ -357,8 +434,18 @@ impl YoutubeClient {
         let mut file = tokio::fs::File::open(video_path).await?;
         let mut offset: u64 = 0;
         let mut video_id = String::new();
+        let max_iterations = (file_size / CHUNK_SIZE as u64).saturating_add(32);
+        let mut iterations = 0u64;
+        let mut stall_count = 0u8;
 
         while offset < file_size {
+            iterations += 1;
+            if iterations > max_iterations {
+                return Err(KanalCastError::PlatformApi {
+                    platform: "youtube".into(),
+                    message: "YouTube resumable upload exceeded maximum chunk iterations.".into(),
+                });
+            }
             let chunk_len = ((file_size - offset) as usize).min(CHUNK_SIZE);
             let mut buf = vec![0u8; chunk_len];
             file.seek(std::io::SeekFrom::Start(offset)).await?;
@@ -400,23 +487,38 @@ impl YoutubeClient {
 
             let code = put_resp.status().as_u16();
             if code == 308 {
-                if let Some(range) = put_resp.headers().get("range").and_then(|r| r.to_str().ok()) {
-                    if let Some((_, hi)) = range.split_once('-') {
-                        offset = hi.parse::<u64>().unwrap_or(end) + 1;
-                        continue;
+                let next_offset = parse_resumable_next_offset(
+                    put_resp.headers().get("range").and_then(|r| r.to_str().ok()),
+                    end,
+                    file_size,
+                );
+                if next_offset <= offset {
+                    stall_count += 1;
+                    if stall_count >= 3 {
+                        return Err(KanalCastError::PlatformApi {
+                            platform: "youtube".into(),
+                            message: "YouTube resumable upload stalled without advancing byte range."
+                                .into(),
+                        });
                     }
+                } else {
+                    stall_count = 0;
                 }
-                offset = end + 1;
+                offset = next_offset;
             } else if code == 200 || code == 201 {
-                let body: serde_json::Value = put_resp.json().await?;
+                let (_, _, _, body) =
+                    read_response_json_capped(put_resp, 2 * 1024 * 1024, "youtube").await?;
                 video_id = body["id"].as_str().unwrap_or_default().to_string();
                 break;
             } else {
-                let text = put_resp.text().await.unwrap_or_default();
+                let retry_suffix = format_retry_after_suffix(put_resp.headers());
+                let text = read_response_text_capped(put_resp, 512 * 1024, "youtube")
+                    .await
+                    .unwrap_or_default();
                 return Err(KanalCastError::PlatformApi {
                     platform: "youtube".into(),
                     message: format!(
-                        "Chunk upload failed ({code}): {}",
+                        "Chunk upload failed ({code}){retry_suffix}: {}",
                         error_snippet(&text, 300)
                     ),
                 });
@@ -526,7 +628,8 @@ impl YoutubeClient {
         }
         let bytes = tokio::fs::read(thumb_path).await?;
         let mut url =
-            url::Url::parse("https://www.googleapis.com/upload/youtube/v3/thumbnails/set").unwrap();
+            url::Url::parse("https://www.googleapis.com/upload/youtube/v3/thumbnails/set")
+                .expect("valid static YouTube thumbnail URL");
         url.query_pairs_mut()
             .append_pair("videoId", video_id)
             .append_pair("uploadType", "media");
@@ -539,10 +642,13 @@ impl YoutubeClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let st = resp.status();
+            let text = read_response_text_capped(resp, 512 * 1024, "youtube")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::PlatformApi {
                 platform: "youtube".into(),
-                message: error_snippet(&text, 300),
+                message: format!("({st}) {}", error_snippet(&text, 300)),
             });
         }
         Ok(())
@@ -597,10 +703,13 @@ impl YoutubeClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let st = resp.status();
+            let text = read_response_text_capped(resp, 512 * 1024, "youtube")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::PlatformApi {
                 platform: "youtube".into(),
-                message: error_snippet(&text, 300),
+                message: format!("({st}) {}", error_snippet(&text, 300)),
             });
         }
         Ok(())
@@ -628,10 +737,13 @@ impl YoutubeClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let text = resp.text().await.unwrap_or_default();
+            let st = resp.status();
+            let text = read_response_text_capped(resp, 512 * 1024, "youtube")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::PlatformApi {
                 platform: "youtube".into(),
-                message: error_snippet(&text, 300),
+                message: format!("({st}) {}", error_snippet(&text, 300)),
             });
         }
         Ok(())
@@ -660,10 +772,13 @@ impl YoutubeClient {
             .send()
             .await?;
         if !resp.status().is_success() {
-            let body = resp.text().await.unwrap_or_default();
+            let st = resp.status();
+            let body = read_response_text_capped(resp, 512 * 1024, "youtube")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::PlatformApi {
                 platform: "youtube".into(),
-                message: error_snippet(&body, 300),
+                message: format!("({st}) {}", error_snippet(&body, 300)),
             });
         }
         Ok(())
@@ -698,7 +813,8 @@ impl YoutubeClient {
             .filter(|c| !c.is_empty() && *c != "0" && c.chars().all(|ch| ch.is_ascii_digit()));
         let clamped = max_results.clamp(1, 50);
 
-        let mut url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
+        let mut url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos")
+            .expect("valid static YouTube videos URL");
         {
             let mut q = url.query_pairs_mut();
             q.append_pair("part", "snippet,contentDetails,statistics");
@@ -711,8 +827,8 @@ impl YoutubeClient {
         }
 
         let resp = self.http.get(url).bearer_auth(&token).send().await?;
-        let status = resp.status();
-        let body_text = resp.text().await?;
+        let (status, headers, body_text, _) =
+            read_response_json_capped(resp, MAX_YT_JSON_BYTES, "youtube").await?;
 
         if status.is_success() {
             let json: serde_json::Value = serde_json::from_str(&body_text)?;
@@ -736,7 +852,8 @@ impl YoutubeClient {
         Err(KanalCastError::PlatformApi {
             platform: "youtube".into(),
             message: format!(
-                "YouTube trending chart failed ({status}): {}",
+                "YouTube trending chart failed ({status}){}: {}",
+                format_retry_after_suffix(&headers),
                 yt_error_summary(&body_text)
             ),
         })
@@ -754,7 +871,8 @@ impl YoutubeClient {
         let mut seen_ids = std::collections::HashSet::new();
 
         // Step 1 (1 quota unit): scan regional `mostPopular` (up to 50) for matching category videos.
-        let mut pop_url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
+        let mut pop_url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos")
+            .expect("valid static YouTube videos URL");
         pop_url
             .query_pairs_mut()
             .append_pair("part", "snippet,contentDetails,statistics")
@@ -763,7 +881,9 @@ impl YoutubeClient {
             .append_pair("maxResults", "50");
         if let Ok(resp) = self.http.get(pop_url).bearer_auth(token).send().await {
             if resp.status().is_success() {
-                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Ok((_, _, _, json)) =
+                    read_response_json_capped(resp, MAX_YT_JSON_BYTES, "youtube").await
+                {
                     let items = json["items"].as_array().map(Vec::as_slice).unwrap_or(&[]);
                     for v in parse_trending_video_items(items, now) {
                         if v.category_id == category_id && seen_ids.insert(v.video_id.clone()) {
@@ -778,8 +898,8 @@ impl YoutubeClient {
         // top-viewed videos in that exact category & region over the last 7 days.
         if collected.len() < 8 {
             let published_after = (now - chrono::Duration::days(7)).to_rfc3339();
-            let mut search_url =
-                url::Url::parse("https://www.googleapis.com/youtube/v3/search").unwrap();
+            let mut search_url = url::Url::parse("https://www.googleapis.com/youtube/v3/search")
+                .expect("valid static YouTube search URL");
             search_url
                 .query_pairs_mut()
                 .append_pair("part", "id")
@@ -791,8 +911,9 @@ impl YoutubeClient {
                 .append_pair("maxResults", &max_results.clamp(10, 25).to_string());
 
             let search_resp = self.http.get(search_url).bearer_auth(token).send().await?;
-            if search_resp.status().is_success() {
-                let search_json: serde_json::Value = search_resp.json().await?;
+            let (search_st, search_headers, search_body, search_json) =
+                read_response_json_capped(search_resp, MAX_YT_JSON_BYTES, "youtube").await?;
+            if search_st.is_success() {
                 let ids: Vec<String> = search_json["items"]
                     .as_array()
                     .map(|arr| {
@@ -805,14 +926,17 @@ impl YoutubeClient {
 
                 if !ids.is_empty() {
                     let mut vids_url =
-                        url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
+                        url::Url::parse("https://www.googleapis.com/youtube/v3/videos")
+                            .expect("valid static YouTube videos URL");
                     vids_url
                         .query_pairs_mut()
                         .append_pair("part", "snippet,contentDetails,statistics")
                         .append_pair("id", &ids.join(","));
                     let vids_resp = self.http.get(vids_url).bearer_auth(token).send().await?;
                     if vids_resp.status().is_success() {
-                        let vids_json: serde_json::Value = vids_resp.json().await?;
+                        let (_, _, _, vids_json) =
+                            read_response_json_capped(vids_resp, MAX_YT_JSON_BYTES, "youtube")
+                                .await?;
                         let items = vids_json["items"]
                             .as_array()
                             .map(Vec::as_slice)
@@ -825,13 +949,12 @@ impl YoutubeClient {
                     }
                 }
             } else if collected.is_empty() {
-                let st = search_resp.status();
-                let err_body = search_resp.text().await.unwrap_or_default();
                 return Err(KanalCastError::PlatformApi {
                     platform: "youtube".into(),
                     message: format!(
-                        "YouTube has no dedicated trending chart for category {category_id} in {region_code}, and category search fallback failed ({st}): {}",
-                        yt_error_summary(&err_body)
+                        "YouTube has no dedicated trending chart for category {category_id} in {region_code}, and category search fallback failed ({search_st}){}: {}",
+                        format_retry_after_suffix(&search_headers),
+                        yt_error_summary(&search_body)
                     ),
                 });
             }
@@ -849,12 +972,16 @@ impl YoutubeClient {
         context: &str,
     ) -> Result<serde_json::Value> {
         let resp = self.http.get(url).bearer_auth(token).send().await?;
-        let status = resp.status();
-        let body_text = resp.text().await?;
+        let (status, headers, body_text, _) =
+            read_response_json_capped(resp, MAX_YT_JSON_BYTES, "youtube").await?;
         if !status.is_success() {
             return Err(KanalCastError::PlatformApi {
                 platform: "youtube".into(),
-                message: format!("{context} failed ({status}): {}", yt_error_summary(&body_text)),
+                message: format!(
+                    "{context} failed ({status}){}: {}",
+                    format_retry_after_suffix(&headers),
+                    yt_error_summary(&body_text)
+                ),
             });
         }
         serde_json::from_str(&body_text).map_err(|e| KanalCastError::PlatformApi {
@@ -872,7 +999,7 @@ impl YoutubeClient {
         let chan_url = url::Url::parse(
             "https://www.googleapis.com/youtube/v3/channels?part=contentDetails&mine=true",
         )
-        .unwrap();
+        .expect("valid static YouTube channels URL");
         let chan = self
             .yt_get_json(chan_url, &token, "YouTube channel lookup")
             .await?;
@@ -885,8 +1012,8 @@ impl YoutubeClient {
             })?;
 
         // 2. List latest uploaded video IDs
-        let mut pl_url =
-            url::Url::parse("https://www.googleapis.com/youtube/v3/playlistItems").unwrap();
+        let mut pl_url = url::Url::parse("https://www.googleapis.com/youtube/v3/playlistItems")
+            .expect("valid static YouTube playlistItems URL");
         pl_url
             .query_pairs_mut()
             .append_pair("part", "contentDetails")
@@ -911,8 +1038,8 @@ impl YoutubeClient {
         }
 
         // 3. Batch fetch snippet + statistics + contentDetails
-        let mut vids_url =
-            url::Url::parse("https://www.googleapis.com/youtube/v3/videos").unwrap();
+        let mut vids_url = url::Url::parse("https://www.googleapis.com/youtube/v3/videos")
+            .expect("valid static YouTube videos URL");
         vids_url
             .query_pairs_mut()
             .append_pair("part", "snippet,statistics,contentDetails")
@@ -1019,7 +1146,8 @@ impl YoutubeClient {
         start: &str,
         end: &str,
     ) -> Result<(f64, f64, f64, i64, u64)> {
-        let mut url = url::Url::parse("https://youtubeanalytics.googleapis.com/v2/reports").unwrap();
+        let mut url = url::Url::parse("https://youtubeanalytics.googleapis.com/v2/reports")
+            .expect("valid static YouTube Analytics URL");
         url.query_pairs_mut()
             .append_pair("ids", "channel==MINE")
             .append_pair("startDate", start)
@@ -1053,7 +1181,8 @@ impl YoutubeClient {
         start: &str,
         end: &str,
     ) -> Result<HashMap<String, f64>> {
-        let mut url = url::Url::parse("https://youtubeanalytics.googleapis.com/v2/reports").unwrap();
+        let mut url = url::Url::parse("https://youtubeanalytics.googleapis.com/v2/reports")
+            .expect("valid static YouTube Analytics URL");
         url.query_pairs_mut()
             .append_pair("ids", "channel==MINE")
             .append_pair("startDate", start)
@@ -1087,7 +1216,8 @@ impl YoutubeClient {
         start: &str,
         end: &str,
     ) -> Result<Vec<RetentionPoint>> {
-        let mut url = url::Url::parse("https://youtubeanalytics.googleapis.com/v2/reports").unwrap();
+        let mut url = url::Url::parse("https://youtubeanalytics.googleapis.com/v2/reports")
+            .expect("valid static YouTube Analytics URL");
         url.query_pairs_mut()
             .append_pair("ids", "channel==MINE")
             .append_pair("startDate", start)
@@ -1114,6 +1244,17 @@ impl YoutubeClient {
         }
         Ok(points)
     }
+}
+
+fn parse_resumable_next_offset(range_header: Option<&str>, fallback_end: u64, file_size: u64) -> u64 {
+    if let Some(range) = range_header {
+        if let Some((_, hi)) = range.split_once('-') {
+            if let Ok(parsed_hi) = hi.trim().parse::<u64>() {
+                return parsed_hi.checked_add(1).unwrap_or(file_size).min(file_size);
+            }
+        }
+    }
+    fallback_end.checked_add(1).unwrap_or(file_size).min(file_size)
 }
 
 fn parse_u64(v: &serde_json::Value) -> u64 {
@@ -1325,5 +1466,28 @@ mod tests {
         );
         assert!(parsed[1].is_short);
         assert!(parsed[1].thumbnail_url.is_empty());
+    }
+
+    #[test]
+    fn resumable_range_offset_prevents_overflow_and_clamps() {
+        assert_eq!(parse_resumable_next_offset(Some("bytes=0-1023"), 500, 4096), 1024);
+        assert_eq!(
+            parse_resumable_next_offset(Some("bytes=0-18446744073709551615"), 500, 4096),
+            4096
+        );
+        assert_eq!(parse_resumable_next_offset(Some("bytes=0-99999"), 500, 4096), 4096);
+        assert_eq!(parse_resumable_next_offset(None, 500, 4096), 501);
+    }
+
+    #[test]
+    fn token_fingerprint_changes_on_account_switch_and_invalidation_bumps_epoch() {
+        let fp1 = token_fingerprint("cid-a", "rt-1");
+        let fp2 = token_fingerprint("cid-a", "rt-2");
+        let fp3 = token_fingerprint("cid-b", "rt-1");
+        assert_ne!(fp1, fp2);
+        assert_ne!(fp1, fp3);
+        let before = YOUTUBE_TOKEN_EPOCH.load(Ordering::Acquire);
+        invalidate_token_cache();
+        assert!(YOUTUBE_TOKEN_EPOCH.load(Ordering::Acquire) > before);
     }
 }

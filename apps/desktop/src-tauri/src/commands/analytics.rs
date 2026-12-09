@@ -5,7 +5,7 @@ use crate::security::{
 use crate::state::{DbState, ServicesState};
 use chrono::{DateTime, Utc};
 use kanalcast_core::config::{atomic_write_file, AppConfig};
-use kanalcast_core::domain::{Draft, ScheduleJobRequest};
+use kanalcast_core::validation::validate_schedule_request;
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
     AlgorithmReport, JobAttemptRecord, PlatformPayload, PreflightReport, ScheduledJob,
@@ -25,10 +25,7 @@ pub async fn schedule_job_cmd(
     db_state: tauri::State<'_, DbState>,
     request: ScheduleRequest,
 ) -> Result<ScheduledJob, String> {
-    let validated = ScheduleJobRequest::<Draft>::new(request)
-        .validate()
-        .map_err(map_err)?
-        .into_inner();
+    let validated = validate_schedule_request(request).map_err(map_err)?;
     let video_to_check = validated.local_video_path.clone();
     let (thumb_to_check, srt_to_check) = match &validated.payload {
         PlatformPayload::Youtube(yt) => (yt.thumbnail_path.clone(), yt.caption_srt_path.clone()),

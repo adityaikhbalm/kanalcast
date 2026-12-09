@@ -168,6 +168,64 @@ pub fn reject_unsafe_local_path(
     Ok(())
 }
 
+/// Normalizes an existing or not-yet-created path by canonicalizing its deepest existing ancestor
+/// and lowercasing drive paths on Windows for safe prefix containment checks.
+pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
+    let anchored: PathBuf = if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    } else {
+        path.to_path_buf()
+    };
+    let mut existing: Option<PathBuf> = None;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: &Path = anchored.as_path();
+    loop {
+        if cursor.exists() {
+            if let Ok(canon) = std::fs::canonicalize(cursor) {
+                existing = Some(canon);
+                break;
+            }
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        cursor = parent;
+    }
+    let mut out = existing.unwrap_or(anchored);
+    for part in tail.into_iter().rev() {
+        out.push(part);
+    }
+    #[cfg(windows)]
+    {
+        let stripped = strip_windows_verbatim_drive_prefix(&out);
+        PathBuf::from(stripped.to_string_lossy().to_ascii_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        out
+    }
+}
+
+/// Returns `true` when `path` resolves inside KanalCast's internal config/data directory
+/// (`%APPDATA%\kanalcast` or `KANALCAST_DATA_DIR`), failing closed if `data_dir()` cannot be resolved.
+pub fn is_inside_data_dir(path: &Path) -> bool {
+    let Ok(dir) = crate::config::data_dir() else {
+        return true;
+    };
+    let norm_dir = normalize_path_for_compare(&dir);
+    let norm_target = normalize_path_for_compare(path);
+    norm_target.starts_with(&norm_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

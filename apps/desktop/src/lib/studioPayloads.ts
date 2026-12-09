@@ -209,6 +209,10 @@ export function buildStudioClipPresetPayload(
     ? 'crop'
     : (base.crop_mode ?? state.clipCropMode);
   const trimmedHook = (base.hook_banner_text ?? state.hookBannerText).trim();
+  const safeHookSec =
+    typeof state.hookBannerSec === 'number' && Number.isFinite(state.hookBannerSec)
+      ? Math.min(8, Math.max(1, state.hookBannerSec))
+      : 3.2;
   const trimmedOutro = state.outroCtaText.trim();
   const isMontageRender = Boolean(base.montage_segments && base.montage_segments.length >= 2);
   const useCustomKfs =
@@ -236,7 +240,7 @@ export function buildStudioClipPresetPayload(
     subtitle_font_size: state.subtitleFontSize,
     subtitle_max_words: state.subtitleMaxWords,
     hook_banner_text: trimmedHook || null,
-    hook_banner_sec: state.hookBannerSec,
+    hook_banner_sec: safeHookSec,
     show_progress_bar: state.showProgressBar,
     watermark_path: state.watermarkPath.trim() || null,
     watermark_opacity: state.watermarkOpacity,

@@ -122,17 +122,25 @@ fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
     match payload {
         PlatformPayload::Youtube(yt) => {
             let trimmed_title = yt.title.trim();
-            let base_title_len = trimmed_title.chars().count();
-            let title_len = if yt.is_short && !trimmed_title.to_ascii_lowercase().contains("#shorts")
+            let title_len = trimmed_title.chars().count();
+            let base_desc_len = yt.description.chars().count();
+            // YouTube client appends "\n\n#Shorts" to description (never to snippet.title) when missing.
+            let shorts_desc_extra = if yt.is_short
+                && !trimmed_title.to_ascii_lowercase().contains("#shorts")
+                && !yt.description.to_ascii_lowercase().contains("#shorts")
             {
-                base_title_len + " #Shorts".len()
+                if yt.description.trim().is_empty() {
+                    "#Shorts".len()
+                } else {
+                    "\n\n#Shorts".len()
+                }
             } else {
-                base_title_len
+                0
             };
-            let desc_len = yt.description.chars().count();
+            let desc_len = base_desc_len.saturating_add(shorts_desc_extra);
             let tags_len = crate::seo::youtube_tags_char_count(&yt.tags);
 
-            if base_title_len == 0 {
+            if title_len == 0 {
                 return PreflightCheckItem {
                     id: "copy_limits".into(),
                     status: PreflightStatus::Blocked,
@@ -146,7 +154,7 @@ fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
                     id: "copy_limits".into(),
                     status: PreflightStatus::Blocked,
                     title: format!("YouTube title exceeds 100 chars ({title_len}/100)"),
-                    detail: "Shorten the title to 100 characters or fewer (including #Shorts suffix when enabled) so YouTube Data API accepts it.".into(),
+                    detail: "Shorten the title to 100 characters or fewer so YouTube Data API accepts it.".into(),
                     action: None,
                 };
             }
@@ -155,7 +163,7 @@ fn check_copy_rules(payload: &PlatformPayload) -> PreflightCheckItem {
                     id: "copy_limits".into(),
                     status: PreflightStatus::Blocked,
                     title: format!("YouTube description exceeds 5000 chars ({desc_len}/5000)"),
-                    detail: "Trim the description to <= 5000 characters.".into(),
+                    detail: "Trim the description to <= 5000 characters (accounting for #Shorts tag when enabled).".into(),
                     action: None,
                 };
             }
@@ -391,16 +399,58 @@ fn check_media_and_r2(
 
     if needs_video {
         let vpath = req.local_video_path.trim();
-        if vpath.is_empty() || !Path::new(vpath).is_file() {
+        let vp = Path::new(vpath);
+        if vpath.is_empty() {
             return PreflightCheckItem {
                 id: "media_and_r2".into(),
                 status: PreflightStatus::Blocked,
                 title: "Local video file not found".into(),
-                detail: if vpath.is_empty() {
-                    "Select or render a video file first.".into()
-                } else {
-                    format!("File does not exist on disk: {vpath}")
-                },
+                detail: "Select or render a video file first.".into(),
+                action: None,
+            };
+        }
+        if let Err(msg) = crate::path_safety::reject_unsafe_local_path(vp, "video", true) {
+            return PreflightCheckItem {
+                id: "media_and_r2".into(),
+                status: PreflightStatus::Blocked,
+                title: "Unsafe video file path".into(),
+                detail: msg,
+                action: None,
+            };
+        }
+        let Ok(meta) = std::fs::metadata(vp) else {
+            return PreflightCheckItem {
+                id: "media_and_r2".into(),
+                status: PreflightStatus::Blocked,
+                title: "Local video file not found".into(),
+                detail: format!(
+                    "File does not exist on disk: {}",
+                    crate::http::redact_local_paths(vpath)
+                ),
+                action: None,
+            };
+        };
+        if !meta.is_file() {
+            return PreflightCheckItem {
+                id: "media_and_r2".into(),
+                status: PreflightStatus::Blocked,
+                title: "Local video path is not a file".into(),
+                detail: format!(
+                    "Path is not a regular file: {}",
+                    crate::http::redact_local_paths(vpath)
+                ),
+                action: None,
+            };
+        }
+        if meta.len() == 0 {
+            return PreflightCheckItem {
+                id: "media_and_r2".into(),
+                status: PreflightStatus::Blocked,
+                title: "Local video file is empty (0 bytes)".into(),
+                detail: format!(
+                    "Video file is 0 bytes and cannot be uploaded: {}",
+                    crate::http::redact_local_paths(vpath)
+                ),
                 action: None,
             };
         }
@@ -409,26 +459,86 @@ fn check_media_and_r2(
     if let PlatformPayload::Youtube(yt) = &req.payload {
         if let Some(ref thumb) = yt.thumbnail_path {
             let trimmed = thumb.trim();
-            if !trimmed.is_empty() && !Path::new(trimmed).is_file() {
-                return PreflightCheckItem {
-                    id: "media_and_r2".into(),
-                    status: PreflightStatus::NeedsAttention,
-                    title: "Thumbnail file not found".into(),
-                    detail: format!("Selected thumbnail is missing: {trimmed}"),
-                    action: None,
-                };
+            if !trimmed.is_empty() {
+                let tp = Path::new(trimmed);
+                if let Err(msg) = crate::path_safety::reject_unsafe_local_path(tp, "thumbnail", true) {
+                    return PreflightCheckItem {
+                        id: "media_and_r2".into(),
+                        status: PreflightStatus::Blocked,
+                        title: "Unsafe thumbnail file path".into(),
+                        detail: msg,
+                        action: None,
+                    };
+                }
+                match std::fs::metadata(tp) {
+                    Ok(m) if m.is_file() && m.len() > 0 => {}
+                    Ok(_) => {
+                        return PreflightCheckItem {
+                            id: "media_and_r2".into(),
+                            status: PreflightStatus::NeedsAttention,
+                            title: "Thumbnail file is empty".into(),
+                            detail: format!(
+                                "Selected thumbnail is empty (0 bytes): {}",
+                                crate::http::redact_local_paths(trimmed)
+                            ),
+                            action: None,
+                        };
+                    }
+                    Err(_) => {
+                        return PreflightCheckItem {
+                            id: "media_and_r2".into(),
+                            status: PreflightStatus::NeedsAttention,
+                            title: "Thumbnail file not found".into(),
+                            detail: format!(
+                                "Selected thumbnail is missing: {}",
+                                crate::http::redact_local_paths(trimmed)
+                            ),
+                            action: None,
+                        };
+                    }
+                }
             }
         }
         if let Some(ref srt) = yt.caption_srt_path {
             let trimmed = srt.trim();
-            if !trimmed.is_empty() && !Path::new(trimmed).is_file() {
-                return PreflightCheckItem {
-                    id: "media_and_r2".into(),
-                    status: PreflightStatus::NeedsAttention,
-                    title: "Caption SRT file not found".into(),
-                    detail: format!("Selected caption file is missing: {trimmed}"),
-                    action: None,
-                };
+            if !trimmed.is_empty() {
+                let sp = Path::new(trimmed);
+                if let Err(msg) = crate::path_safety::reject_unsafe_local_path(sp, "caption SRT", true) {
+                    return PreflightCheckItem {
+                        id: "media_and_r2".into(),
+                        status: PreflightStatus::Blocked,
+                        title: "Unsafe caption SRT path".into(),
+                        detail: msg,
+                        action: None,
+                    };
+                }
+                match std::fs::metadata(sp) {
+                    Ok(m) if m.is_file() && m.len() > 0 => {}
+                    Ok(_) => {
+                        return PreflightCheckItem {
+                            id: "media_and_r2".into(),
+                            status: PreflightStatus::NeedsAttention,
+                            title: "Caption SRT file is empty".into(),
+                            detail: format!(
+                                "Selected caption file is empty (0 bytes): {}",
+                                crate::http::redact_local_paths(trimmed)
+                            ),
+                            action: None,
+                        };
+                    }
+                    Err(_) => {
+                        return PreflightCheckItem {
+                            id: "media_and_r2".into(),
+                            status: PreflightStatus::NeedsAttention,
+                            title: "Caption SRT file not found".into(),
+                            detail: format!(
+                                "Selected caption file is missing: {}",
+                                crate::http::redact_local_paths(trimmed)
+                            ),
+                            action: None,
+                        };
+                    }
+                }
             }
         }
     }
@@ -511,7 +621,9 @@ fn check_daily_quota(
         now
     };
     let since = reference - Duration::hours(24);
-    let count = db.count_recent_published_jobs(platform, since).unwrap_or(0);
+    let count = db
+        .count_jobs_in_24h_window(platform, since, reference)
+        .unwrap_or(0);
     let (warn_at, cap) = daily_quota_limits(platform);
     if count >= cap {
         PreflightCheckItem {
@@ -955,5 +1067,159 @@ mod tests {
             .any(|c| c.id == "copy_limits" && c.status == PreflightStatus::Blocked));
 
         let _ = std::fs::remove_file(&vid);
+    }
+
+    #[test]
+    fn shorts_95_char_title_is_not_false_blocked_and_zero_byte_or_unc_blocks() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let vid = temp_video_file();
+        let title_95 = "A".repeat(95);
+        let req = ScheduleRequest {
+            project_id: None,
+            local_video_path: vid.to_string_lossy().into_owned(),
+            scheduled_for: now,
+            payload: PlatformPayload::Youtube(YoutubeOptions {
+                title: title_95,
+                description: "Short description".into(),
+                tags: vec![],
+                category_id: "27".into(),
+                default_language: "en".into(),
+                privacy_status: "public".into(),
+                made_for_kids: false,
+                contains_synthetic_media: false,
+                thumbnail_path: None,
+                caption_srt_path: None,
+                playlist_id: None,
+                publish_at: None,
+                is_short: true,
+                related_video_id: None,
+                first_comment: None,
+            }),
+            force_queue: false,
+        };
+        let rep = run_publishing_preflight_with_statuses(
+            &req,
+            &AppConfig::default(),
+            &db,
+            &[dummy_status("youtube", true, None)],
+            None,
+            None,
+            now,
+        );
+        // 95 chars must NOT be Blocked (only NeedsAttention for >70 mobile truncation).
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.id == "copy_limits" && c.status == PreflightStatus::NeedsAttention));
+
+        // 0-byte video file must Block.
+        let zero_vid = std::env::temp_dir().join(format!("kanalcast-zero-{}.mp4", Uuid::new_v4()));
+        std::fs::write(&zero_vid, b"").unwrap();
+        let mut zero_req = req.clone();
+        zero_req.local_video_path = zero_vid.to_string_lossy().into_owned();
+        let rep_zero = run_publishing_preflight_with_statuses(
+            &zero_req,
+            &AppConfig::default(),
+            &db,
+            &[dummy_status("youtube", true, None)],
+            None,
+            None,
+            now,
+        );
+        assert!(rep_zero
+            .checks
+            .iter()
+            .any(|c| c.id == "media_and_r2" && c.status == PreflightStatus::Blocked));
+
+        // UNC path must Block.
+        let mut unc_req = req;
+        unc_req.local_video_path = r"\\evil-server\share\clip.mp4".into();
+        let rep_unc = run_publishing_preflight_with_statuses(
+            &unc_req,
+            &AppConfig::default(),
+            &db,
+            &[dummy_status("youtube", true, None)],
+            None,
+            None,
+            now,
+        );
+        assert!(rep_unc
+            .checks
+            .iter()
+            .any(|c| c.id == "media_and_r2" && c.status == PreflightStatus::Blocked));
+
+        let _ = std::fs::remove_file(&vid);
+        let _ = std::fs::remove_file(&zero_vid);
+    }
+
+    #[test]
+    fn future_scheduled_jobs_count_toward_24h_quota_window() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Utc::now();
+        let future_slot = now + Duration::days(3);
+        let vid = temp_video_file();
+        for i in 0..15 {
+            let job = ScheduledJob {
+                id: format!("tt-future-{i}"),
+                project_id: None,
+                profile_id: "default".into(),
+                platform: Platform::Tiktok,
+                status: JobStatus::ScheduledQueue,
+                scheduled_for: future_slot - Duration::hours(2),
+                local_video_path: Some(vid.to_string_lossy().into_owned()),
+                r2_object_key: None,
+                remote_video_url: None,
+                payload: PlatformPayload::Tiktok(crate::models::TiktokOptions {
+                    caption: "Hello".into(),
+                    post_mode: "UPLOAD".into(),
+                    privacy_level: "PUBLIC_TO_EVERYONE".into(),
+                    disable_duet: false,
+                    disable_comment: false,
+                    disable_stitch: false,
+                    is_aigc: false,
+                    cover_timestamp_ms: None,
+                }),
+                remote_post_id: None,
+                release_url: None,
+                error_message: None,
+                error_category: None,
+                idempotency_key: None,
+                attempts: 0,
+                created_at: now,
+                updated_at: now,
+            };
+            db.upsert_job(&job).unwrap();
+        }
+        let req = ScheduleRequest {
+            project_id: None,
+            local_video_path: vid.to_string_lossy().into_owned(),
+            scheduled_for: future_slot,
+            payload: PlatformPayload::Tiktok(crate::models::TiktokOptions {
+                caption: "One more".into(),
+                post_mode: "UPLOAD".into(),
+                privacy_level: "PUBLIC_TO_EVERYONE".into(),
+                disable_duet: false,
+                disable_comment: false,
+                disable_stitch: false,
+                is_aigc: false,
+                cover_timestamp_ms: None,
+            }),
+            force_queue: false,
+        };
+        let rep = run_publishing_preflight_with_statuses(
+            &req,
+            &AppConfig::default(),
+            &db,
+            &[dummy_status("tiktok", true, None)],
+            None,
+            None,
+            now,
+        );
+        let _ = std::fs::remove_file(&vid);
+        assert!(rep
+            .checks
+            .iter()
+            .any(|c| c.id == "api_quota_24h" && c.status == PreflightStatus::Blocked));
     }
 }

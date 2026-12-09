@@ -26,96 +26,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
-fn has_ntfs_ads_colon(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            let is_drive_letter = idx == 1
-                && bytes[0].is_ascii_alphabetic()
-                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None);
-            if !is_drive_letter {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_windows_reserved_device_name(path: &Path) -> bool {
-    for comp in path.components() {
-        let std::path::Component::Normal(part) = comp else {
-            continue;
-        };
-        let raw = part.to_string_lossy();
-        let trimmed = raw.trim_end_matches([' ', '.']);
-        let stem = trimmed.split('.').next().unwrap_or(trimmed);
-        let upper = stem.to_ascii_uppercase();
-        if matches!(
-            upper.as_str(),
-            "CON"
-                | "PRN"
-                | "AUX"
-                | "NUL"
-                | "COM1"
-                | "COM2"
-                | "COM3"
-                | "COM4"
-                | "COM5"
-                | "COM6"
-                | "COM7"
-                | "COM8"
-                | "COM9"
-                | "LPT1"
-                | "LPT2"
-                | "LPT3"
-                | "LPT4"
-                | "LPT5"
-                | "LPT6"
-                | "LPT7"
-                | "LPT8"
-                | "LPT9"
-        ) {
-            return true;
-        }
-    }
-    false
-}
-
 pub(super) fn reject_unsafe_media_path(path: &Path, label: &str) -> Result<()> {
-    let s = path.to_string_lossy();
-    let trimmed = s.trim();
-    let normalized = trimmed.replace('/', "\\");
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || normalized.starts_with(r"\\")
-        || has_ntfs_ads_colon(trimmed)
-        || is_windows_reserved_device_name(path)
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(KanalCastError::Validation(format!(
-            "Invalid {label} file path."
-        )));
-    }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(prefix)) = path.components().next() {
-            if matches!(
-                prefix.kind(),
-                Prefix::UNC(_, _)
-                    | Prefix::VerbatimUNC(_, _)
-                    | Prefix::Verbatim(_)
-                    | Prefix::DeviceNS(_)
-            ) {
-                return Err(KanalCastError::Validation(format!(
-                    "Invalid {label} network or device path."
-                )));
-            }
-        }
-    }
-    Ok(())
+    crate::path_safety::reject_unsafe_local_path(path, label, false)
+        .map_err(KanalCastError::Validation)
 }
 
 pub(crate) fn validate_local_video_path(path: &Path) -> Result<()> {
@@ -123,7 +36,7 @@ pub(crate) fn validate_local_video_path(path: &Path) -> Result<()> {
     if !path.is_file() {
         return Err(KanalCastError::Media(format!(
             "Video file does not exist: {}",
-            path.display()
+            crate::http::redact_local_paths(&path.display().to_string())
         )));
     }
     Ok(())
@@ -138,7 +51,7 @@ pub(crate) fn validate_local_asset_path(
     if !path.is_file() {
         return Err(KanalCastError::Media(format!(
             "{label} file does not exist: {}",
-            path.display()
+            crate::http::redact_local_paths(&path.display().to_string())
         )));
     }
     let ext = path

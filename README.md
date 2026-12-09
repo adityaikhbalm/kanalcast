@@ -19,13 +19,16 @@ Lightweight, local-first **Rust + Tauri v2 + Svelte 5** creator studio and headl
 ```text
 kanalcast/
 ├── crates/
-│   ├── core/          # Shared Rust engine (YouTube/Meta/Threads/TikTok APIs, Smart Preflight, FFmpeg Auto-QC & Highlight Montage, ONNX Vision auto-track, 1-Click SHA-256 FFmpeg setup, Whisper/SEO/ASS, SQLite v2 migrations, R2 SigV4 + KCENC2, encrypted backups, real-data analytics)
+│   ├── core/          # Shared Rust engine (YouTube/Meta/Threads/TikTok APIs, Smart Preflight, FFmpeg Auto-QC & Highlight Montage, ONNX Vision auto-track, 1-Click SHA-256 FFmpeg setup, Whisper/SEO/ASS, SQLite v4 migrations, R2 SigV4 + KCENC2, encrypted KCBKP2 backups, real-data analytics)
 │   └── cli/           # Headless CLI binary (`kanalcast`) for local workflows and GitHub Actions cron runners
 ├── apps/desktop/      # Tauri v2 + Svelte 5 Broadcast Editorial Studio (ID/EN i18n, Dark/Light themes, direct OAuth, Safe-Zone & YouTube Feed previews, Calendar Pro, Storage Breakdown, About & Signed Auto-Update)
+├── site/              # Static GitHub Pages site (landing page, Privacy Policy, Terms of Service, client-side OAuth callback helper)
+├── scripts/           # Shared CI/release validation scripts (`check_version_sync.py`)
 ├── docs/              # API setup documentation & curated GUI screenshots
 └── .github/workflows/
-    ├── ci-release.yml        # Fast PR CI (Rust + UI unit tests + Windows check) & tag-triggered Ed25519-signed Windows releases
-    ├── pr-security.yml       # Gitleaks secret scan, RustSec & pnpm CVE audit, version sync & privacy guard
+    ├── ci-release.yml        # Fast PR CI (Rust + lean CLI + UI unit tests + Windows check) & tag-triggered Ed25519-signed Windows releases
+    ├── pr-security.yml       # Gitleaks secret scan, RustSec & pnpm CVE audit, version sync, em-dash, site & privacy guard
+    ├── pages.yml             # Static GitHub Pages deployment for `site/`
     ├── scheduled-publish.yml # 30-min cron runner executing queued Instagram/TikTok/Threads jobs from encrypted private R2 queue
     └── analytics-sync.yml    # Daily cron pulling 5-platform analytics into encrypted private R2 snapshot
 ```
@@ -91,8 +94,9 @@ pnpm check:ui
 pnpm test:ui
 pnpm build:ui
 
-# 2. Run Rust clippy & unit tests (locked dependencies)
+# 2. Run Rust clippy (workspace + lean CLI without vision-onnx) & unit tests (locked dependencies)
 cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p kanalcast-cli --all-targets -- -D warnings
 cargo test --locked -p kanalcast-core -p kanalcast-cli
 
 # 3. Run CLI

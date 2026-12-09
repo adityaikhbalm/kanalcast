@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 fn trend_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}]{2,}").unwrap())
+    RE.get_or_init(|| Regex::new(r"[\p{L}\p{N}]{2,}").expect("valid static trend word regex"))
 }
 
 const STOPWORDS: &[&str] = &[
@@ -36,7 +36,7 @@ pub async fn fetch_trend_radar(
         .map(str::trim)
         .filter(|c| !c.is_empty() && *c != "0" && c.chars().all(|ch| ch.is_ascii_digit()));
 
-    let yt = YoutubeClient::from_config(cfg)?;
+    let yt = YoutubeClient::from_config_async(cfg).await?;
     let (videos, source) = yt
         .fetch_trending_videos_with_source(&region, cat_clean, max_results.clamp(10, 50))
         .await?;
