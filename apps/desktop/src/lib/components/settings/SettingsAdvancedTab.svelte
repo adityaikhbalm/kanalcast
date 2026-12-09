@@ -1,14 +1,25 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import {
+    api,
+    isTauriRuntime,
+    pickBackupFile,
+    pickExecutable,
+    saveBackupFileDialog,
+  } from '../../api';
   import CredentialInputRow from '../CredentialInputRow.svelte';
+  import DownloadProgressBox from '../DownloadProgressBox.svelte';
   import Icon from '../Icon.svelte';
   import { i18n, type Locale } from '../../i18n/index.svelte';
-  import { GH_SECRET_COMMANDS, SECRET_OPTIONS } from '../../settingsConfig';
+  import { isApiKeySecretName } from '../../security';
+  import { formatBytes, GH_SECRET_COMMANDS, SECRET_OPTIONS } from '../../settingsConfig';
   import { theme, type ThemeMode } from '../../theme.svelte';
   import type {
     AppConfig,
     FfmpegDownloadProgress,
     StorageBreakdown,
     SystemStatus,
+    VisionStatus,
   } from '../../types';
 
   interface Props {
@@ -19,37 +30,16 @@
     savedSecretHints: Record<string, string>;
     savingSecretKey: string | null;
     discoveringMetaIds: boolean;
-    queueKeyRevealSeq: number;
-    secretKey: string;
-    secretValue: string;
-    vaultRevealed: boolean;
-    vaultRevealing: boolean;
-    vaultShowingMask: boolean;
-    vaultDisplayValue: string;
-    vaultKeySaved: boolean;
-    vaultCanRevealSaved: boolean;
-    copiedGh: boolean;
-    installingFfmpeg: boolean;
-    ffmpegProgress: FfmpegDownloadProgress | null;
     storageBreakdown: StorageBreakdown | null;
-    clearingStorageId: string | null;
-    confirmClearStorageId: string | null;
-    backupPassphrase: string;
-    backingUp: boolean;
-    restoringBackup: boolean;
+    visionStatus: VisionStatus | null;
     onChangeLanguage: (next: Locale) => Promise<void>;
-    onBrowseBinary: (field: 'ffmpeg_bin' | 'ffprobe_bin') => Promise<void> | void;
-    onInstallFfmpeg: () => Promise<void> | void;
-    onClearStorageCategory: (categoryId: string) => Promise<void> | void;
-    onExportBackup: () => Promise<void> | void;
-    onImportBackup: () => Promise<void> | void;
     onDiscoverMetaIds: () => Promise<void> | void;
     onInlineSecretChange: (key: string, value: string) => void;
-    onSaveSecret: (key: string, value: string) => Promise<void> | void;
-    onGenerateRandomQueueKey: () => void;
-    onVaultInput: (raw: string) => void;
-    onToggleVaultReveal: () => Promise<void> | void;
-    onCopyGhCommands: () => Promise<void> | void;
+    onSaveSecret: (key: string, value: string) => Promise<boolean> | void;
+    onRevealSavedSecret: (key: string) => Promise<string | null>;
+    onResetAfterRestore: () => void;
+    onRefresh: () => Promise<void>;
+    onToast: (toast: { kind: 'ok' | 'err'; text: string } | null) => void;
   }
 
   let {
@@ -60,38 +50,43 @@
     savedSecretHints,
     savingSecretKey,
     discoveringMetaIds,
-    queueKeyRevealSeq,
-    secretKey = $bindable(),
-    secretValue,
-    vaultRevealed,
-    vaultRevealing,
-    vaultShowingMask,
-    vaultDisplayValue,
-    vaultKeySaved,
-    vaultCanRevealSaved,
-    copiedGh,
-    installingFfmpeg,
-    ffmpegProgress,
-    storageBreakdown,
-    clearingStorageId,
-    confirmClearStorageId,
-    backupPassphrase = $bindable(),
-    backingUp,
-    restoringBackup,
+    storageBreakdown = $bindable(),
+    visionStatus = $bindable(),
     onChangeLanguage,
-    onBrowseBinary,
-    onInstallFfmpeg,
-    onClearStorageCategory,
-    onExportBackup,
-    onImportBackup,
     onDiscoverMetaIds,
     onInlineSecretChange,
     onSaveSecret,
-    onGenerateRandomQueueKey,
-    onVaultInput,
-    onToggleVaultReveal,
-    onCopyGhCommands,
+    onRevealSavedSecret,
+    onResetAfterRestore,
+    onRefresh,
+    onToast,
   }: Props = $props();
+
+  let mounted = true;
+  let secretKey = $state('YOUTUBE_CLIENT_ID');
+  let secretValue = $state('');
+  let queueKeyRevealSeq = $state(0);
+  let copiedGh = $state(false);
+  let copiedGhTimer: ReturnType<typeof setTimeout> | null = null;
+  let installingFfmpeg = $state(false);
+  let ffmpegProgress = $state.raw<FfmpegDownloadProgress | null>(null);
+  let clearingStorageId = $state<string | null>(null);
+  let confirmClearStorageId = $state<string | null>(null);
+  let backupPassphrase = $state('');
+  let backingUp = $state(false);
+  let restoringBackup = $state(false);
+
+  $effect(() => {
+    void secretKey;
+    secretValue = '';
+  });
+
+  onDestroy(() => {
+    mounted = false;
+    secretValue = '';
+    backupPassphrase = '';
+    if (copiedGhTimer) clearTimeout(copiedGhTimer);
+  });
 
   function isSecretSaved(key: string): boolean {
     return savedSecretSet.has(key);
@@ -105,11 +100,150 @@
     return keys.filter((k) => savedSecretSet.has(k)).length;
   }
 
-  function formatBytes(bytes: number): string {
-    if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-    if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
-    return `${bytes} B`;
+  function generateRandomQueueKey() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+    onInlineSecretChange('KANALCAST_QUEUE_KEY', hex);
+    queueKeyRevealSeq += 1;
+    onToast({ kind: 'ok', text: i18n.t.settings.queueKeyGeneratedMsg });
+  }
+
+  async function browseBinary(field: 'ffmpeg_bin' | 'ffprobe_bin') {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const chosen = await pickExecutable();
+    if (chosen) {
+      draft[field] = chosen;
+    }
+  }
+
+  async function handleInstallFfmpeg() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    installingFfmpeg = true;
+    ffmpegProgress = {
+      stage: i18n.t.settings.ffmpegInstallingBtn,
+      percent: 1,
+      downloaded_mb: 0,
+      total_mb: 114,
+    };
+    onToast(null);
+    try {
+      await api.downloadFfmpeg((p) => {
+        if (mounted) ffmpegProgress = p;
+      });
+      await onRefresh();
+      const sb = await api.getStorageBreakdown();
+      if (mounted) storageBreakdown = sb;
+      onToast({ kind: 'ok', text: i18n.t.settings.ffmpegInstallDoneMsg });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) {
+        installingFfmpeg = false;
+        ffmpegProgress = null;
+      }
+    }
+  }
+
+  async function handleClearStorageCategory(categoryId: string) {
+    if (confirmClearStorageId !== categoryId) {
+      confirmClearStorageId = categoryId;
+      return;
+    }
+    confirmClearStorageId = null;
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    clearingStorageId = categoryId;
+    onToast(null);
+    try {
+      const sb = await api.clearStorageCategory(categoryId);
+      if (mounted) storageBreakdown = sb;
+      if (categoryId === 'vision') {
+        const vs = await api.getVisionStatus();
+        if (mounted) visionStatus = vs;
+      }
+      await onRefresh();
+      onToast({ kind: 'ok', text: i18n.t.settings.storageClearedMsg });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) clearingStorageId = null;
+    }
+  }
+
+  async function handleExportBackup() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const dest = await saveBackupFileDialog();
+    if (!dest) return;
+    backingUp = true;
+    onToast(null);
+    try {
+      await api.exportWorkspaceBackup(dest, backupPassphrase.trim() || null);
+      onToast({ kind: 'ok', text: `${i18n.t.settings.backupExportOk} ${dest}` });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) {
+        backingUp = false;
+        backupPassphrase = '';
+      }
+    }
+  }
+
+  async function handleImportBackup() {
+    if (!isTauriRuntime()) {
+      onToast({ kind: 'err', text: i18n.t.studio.errPreviewNoTauri });
+      return;
+    }
+    const src = await pickBackupFile();
+    if (!src) return;
+    restoringBackup = true;
+    onToast(null);
+    try {
+      await api.importWorkspaceBackup(src, backupPassphrase.trim() || null);
+      onResetAfterRestore();
+      await onRefresh();
+      onToast({ kind: 'ok', text: i18n.t.settings.backupImportOk });
+    } catch (e) {
+      onToast({ kind: 'err', text: String(e) });
+    } finally {
+      if (mounted) {
+        restoringBackup = false;
+        backupPassphrase = '';
+      }
+    }
+  }
+
+  async function copyGhCommands() {
+    try {
+      await navigator.clipboard.writeText(GH_SECRET_COMMANDS);
+      copiedGh = true;
+      if (copiedGhTimer) clearTimeout(copiedGhTimer);
+      copiedGhTimer = setTimeout(() => {
+        copiedGh = false;
+        copiedGhTimer = null;
+      }, 2200);
+    } catch {
+      copiedGh = false;
+    }
+  }
+
+  async function handleSaveVaultSecret() {
+    const ok = await onSaveSecret(secretKey, secretValue);
+    if (ok) {
+      secretValue = '';
+    }
   }
 </script>
 
@@ -174,7 +308,7 @@
           type="button"
           class="btn btn-sm btn-primary"
           disabled={installingFfmpeg}
-          onclick={() => void onInstallFfmpeg()}
+          onclick={() => void handleInstallFfmpeg()}
         >
           <Icon name="save" size={14} />
           <span>
@@ -185,12 +319,11 @@
         </button>
         {#if installingFfmpeg && ffmpegProgress}
           <div class="ff-prog-wrap">
-            <div class="ff-prog-track">
-              <div class="ff-prog-fill" style={`width: ${ffmpegProgress.percent}%`}></div>
-            </div>
-            <span class="mono ff-prog-txt">
-              {ffmpegProgress.stage} ({ffmpegProgress.percent}%)
-            </span>
+            <DownloadProgressBox
+              label={ffmpegProgress.stage}
+              percent={ffmpegProgress.percent}
+              compact={true}
+            />
           </div>
         {/if}
       </div>
@@ -199,7 +332,7 @@
           <label class="field-label" for="cfg-ff">{i18n.t.settings.ffmpegPathLabel}</label>
           <div class="input-with-btn">
             <input id="cfg-ff" class="input mono" bind:value={draft.ffmpeg_bin} />
-            <button type="button" class="btn btn-sm" onclick={() => void onBrowseBinary('ffmpeg_bin')}>
+            <button type="button" class="btn btn-sm" onclick={() => void browseBinary('ffmpeg_bin')}>
               {i18n.t.settings.pickExeBtn}
             </button>
           </div>
@@ -208,7 +341,7 @@
           <label class="field-label" for="cfg-fp">{i18n.t.settings.ffprobePathLabel}</label>
           <div class="input-with-btn">
             <input id="cfg-fp" class="input mono" bind:value={draft.ffprobe_bin} />
-            <button type="button" class="btn btn-sm" onclick={() => void onBrowseBinary('ffprobe_bin')}>
+            <button type="button" class="btn btn-sm" onclick={() => void browseBinary('ffprobe_bin')}>
               {i18n.t.settings.pickExeBtn}
             </button>
           </div>
@@ -282,7 +415,7 @@
               <div class="storage-meta">
                 <strong>{cat.label}</strong>
                 <span class="mono storage-size">
-                  {formatBytes(cat.bytes)} · {cat.file_count} files
+                  {formatBytes(cat.bytes)} · {cat.file_count} {i18n.t.settings.storageFilesUnit}
                 </span>
               </div>
               {#if cat.clearable}
@@ -290,7 +423,7 @@
                   type="button"
                   class="btn btn-sm {confirmClearStorageId === cat.id ? 'btn-danger' : ''}"
                   disabled={clearingStorageId === cat.id || cat.bytes === 0}
-                  onclick={() => void onClearStorageCategory(cat.id)}
+                  onclick={() => void handleClearStorageCategory(cat.id)}
                 >
                   {confirmClearStorageId === cat.id
                     ? i18n.t.settings.storageConfirmClearBtn
@@ -348,7 +481,7 @@
                 extraActionLabel={sk === 'KANALCAST_QUEUE_KEY'
                   ? i18n.t.settings.generateQueueKeyBtn
                   : undefined}
-                onExtraAction={sk === 'KANALCAST_QUEUE_KEY' ? onGenerateRandomQueueKey : undefined}
+                onExtraAction={sk === 'KANALCAST_QUEUE_KEY' ? generateRandomQueueKey : undefined}
                 revealSeq={sk === 'KANALCAST_QUEUE_KEY' ? queueKeyRevealSeq : 0}
                 onInput={(v) => onInlineSecretChange(sk, v)}
                 onSave={() => void onSaveSecret(sk, inlineSecrets[sk] ?? '')}
@@ -374,55 +507,23 @@
             {/each}
           </select>
         </div>
-        <div>
-          <label class="field-label" for="sec-val">{i18n.t.settings.secretValueLabel}</label>
-          <div class="input-with-btn">
-            <input
-              id="sec-val"
-              class="input mono"
-              type={vaultRevealed ? 'text' : 'password'}
-              autocomplete="new-password"
-              autocapitalize="off"
-              autocorrect="off"
-              spellcheck={false}
-              value={vaultDisplayValue}
-              onfocus={(e) => {
-                if (vaultShowingMask) e.currentTarget.select();
-              }}
-              oninput={(e) => onVaultInput(e.currentTarget.value)}
-              placeholder={i18n.t.settings.secretPlaceholder}
-            />
-            <button
-              type="button"
-              class="btn btn-sm"
-              disabled={vaultRevealing || (!(vaultKeySaved && vaultCanRevealSaved) && !secretValue.trim())}
-              title={vaultRevealed
-                ? i18n.t.settings.hideSecretAria
-                : secretValue.trim() || (vaultKeySaved && vaultCanRevealSaved)
-                  ? i18n.t.settings.showSecretAria
-                  : i18n.t.settings.secretVaultLockedTooltip}
-              aria-label={vaultRevealed
-                ? i18n.t.settings.hideSecretAria
-                : i18n.t.settings.showSecretAria}
-              onclick={() => void onToggleVaultReveal()}
-            >
-              <Icon name={vaultRevealed ? 'eye-off' : 'eye'} size={14} />
-            </button>
-          </div>
-        </div>
-        <button
-          type="button"
-          class="btn btn-amber"
-          onclick={() => void onSaveSecret(secretKey, secretValue)}
-          disabled={savingSecretKey !== null || !secretValue.trim()}
-        >
-          <Icon name="key" size={14} />
-          <span>
-            {savingSecretKey === secretKey
-              ? i18n.t.settings.savingBtn
-              : i18n.t.settings.saveSecretBtn}
-          </span>
-        </button>
+        <CredentialInputRow
+          id="sec-val"
+          secretKeyId={secretKey}
+          label={i18n.t.settings.secretValueLabel}
+          value={secretValue}
+          placeholder={i18n.t.settings.secretPlaceholder}
+          saved={isSecretSaved(secretKey)}
+          savedHint={savedSecretHints[secretKey] ?? null}
+          rejectUrl={isApiKeySecretName(secretKey)}
+          saving={savingSecretKey === secretKey}
+          saveVariant="amber"
+          onRevealSaved={isApiKeySecretName(secretKey)
+            ? () => onRevealSavedSecret(secretKey)
+            : undefined}
+          onInput={(v) => (secretValue = v)}
+          onSave={() => void handleSaveVaultSecret()}
+        />
       </div>
 
       <details class="gh-box">
@@ -430,7 +531,7 @@
         <div class="gh-inner">
           <div class="gh-head">
             <h3 class="gh-title">{i18n.t.settings.ghHeading}</h3>
-            <button type="button" class="btn btn-sm" onclick={() => void onCopyGhCommands()}>
+            <button type="button" class="btn btn-sm" onclick={() => void copyGhCommands()}>
               <Icon name={copiedGh ? 'check' : 'copy'} size={13} />
               <span>{copiedGh ? i18n.t.settings.copiedBtn : i18n.t.settings.copyCommandsBtn}</span>
             </button>
@@ -478,7 +579,7 @@
             type="button"
             class="btn btn-sm btn-primary"
             disabled={backingUp || restoringBackup}
-            onclick={() => void onExportBackup()}
+            onclick={() => void handleExportBackup()}
           >
             <Icon name="save" size={14} />
             <span>{i18n.t.settings.backupExportBtn}</span>
@@ -487,7 +588,7 @@
             type="button"
             class="btn btn-sm"
             disabled={backingUp || restoringBackup}
-            onclick={() => void onImportBackup()}
+            onclick={() => void handleImportBackup()}
           >
             <Icon name="folder" size={14} />
             <span>{i18n.t.settings.backupImportBtn}</span>
@@ -657,27 +758,6 @@
 
   .ff-prog-wrap {
     width: 100%;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-
-  .ff-prog-track {
-    height: 6px;
-    border-radius: 999px;
-    background: var(--bg-inset);
-    overflow: hidden;
-  }
-
-  .ff-prog-fill {
-    height: 100%;
-    background: var(--accent);
-    transition: width 150ms ease;
-  }
-
-  .ff-prog-txt {
-    font-size: 11px;
-    color: var(--text-muted);
   }
 
   .storage-list {

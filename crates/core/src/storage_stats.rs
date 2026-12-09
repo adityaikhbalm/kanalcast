@@ -5,7 +5,10 @@ use crate::models::{StorageBreakdown, StorageCategoryStat};
 use std::path::Path;
 
 fn dir_usage_no_symlinks(root: &Path) -> (u64, usize) {
-    if !root.exists() {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return (0, 0);
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
         return (0, 0);
     }
     let mut bytes: u64 = 0;
@@ -35,7 +38,10 @@ fn dir_usage_no_symlinks(root: &Path) -> (u64, usize) {
 }
 
 fn clear_dir_contents_safe(root: &Path) -> Result<()> {
-    if !root.is_dir() {
+    let Ok(root_meta) = std::fs::symlink_metadata(root) else {
+        return Ok(());
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
         return Ok(());
     }
     for entry in std::fs::read_dir(root)?.flatten() {
@@ -60,7 +66,8 @@ fn clear_dir_contents_safe(root: &Path) -> Result<()> {
 pub fn inspect_storage_breakdown() -> Result<StorageBreakdown> {
     let base = data_dir()?;
     let whisper_dir = base.join("whisper");
-    let vision_dir = base.join("vision_models");
+    let vision_dir = crate::vision::vision_models_dir()
+        .unwrap_or_else(|_| base.join("vision").join("models"));
     let temp_dir = kanalcast_temp_dir();
 
     let (whisper_bytes, whisper_files) = dir_usage_no_symlinks(&whisper_dir);
@@ -72,7 +79,7 @@ pub fn inspect_storage_breakdown() -> Result<StorageBreakdown> {
     if let Ok(entries) = std::fs::read_dir(&base) {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name == "whisper" || name == "vision_models" {
+            if name == "whisper" || name == "vision" || name == "vision_models" {
                 continue;
             }
             let path = entry.path();
@@ -141,14 +148,24 @@ pub fn clear_storage_category(category_id: &str) -> Result<StorageBreakdown> {
     let base = data_dir()?;
     match category_id.trim() {
         "temp_cache" => {
+            let Some(_permit) =
+                crate::process_guard::BackgroundConcurrency::global().try_acquire_heavy_media()
+            else {
+                return Err(KanalCastError::Validation(
+                    "Cannot clear temp cache while a video render, transcription, or analysis job is running.".into(),
+                ));
+            };
             clear_dir_contents_safe(&kanalcast_temp_dir())?;
+            clear_dir_contents_safe(&crate::http::kanalcast_backup_temp_dir())?;
         }
         "whisper" => {
             clear_dir_contents_safe(&base.join("whisper"))?;
         }
         "vision" => {
             crate::vision::clear_vision_cache();
-            clear_dir_contents_safe(&base.join("vision_models"))?;
+            let vdir = crate::vision::vision_models_dir()
+                .unwrap_or_else(|_| base.join("vision").join("models"));
+            clear_dir_contents_safe(&vdir)?;
         }
         other => {
             return Err(KanalCastError::Validation(format!(

@@ -30,16 +30,23 @@ const FALLBACK_WORLD_TIMEZONES = [
   'UTC',
 ];
 
+let cachedWorldTimezones: string[] | null = null;
+
 export function getWorldTimezones(): string[] {
+  if (cachedWorldTimezones) return cachedWorldTimezones;
   try {
     const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
     if (typeof intl.supportedValuesOf === 'function') {
       const all = intl.supportedValuesOf('timeZone').filter((z) => !INDONESIA_TZ_IDS.has(z));
-      if (all.length > 0) return all;
+      if (all.length > 0) {
+        cachedWorldTimezones = all;
+        return all;
+      }
     }
   } catch {
     // Fall back to curated global IANA list
   }
+  cachedWorldTimezones = FALLBACK_WORLD_TIMEZONES;
   return FALLBACK_WORLD_TIMEZONES;
 }
 
@@ -89,19 +96,54 @@ export const POPULAR_AUDIENCE_MARKETS: readonly { id: string; idLabel: string; e
 
 export const POPULAR_MARKET_IDS = new Set(POPULAR_AUDIENCE_MARKETS.map((m) => m.id));
 
+const MAX_TZ_FORMATTERS = 32;
+const tzPartsFormatters = new Map<string, Intl.DateTimeFormat>();
+
+function getTzPartsFormatter(tz: string, includeSeconds: boolean): Intl.DateTimeFormat {
+  const key = `${tz}|${includeSeconds ? 's' : 'm'}`;
+  const existing = tzPartsFormatters.get(key);
+  if (existing) return existing;
+  if (tzPartsFormatters.size >= MAX_TZ_FORMATTERS) {
+    const oldest = tzPartsFormatters.keys().next().value;
+    if (oldest !== undefined) tzPartsFormatters.delete(oldest);
+  }
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    ...(includeSeconds ? { second: '2-digit' } : {}),
+    hourCycle: 'h23',
+  });
+  tzPartsFormatters.set(key, fmt);
+  return fmt;
+}
+
+/** Formats a Date into `<input type="datetime-local">` value (`YYYY-MM-DDTHH:MM`). */
+export function formatDatetimeLocal(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Builds a default local datetime string (`YYYY-MM-DDTHH:MM`) for a picked calendar date. */
+export function buildCalendarDateDefaultLocal(dateKey: string, now = new Date()): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  if (!y || !m || !d) return formatDatetimeLocal(now);
+  const picked = new Date(y, m - 1, d, 19, 0, 0, 0);
+  if (picked.getTime() <= now.getTime()) {
+    const nextHour = new Date(now.getTime() + 60 * 60 * 1000);
+    nextHour.setMinutes(0, 0, 0);
+    return formatDatetimeLocal(nextHour);
+  }
+  return formatDatetimeLocal(picked);
+}
+
 /** Returns the current UTC offset in minutes for an IANA timezone (DST-aware). */
 export function getTimezoneOffsetMinutes(tz: string, refDate = new Date()): number {
   try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: tz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(refDate);
+    const parts = getTzPartsFormatter(tz, true).formatToParts(refDate);
     const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
     const asUtc = Date.UTC(
       get('year'),
@@ -173,22 +215,10 @@ export function computeNextSlotLocalDatetime(
 ): string {
   const safeHour = Math.max(0, Math.min(23, Math.floor(hourInTz)));
   const safeWd = ((Math.floor(weekdayMon0) % 7) + 7) % 7;
-  const pad = (n: number) => String(n).padStart(2, '0');
-
-  const formatLocal = (d: Date) =>
-    `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 
   const cleanTz = (targetTz || '').trim() || 'Asia/Jakarta';
   try {
-    const parts = new Intl.DateTimeFormat('en-US', {
-      timeZone: cleanTz,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).formatToParts(now);
+    const parts = getTzPartsFormatter(cleanTz, false).formatToParts(now);
     const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? 0);
     const y = get('year');
     const m = get('month');
@@ -207,7 +237,7 @@ export function computeNextSlotLocalDatetime(
     const off2 = getTimezoneOffsetMinutes(cleanTz, new Date(utcMs));
     utcMs = wallUtcMs - off2 * 60_000;
 
-    return formatLocal(new Date(utcMs));
+    return formatDatetimeLocal(new Date(utcMs));
   } catch {
     const currentMon0 = (now.getDay() + 6) % 7;
     let delta = (safeWd - currentMon0 + 7) % 7;
@@ -215,6 +245,6 @@ export function computeNextSlotLocalDatetime(
     const target = new Date(now);
     target.setDate(now.getDate() + delta);
     target.setHours(safeHour, 0, 0, 0);
-    return formatLocal(target);
+    return formatDatetimeLocal(target);
   }
 }

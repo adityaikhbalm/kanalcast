@@ -312,7 +312,7 @@
           {i18n.t.heatmap.audienceConvertedPrefix}
           <strong class="mono">{formatTimezoneShort(timezone)}</strong>
           (<span class="mono">{formatHourDelta(audienceShiftHours, i18n.locale)}</span>
-          {i18n.locale === 'en' ? 'from' : 'dari'}
+          {i18n.t.heatmap.fromPrefix}
           <span class="mono">{formatTimezoneShort(effectiveAudienceTz)}</span>)
         </span>
       </div>

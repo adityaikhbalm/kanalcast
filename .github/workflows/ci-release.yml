@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-release-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: ci-release-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && inputs.create_release && 'release' || 'ci' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !(github.event_name == 'workflow_dispatch' && inputs.create_release) }}
 
 jobs:
   test-core-and-ui:
@@ -30,6 +30,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: python3 scripts/check_version_sync.py
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -38,11 +41,26 @@ jobs:
       - name: Cache Cargo
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Run Rust clippy lints
-        run: cargo clippy --locked -p kanalcast-core -p kanalcast-cli --all-targets -- -D warnings
+      - name: Ensure FFmpeg is available
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg_out="$(ffmpeg -version)"
+          printf '%s\n' "${ffmpeg_out%%$'\n'*}"
 
-      - name: Run Rust unit tests
-        run: cargo test --locked -p kanalcast-core -p kanalcast-cli
+      - name: Run Rust clippy lints (core with vision-onnx)
+        run: cargo clippy --locked -p kanalcast-core --all-targets -- -D warnings
+
+      - name: Run Rust clippy & tests for lean CLI (without vision-onnx)
+        run: |
+          cargo clippy --locked -p kanalcast-cli --all-targets -- -D warnings
+          cargo test --locked -p kanalcast-cli
+
+      - name: Run Rust core unit tests
+        run: cargo test --locked -p kanalcast-core
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
@@ -61,8 +79,10 @@ jobs:
       - name: Type-check Svelte 5 UI
         run: pnpm check:ui
 
-      - name: Run frontend unit tests
-        run: pnpm test:ui
+      - name: Run frontend unit tests & public site syntax check
+        run: |
+          pnpm test:ui
+          node --check site/callback.js
 
       - name: Build Svelte 5 UI bundle
         run: pnpm build:ui
@@ -85,13 +105,15 @@ jobs:
     if: >-
       !startsWith(github.ref, 'refs/tags/v')
       && !(github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.create_release)
-      && (github.event_name != 'pull_request' || github.actor != 'dependabot[bot]')
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: python scripts/check_version_sync.py
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -118,7 +140,14 @@ jobs:
           pnpm build:ui
 
       - name: Verify full Windows workspace (including Tauri v2 desktop crate)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p kanalcast-cli --all-targets -- -D warnings
+
+      - name: Run Windows core, CLI & desktop library unit tests
+        run: |
+          cargo test --locked -p kanalcast-core -p kanalcast-cli
+          cargo test --locked -p kanalcast-desktop --lib
 
   build-windows:
     name: Build Windows Desktop Installer (Tauri v2) & CLI
@@ -131,8 +160,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Validate 5-file version manifest & tag alignment (fail fast)
+        run: python scripts/check_version_sync.py
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy
+
+      - name: Verify Tauri signing secret before expensive build (fail fast)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            throw "ERROR: TAURI_SIGNING_PRIVATE_KEY secret is required to build signed Windows updater releases."
+          }
 
       - name: Cache Cargo
         uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -148,8 +191,17 @@ jobs:
           node-version: 24
           cache: pnpm
 
-      - name: Install UI dependencies
-        run: pnpm install --frozen-lockfile
+      - name: Install UI dependencies & build dist
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm build:ui
+
+      - name: Run Windows clippy & core/CLI/desktop unit tests before packaging
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p kanalcast-cli --all-targets -- -D warnings
+          cargo test --locked -p kanalcast-core -p kanalcast-cli
+          cargo test --locked -p kanalcast-desktop --lib
 
       - name: Build Windows headless CLI
         run: cargo build --locked --release -p kanalcast-cli
@@ -160,14 +212,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
-            Write-Host "No TAURI_SIGNING_PRIVATE_KEY secret available; building unsigned bundle."
-            $tmpCfg = Join-Path $env:RUNNER_TEMP "tauri-unsigned.json"
-            '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $tmpCfg -Encoding utf8
-            pnpm --filter @kanalcast/desktop tauri build --config $tmpCfg
-          } else {
-            pnpm tauri:build
-          }
+          pnpm --filter @kanalcast/desktop tauri build -- --locked
 
       - name: Upload Windows CLI artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -200,15 +245,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Resolve release tag
+      - name: Resolve and validate release tag
         id: meta
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          else
-            VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-            echo "tag=v${VER}-build.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
-          fi
+        run: python3 scripts/check_version_sync.py --write-github-output
 
       - name: Download all artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -226,7 +265,7 @@ jobs:
 
           tag = os.environ["RELEASE_TAG"]
           repo = os.environ["REPO"]
-          ver = tag.lstrip("v")
+          ver = tag.removeprefix("v")
           pub_date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
           out_dir = pathlib.Path("dist-release")
@@ -296,5 +335,6 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          prerelease: ${{ github.event_name == 'workflow_dispatch' }}
           generate_release_notes: true
           files: dist-release/*

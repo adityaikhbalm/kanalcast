@@ -2,15 +2,18 @@ use crate::config::{AppConfig, SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
     api_client, error_snippet, extract_safe_json_error, format_reqwest_error,
-    validate_https_url_hosts, validate_numeric_id,
+    format_retry_after_suffix, read_response_json_capped, validate_https_url_hosts,
+    validate_numeric_id, validate_public_https_url,
 };
 use crate::models::{Platform, PublishOutcome, ThreadsOptions, VideoMetricSnapshot};
 use chrono::Utc;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const THREADS_API_BASE: &str = "https://graph.threads.net/v1.0";
 const THREADS_SCOPES: &str = "threads_basic,threads_content_publish,threads_manage_insights";
+const MAX_THREADS_JSON_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 
 pub struct ThreadsClient {
     http: reqwest::Client,
@@ -75,9 +78,31 @@ impl ThreadsClient {
         })
     }
 
+    pub async fn from_config_async(cfg: &AppConfig) -> Result<Self> {
+        let app_id = SecretStore::get_async(SecretKey::ThreadsAppId)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: "Missing THREADS_APP_ID secret.".into(),
+            })?;
+        let app_secret = SecretStore::get_async(SecretKey::ThreadsAppSecret)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: "Missing THREADS_APP_SECRET secret.".into(),
+            })?;
+        Ok(Self {
+            http: api_client(),
+            app_id,
+            app_secret,
+            user_id: cfg.threads_user_id.clone(),
+        })
+    }
+
     /// Threads OAuth requires a registered HTTPS redirect URI.
     pub fn build_auth_url(&self, https_redirect_uri: &str, state: &str) -> String {
-        let mut url = url::Url::parse("https://threads.net/oauth/authorize").unwrap();
+        let mut url = url::Url::parse("https://threads.net/oauth/authorize")
+            .expect("valid static Threads authorize URL");
         url.query_pairs_mut()
             .append_pair("client_id", &self.app_id)
             .append_pair("redirect_uri", https_redirect_uri)
@@ -105,15 +130,15 @@ impl ThreadsClient {
             ])
             .send()
             .await?;
-        let short_status = short_http.status();
-        let short_text = short_http.text().await?;
-        let short_resp: serde_json::Value = serde_json::from_str(&short_text).unwrap_or_default();
+        let (short_status, short_headers, short_text, short_resp) =
+            read_response_json_capped(short_http, 2 * 1024 * 1024, "threads").await?;
 
         if !short_status.is_success() {
             return Err(KanalCastError::Auth {
                 platform: "threads".into(),
                 message: format!(
-                    "Threads code exchange failed ({short_status}): {}",
+                    "Threads code exchange failed ({short_status}){}: {}",
+                    format_retry_after_suffix(&short_headers),
                     error_snippet(&short_text, 400)
                 ),
             });
@@ -145,14 +170,17 @@ impl ThreadsClient {
             ))
             .send()
             .await?;
-        let long_status = long_http.status();
-        let long_text = long_http.text().await?;
-        let long_resp: serde_json::Value = serde_json::from_str(&long_text).unwrap_or_default();
+        let (long_status, long_headers, long_text, long_resp) =
+            read_response_json_capped(long_http, 2 * 1024 * 1024, "threads").await?;
 
         if !long_status.is_success() {
             return Err(KanalCastError::Auth {
                 platform: "threads".into(),
-                message: format_long_lived_exchange_error(long_status, &long_text, &long_resp),
+                message: format!(
+                    "{}{}",
+                    format_long_lived_exchange_error(long_status, &long_text, &long_resp),
+                    format_retry_after_suffix(&long_headers)
+                ),
             });
         }
 
@@ -173,22 +201,28 @@ impl ThreadsClient {
 
     /// Extends an unexpired Threads long-lived token (must be >= 24h old) by another 60 days.
     pub async fn refresh_long_lived_token(&self) -> Result<(String, Option<u64>)> {
-        let current = self.access_token()?;
+        static REFRESH_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        let _guard = REFRESH_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await;
+
+        let current = self.access_token().await?;
         let resp_http = self
             .http
             .get("https://graph.threads.net/refresh_access_token")
             .query(&refresh_token_params(&current))
             .send()
             .await?;
-        let status = resp_http.status();
-        let text = resp_http.text().await?;
-        let resp: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let (status, headers, text, resp) =
+            read_response_json_capped(resp_http, 2 * 1024 * 1024, "threads").await?;
 
         if !status.is_success() {
             return Err(KanalCastError::Auth {
                 platform: "threads".into(),
                 message: format!(
-                    "Threads token refresh failed ({status}, token must be >=24h old and unexpired): {}",
+                    "Threads token refresh failed ({status}{}, token must be >=24h old and unexpired): {}",
+                    format_retry_after_suffix(&headers),
                     error_snippet(&text, 400)
                 ),
             });
@@ -208,11 +242,13 @@ impl ThreadsClient {
         Ok((refreshed, expires_in))
     }
 
-    fn access_token(&self) -> Result<String> {
-        SecretStore::get(SecretKey::ThreadsAccessToken).ok_or_else(|| KanalCastError::Auth {
-            platform: "threads".into(),
-            message: "Missing THREADS_ACCESS_TOKEN. Run `kanalcast auth threads` first.".into(),
-        })
+    async fn access_token(&self) -> Result<String> {
+        SecretStore::get_async(SecretKey::ThreadsAccessToken)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "threads".into(),
+                message: "Missing THREADS_ACCESS_TOKEN. Run `kanalcast auth threads` first.".into(),
+            })
     }
 
     /// Publishes either a text-only Threads post (`public_video_url = None`, zero R2 needed)
@@ -228,7 +264,7 @@ impl ThreadsClient {
             ));
         }
         let user_id = validate_numeric_id(&self.user_id, "THREADS_USER_ID")?;
-        let token = self.access_token()?;
+        let token = self.access_token().await?;
         let trimmed_text: String = opts.text.trim().chars().take(500).collect();
 
         if opts.attach_video && public_video_url.is_none() {
@@ -252,7 +288,8 @@ impl ThreadsClient {
         ];
 
         if let Some(url) = public_video_url.filter(|_| opts.attach_video) {
-            params.push(("video_url".into(), url.to_string()));
+            let clean_url = validate_public_https_url(url, "Threads video_url")?;
+            params.push(("video_url".into(), clean_url.to_string()));
         }
         if let Some(ref tag) = opts.topic_tag {
             let clean = tag.trim().trim_start_matches('#');
@@ -268,15 +305,29 @@ impl ThreadsClient {
         }
 
         // Step 1: Create Threads media container
-        let create_resp: serde_json::Value = self
+        let create_http = self
             .http
             .post(format!("{THREADS_API_BASE}/{user_id}/threads"))
             .bearer_auth(&token)
             .form(&params)
             .send()
-            .await?
-            .json()
             .await?;
+        let (create_status, create_headers, create_text, create_resp) =
+            read_response_json_capped(create_http, MAX_THREADS_JSON_BYTES, "threads").await?;
+        if !create_status.is_success() {
+            let detail = if create_resp.is_object() {
+                extract_safe_json_error(&create_resp)
+            } else {
+                error_snippet(&create_text, 280)
+            };
+            return Err(KanalCastError::PlatformApi {
+                platform: "threads".into(),
+                message: format!(
+                    "Failed to create Threads container ({create_status}){}: {detail}",
+                    format_retry_after_suffix(&create_headers)
+                ),
+            });
+        }
 
         let creation_id_raw = create_resp["id"]
             .as_str()
@@ -301,10 +352,8 @@ impl ThreadsClient {
                     .query(&[("fields", "status,error_message")])
                     .send()
                     .await?;
-                let st_status = st_http.status();
-                let st_text = st_http.text().await?;
-                let st_resp: serde_json::Value =
-                    serde_json::from_str(&st_text).unwrap_or_default();
+                let (st_status, st_headers, st_text, st_resp) =
+                    read_response_json_capped(st_http, MAX_THREADS_JSON_BYTES, "threads").await?;
                 if !st_status.is_success() || st_resp["error"].is_object() {
                     let detail = if st_resp.is_object() {
                         extract_safe_json_error(&st_resp)
@@ -314,7 +363,8 @@ impl ThreadsClient {
                     return Err(KanalCastError::PlatformApi {
                         platform: "threads".into(),
                         message: format!(
-                            "Threads container status check failed ({st_status}): {detail}"
+                            "Threads container status check failed ({st_status}){}: {detail}",
+                            format_retry_after_suffix(&st_headers)
                         ),
                     });
                 }
@@ -349,15 +399,29 @@ impl ThreadsClient {
         }
 
         // Step 3: Publish container
-        let pub_resp: serde_json::Value = self
+        let pub_http = self
             .http
             .post(format!("{THREADS_API_BASE}/{user_id}/threads_publish"))
             .bearer_auth(&token)
             .form(&[("creation_id", creation_id.as_str())])
             .send()
-            .await?
-            .json()
             .await?;
+        let (pub_status, pub_headers, pub_text, pub_resp) =
+            read_response_json_capped(pub_http, MAX_THREADS_JSON_BYTES, "threads").await?;
+        if !pub_status.is_success() {
+            let detail = if pub_resp.is_object() {
+                extract_safe_json_error(&pub_resp)
+            } else {
+                error_snippet(&pub_text, 280)
+            };
+            return Err(KanalCastError::PlatformApi {
+                platform: "threads".into(),
+                message: format!(
+                    "Threads publish failed ({pub_status}){}: {detail}",
+                    format_retry_after_suffix(&pub_headers)
+                ),
+            });
+        }
 
         let post_id_raw = pub_resp["id"]
             .as_str()
@@ -370,16 +434,22 @@ impl ThreadsClient {
             })?;
         let post_id = validate_numeric_id(post_id_raw, "Threads post ID")?.to_string();
 
-        let perm: serde_json::Value = self
+        let perm: serde_json::Value = match self
             .http
             .get(format!("{THREADS_API_BASE}/{post_id}"))
             .bearer_auth(&token)
             .query(&[("fields", "permalink")])
             .send()
-            .await?
-            .json()
             .await
-            .unwrap_or_default();
+        {
+            Ok(resp) if resp.status().is_success() => {
+                read_response_json_capped(resp, 512 * 1024, "threads")
+                    .await
+                    .map(|(_, _, _, v)| v)
+                    .unwrap_or_default()
+            }
+            _ => serde_json::Value::Null,
+        };
 
         let release_url = perm["permalink"]
             .as_str()
@@ -410,13 +480,12 @@ impl ThreadsClient {
                 .send()
                 .await;
             let reply_create: serde_json::Value = match reply_create_res {
-                Ok(resp) => match resp.json().await {
-                    Ok(v) => v,
+                Ok(resp) => match read_response_json_capped(resp, MAX_THREADS_JSON_BYTES, "threads").await {
+                    Ok((_, _, _, v)) => v,
                     Err(e) => {
                         notes.push(format!(
-                            "Reply #{} container decode failed: {}",
-                            published_replies + 2,
-                            format_reqwest_error(&e)
+                            "Reply #{} container decode failed: {e}",
+                            published_replies + 2
                         ));
                         break;
                     }
@@ -450,13 +519,12 @@ impl ThreadsClient {
                 .send()
                 .await;
             let reply_pub: serde_json::Value = match reply_pub_res {
-                Ok(resp) => match resp.json().await {
-                    Ok(v) => v,
+                Ok(resp) => match read_response_json_capped(resp, MAX_THREADS_JSON_BYTES, "threads").await {
+                    Ok((_, _, _, v)) => v,
                     Err(e) => {
                         notes.push(format!(
-                            "Reply #{} publish decode failed: {}",
-                            published_replies + 2,
-                            format_reqwest_error(&e)
+                            "Reply #{} publish decode failed: {e}",
+                            published_replies + 2
                         ));
                         break;
                     }
@@ -506,7 +574,7 @@ impl ThreadsClient {
             return Ok(Vec::new());
         }
         let user_id = validate_numeric_id(&self.user_id, "THREADS_USER_ID")?;
-        let token = self.access_token()?;
+        let token = self.access_token().await?;
         let limit_str = limit.clamp(1, 25).to_string();
         let list_http = self
             .http
@@ -518,14 +586,14 @@ impl ThreadsClient {
             ])
             .send()
             .await?;
-        let list_status = list_http.status();
-        let list_text = list_http.text().await?;
-        let list: serde_json::Value = serde_json::from_str(&list_text).unwrap_or_default();
+        let (list_status, list_headers, list_text, list) =
+            read_response_json_capped(list_http, MAX_THREADS_JSON_BYTES, "threads").await?;
         if !list_status.is_success() || list["error"].is_object() {
             return Err(KanalCastError::PlatformApi {
                 platform: "threads".into(),
                 message: format!(
-                    "Threads list failed ({list_status}): {}",
+                    "Threads list failed ({list_status}){}: {}",
+                    format_retry_after_suffix(&list_headers),
                     error_snippet(&list_text, 400)
                 ),
             });
@@ -552,16 +620,22 @@ impl ThreadsClient {
                 .and_then(crate::platforms::parse_platform_timestamp)
                 .unwrap_or_else(Utc::now);
 
-            let insights: serde_json::Value = self
+            let insights: serde_json::Value = match self
                 .http
                 .get(format!("{THREADS_API_BASE}/{id}/insights"))
                 .bearer_auth(&token)
                 .query(&[("metric", "views,likes,replies,reposts,quotes")])
                 .send()
-                .await?
-                .json()
                 .await
-                .unwrap_or_default();
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    read_response_json_capped(resp, 1024 * 1024, "threads")
+                        .await
+                        .map(|(_, _, _, v)| v)
+                        .unwrap_or_default()
+                }
+                _ => serde_json::Value::Null,
+            };
 
             let mut views = 0u64;
             let mut likes = 0u64;

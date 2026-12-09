@@ -10,6 +10,7 @@
   import FloatingToast from '../components/FloatingToast.svelte';
   import Icon from '../components/Icon.svelte';
   import { i18n } from '../i18n/index.svelte';
+  import { TREND_REGIONS, YT_CATEGORIES } from '../settingsConfig';
   import type { AppConfig, TrendRadarReport, TrendingVideo } from '../types';
 
   interface Props {
@@ -41,29 +42,12 @@
     }
   });
 
-  const regions = [
-    { code: 'ID', label: 'Indonesia (ID)' },
-    { code: 'US', label: 'United States (US)' },
-    { code: 'SG', label: 'Singapore (SG)' },
-    { code: 'MY', label: 'Malaysia (MY)' },
-    { code: 'JP', label: 'Japan (JP)' },
-    { code: 'KR', label: 'South Korea (KR)' },
-    { code: 'GB', label: 'United Kingdom (GB)' },
-    { code: 'AU', label: 'Australia (AU)' },
-    { code: 'IN', label: 'India (IN)' },
-  ];
+  const regions = TREND_REGIONS;
 
-  const categories = [
-    { id: '0', idLabel: 'Semua Kategori', enLabel: 'All Categories' },
-    { id: '27', idLabel: '27 - Edukasi', enLabel: '27 - Education' },
-    { id: '28', idLabel: '28 - Sains & Teknologi', enLabel: '28 - Science & Tech' },
-    { id: '24', idLabel: '24 - Hiburan', enLabel: '24 - Entertainment' },
-    { id: '20', idLabel: '20 - Game', enLabel: '20 - Gaming' },
-    { id: '26', idLabel: '26 - Panduan & Gaya', enLabel: '26 - Howto & Style' },
-    { id: '1', idLabel: '1 - Film & Animasi', enLabel: '1 - Film & Animation' },
-    { id: '10', idLabel: '10 - Musik', enLabel: '10 - Music' },
-    { id: '25', idLabel: '25 - Berita & Politik', enLabel: '25 - News & Politics' },
-  ];
+  let categories = $derived([
+    { id: '0', idLabel: i18n.t.trends.categoryAll, enLabel: i18n.t.trends.categoryAll },
+    ...YT_CATEGORIES.filter((c) => ['27', '28', '24', '20', '26', '1', '10', '25'].includes(c.id)),
+  ]);
 
   let visibleVideos = $derived.by(() => {
     const list = report?.videos ?? [];
@@ -114,20 +98,29 @@
   }
 
   async function runAiTrendAnalysis() {
-    if (!report) return;
+    const targetReport = report;
+    if (!targetReport) return;
     if (!isTauriRuntime()) {
       toast = { kind: 'err', text: i18n.t.studio.errPreviewNoTauri };
       return;
     }
+    const seq = refreshSeq;
+    const fetchedAt = targetReport.fetched_at;
     analyzingAi = true;
     errMsg = null;
     try {
-      const insight = await api.analyzeTrendsAi(report);
-      report = { ...report, ai_insight: insight };
+      const insight = await api.analyzeTrendsAi(targetReport);
+      if (seq === refreshSeq && report?.fetched_at === fetchedAt) {
+        report = { ...report, ai_insight: insight };
+      }
     } catch (e) {
-      toast = { kind: 'err', text: String(e) };
+      if (seq === refreshSeq) {
+        toast = { kind: 'err', text: String(e) };
+      }
     } finally {
-      analyzingAi = false;
+      if (seq === refreshSeq) {
+        analyzingAi = false;
+      }
     }
   }
 
@@ -410,7 +403,7 @@
             <div class="video-channel">{v.channel_title}</div>
 
             <div class="video-metrics mono">
-              <span>{i18n.formatNumber(v.views)} views</span>
+              <span>{i18n.formatNumber(v.views)} {i18n.t.chrome.viewsUnit}</span>
               <span>Eng {v.engagement_rate.toFixed(1)}%</span>
               <span>{i18n.formatDateTime(v.published_at)}</span>
             </div>

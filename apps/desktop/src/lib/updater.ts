@@ -32,6 +32,18 @@ export function createInitialUpdateState(): AppUpdateState {
 
 let cachedUpdate: Update | null = null;
 
+async function replaceCachedUpdate(next: Update | null): Promise<void> {
+  const prev = cachedUpdate;
+  cachedUpdate = next;
+  if (prev && prev !== next) {
+    try {
+      await prev.close();
+    } catch {
+      // Ignore already-closed Tauri ResourceTable entries.
+    }
+  }
+}
+
 /**
  * Checks GitHub Releases (`latest.json`) for a cryptographically signed Ed25519 update.
  * Safe no-op in browser preview mode.
@@ -46,14 +58,14 @@ export async function checkSignedAppUpdate(): Promise<{
   }
   const update = await check();
   if (update) {
-    cachedUpdate = update;
+    await replaceCachedUpdate(update);
     return {
       available: true,
       version: update.version,
       notes: update.body ?? null,
     };
   }
-  cachedUpdate = null;
+  await replaceCachedUpdate(null);
   return { available: false, version: null, notes: null };
 }
 
@@ -69,7 +81,7 @@ export async function downloadAndInstallSignedUpdate(
   let target = cachedUpdate;
   if (!target) {
     target = await check();
-    cachedUpdate = target;
+    await replaceCachedUpdate(target);
   }
   if (!target) {
     throw new Error('No pending update available to install.');

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   computeMontageDurationSec,
+  interpolatedCenterNorm,
   parseWorkspaceSnapshot,
   reorderMontageSegments,
   requiredVisionModelsFor,
@@ -90,13 +91,21 @@ describe('studioWorkspace helpers', () => {
     assert.equal(explicitMasterOnIg.needsVerticalWarning, true);
   });
 
-  it('parses valid workspace snapshots and rejects malformed payloads', () => {
+  it('parses valid workspace snapshots from both JSON strings and pre-parsed objects', () => {
     assert.equal(parseWorkspaceSnapshot('not json'), null);
     assert.equal(parseWorkspaceSnapshot(JSON.stringify({ schema_version: 1 })), null);
+    assert.equal(parseWorkspaceSnapshot({ schema_version: 1 }), null);
     const valid = parseWorkspaceSnapshot(
       JSON.stringify({ schema_version: 1, project: sampleProject }),
     );
     assert.equal(valid?.project.id, 'proj-1');
+    const validObj = parseWorkspaceSnapshot({
+      schema_version: 1,
+      project: sampleProject,
+      word_count: 142,
+    });
+    assert.equal(validObj?.project.id, 'proj-1');
+    assert.equal(validObj?.word_count, 142);
   });
 
   it('inserts and replaces manual focus keyframes cleanly within 0.35s tolerance', () => {
@@ -111,6 +120,22 @@ describe('studioWorkspace helpers', () => {
     const clamped = upsertManualTrackKeyframe(updated, 12.0, 0.99, 30);
     assert.equal(clamped.length, 3);
     assert.equal(clamped[2].center_x_norm, 0.84);
+
+    assert.equal(interpolatedCenterNorm(2.5, initial), 0.5);
+    assert.equal(
+      interpolatedCenterNorm(2.5, [
+        { time_sec: 0, center_x_norm: 0.2, confidence: 1, scene_cut: false },
+        { time_sec: 5, center_x_norm: 0.8, confidence: 1, scene_cut: false },
+      ]),
+      0.5,
+    );
+    assert.equal(
+      interpolatedCenterNorm(2.5, [
+        { time_sec: 0, center_x_norm: 0.2, confidence: 1, scene_cut: false },
+        { time_sec: 5, center_x_norm: 0.8, confidence: 1, scene_cut: true },
+      ]),
+      0.2,
+    );
   });
 
   it('sanitizes project filenames safely for .kanalcast dialogs', () => {
@@ -179,5 +204,26 @@ describe('studioWorkspace helpers', () => {
     assert.equal(parsed?.clip_builder_mode, 'montage');
     assert.equal(parsed?.montage_transition, 'crossfade');
     assert.equal(parsed?.montage_segments?.length, 2);
+  });
+
+  it('normalizes missing project arrays and narration_text in older snapshots', () => {
+    const raw = JSON.stringify({
+      schema_version: 1,
+      project: {
+        id: 'legacy-1',
+        name: 'Legacy Project',
+        root_dir: 'D:\\Videos',
+        master_video_path: null,
+        share_video_path: null,
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      th_is_made_with_ai: true,
+    });
+    const parsed = parseWorkspaceSnapshot(raw);
+    assert.ok(parsed);
+    assert.deepEqual(parsed.project.chapters, []);
+    assert.deepEqual(parsed.project.recommended_clips, []);
+    assert.equal(parsed.project.narration_text, '');
+    assert.equal(parsed.th_is_made_with_ai, true);
   });
 });

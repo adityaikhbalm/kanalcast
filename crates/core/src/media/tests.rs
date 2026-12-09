@@ -353,7 +353,7 @@ Fitur pro jalan mulus
         let out_xfade = work_dir.join("montage_xfade.mp4");
 
         // Create 12-second 16:9 test source with color bands + continuous 440Hz tone.
-        let gen_src = Command::new(&media.ffmpeg_bin)
+        let gen_src = new_command(&media.ffmpeg_bin)
             .args([
                 "-y",
                 "-f",

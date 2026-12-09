@@ -60,4 +60,56 @@ describe('studioHistory', () => {
     assert.equal(stack.past[0].clipStart, 1);
     assert.equal(stack.past[2].clipStart, 3);
   });
+
+  it('deep-clones and restores montagePlans, selection IDs, and transition', () => {
+    let stack = createStudioHistory(10);
+    const before: StudioEditSnapshot = {
+      ...makeSnap(0, 20),
+      montagePlans: [
+        {
+          id: 'plan-1',
+          label: 'Plan A',
+          reason: 'Hook',
+          transition: 'cut',
+          segments: [{ start_sec: 1, end_sec: 8, role: 'Hook', note: 'A' }],
+        },
+      ],
+      selectedMontageId: 'plan-1',
+      selectedPresetId: 'clip-1',
+      montageTransition: 'cut',
+    };
+    const after: StudioEditSnapshot = {
+      ...makeSnap(0, 20),
+      montagePlans: [
+        {
+          id: 'plan-1',
+          label: 'Plan A Edited',
+          reason: 'Hook',
+          transition: 'crossfade',
+          segments: [
+            { start_sec: 1, end_sec: 8, role: 'Hook', note: 'A' },
+            { start_sec: 12, end_sec: 19, role: 'Peak', note: 'B' },
+          ],
+        },
+      ],
+      selectedMontageId: 'plan-1',
+      selectedPresetId: 'clip-2',
+      montageTransition: 'crossfade',
+    };
+
+    stack = pushStudioHistory(stack, before);
+    // Mutating original input after push must not corrupt history.
+    before.montagePlans![0].segments[0].role = 'Mutated';
+
+    const undone = undoStudioHistory(stack, after);
+    assert.equal(undone.restored?.montagePlans?.[0]?.label, 'Plan A');
+    assert.equal(undone.restored?.montagePlans?.[0]?.segments[0]?.role, 'Hook');
+    assert.equal(undone.restored?.selectedPresetId, 'clip-1');
+    assert.equal(undone.restored?.montageTransition, 'cut');
+
+    const redone = redoStudioHistory(undone.stack, undone.restored!);
+    assert.equal(redone.restored?.montagePlans?.[0]?.segments.length, 2);
+    assert.equal(redone.restored?.selectedPresetId, 'clip-2');
+    assert.equal(redone.restored?.montageTransition, 'crossfade');
+  });
 });

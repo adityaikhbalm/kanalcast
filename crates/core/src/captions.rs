@@ -591,7 +591,7 @@ fn build_ass_core(
                                 (s, e)
                             };
 
-                        if !is_karaoke || chunk_len == 1 {
+                        if !is_karaoke {
                             let mapped = match remapper {
                                 Some(rm) => rm.map_span(chunk_start_raw, chunk_end_raw),
                                 None => Some((chunk_start_raw, chunk_end_raw)),
@@ -623,7 +623,8 @@ fn build_ass_core(
                                         if next_s > s0 + 0.02 {
                                             e0.max(s0 + 0.05).min(next_s)
                                         } else {
-                                            e0.max(s0 + 0.02)
+                                            // Prevent overlapping Dialogue spans in libass when adjacent words are tight.
+                                            next_s.max(s0)
                                         }
                                     } else {
                                         e0.max(s0 + 0.05)
@@ -684,7 +685,12 @@ fn build_ass_core(
     if let Some(ref raw_hook) = opts.hook_banner_text {
         let trimmed = raw_hook.trim();
         if !trimmed.is_empty() {
-            let hook_end = (opts.hook_banner_sec.clamp(1.0, 8.0) as f64).min(effective_dur);
+            let safe_hook_sec = if opts.hook_banner_sec.is_finite() {
+                opts.hook_banner_sec
+            } else {
+                3.0
+            };
+            let hook_end = (safe_hook_sec.clamp(1.0, 8.0) as f64).min(effective_dur);
             let wrapped = wrap_overlay_text(trimmed, 28);
             let escaped = escape_ass_text(&wrapped);
             out.push_str(&format!(
@@ -737,7 +743,7 @@ fn wrap_overlay_text(text: &str, max_chars: usize) -> String {
 }
 
 fn escape_ass_text(text: &str) -> String {
-    text.replace('\\', "\\\\")
+    text.replace('\\', "\\\u{200B}")
         .replace('{', "(")
         .replace('}', ")")
         .replace('\n', "\\N")
@@ -749,21 +755,33 @@ fn parse_srt_timestamp(raw: &str) -> Option<f64> {
     let parts: Vec<&str> = hms.split(':').collect();
     let (h, m, s) = match parts.as_slice() {
         [hh, mm, ss] => (
-            hh.parse::<f64>().ok()?,
-            mm.parse::<f64>().ok()?,
-            ss.parse::<f64>().ok()?,
+            hh.parse::<u64>().ok()?,
+            mm.parse::<u64>().ok()?,
+            ss.parse::<u64>().ok()?,
         ),
-        [mm, ss] => (0.0, mm.parse::<f64>().ok()?, ss.parse::<f64>().ok()?),
+        [mm, ss] => (0u64, mm.parse::<u64>().ok()?, ss.parse::<u64>().ok()?),
         _ => return None,
     };
+    if m >= 60 || s >= 60 {
+        return None;
+    }
     let digits: String = ms_part.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let ms = match digits.len() {
+    let ms: u64 = match digits.len() {
         0 => return None,
-        1 => digits.parse::<f64>().ok()? * 100.0,
-        2 => digits.parse::<f64>().ok()? * 10.0,
-        _ => digits[..3].parse::<f64>().ok()?,
+        1 => digits.parse::<u64>().ok()?.checked_mul(100)?,
+        2 => digits.parse::<u64>().ok()?.checked_mul(10)?,
+        _ => digits[..3].parse::<u64>().ok()?,
     };
-    Some(h * 3600.0 + m * 60.0 + s + ms / 1000.0)
+    let total_secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?;
+    let val = total_secs as f64 + (ms as f64) / 1000.0;
+    if val.is_finite() {
+        Some(val)
+    } else {
+        None
+    }
 }
 
 pub fn format_srt_timestamp(sec: f64) -> String {
@@ -918,5 +936,71 @@ Penjelasan inti tengah
         assert!(used_words);
         assert!(ass.contains("WrapStyle: 0"));
         assert!(ass.contains("hebat!"));
+    }
+
+    #[test]
+    fn single_word_karaoke_and_backslash_escape_stay_valid() {
+        let srt = "1\n00:00:00,000 --> 00:00:02,000\nC:\\New\\nTest\n\n";
+        let opts = AssRenderOptions {
+            karaoke: true,
+            max_words: 1,
+            style_name: "cobalt".into(),
+            ..AssRenderOptions::default()
+        };
+        let (ass, _) = build_clip_ass(Some(srt), None, 0.0, 2.0, None, &opts);
+        // Single-word karaoke must still emit active word highlight override.
+        assert!(ass.contains("\\c&H00F6A45C\\fscx109\\fscy109"));
+        // Literal backslashes must not form ASS control sequences like \N or \n.
+        assert!(ass.contains("C:\\\u{200B}New\\\u{200B}nTest"));
+    }
+
+    #[test]
+    fn srt_timestamp_rejects_nan_negative_and_out_of_range_and_nan_hook_is_safe() {
+        assert!(parse_srt_timestamp("NaN:00:00,000").is_none());
+        assert!(parse_srt_timestamp("-01:00:00,000").is_none());
+        assert!(parse_srt_timestamp("00:65:00,000").is_none());
+        assert!(parse_srt_timestamp("inf:00:00,000").is_none());
+        assert_eq!(parse_srt_timestamp("01:02:03,450"), Some(3723.45));
+
+        let opts = AssRenderOptions {
+            hook_banner_text: Some("Opening Hook".into()),
+            hook_banner_sec: f32::NAN,
+            ..AssRenderOptions::default()
+        };
+        let (ass, _) = build_clip_ass(None, None, 0.0, 10.0, None, &opts);
+        assert!(ass.contains("Dialogue: 1,0:00:00.00,0:00:03.00,HookBanner"));
+    }
+
+    #[test]
+    fn tight_adjacent_karaoke_words_never_overlap() {
+        let srt = "1\n00:00:00,000 --> 00:00:01,000\nSatu dua tiga\n\n";
+        let words = vec![
+            WordTimestamp { word: "Satu".into(), start_sec: 0.10, end_sec: 0.11 },
+            WordTimestamp { word: "dua".into(), start_sec: 0.11, end_sec: 0.40 },
+            WordTimestamp { word: "tiga".into(), start_sec: 0.41, end_sec: 0.80 },
+        ];
+        let (ass, used) = build_clip_ass(
+            Some(srt),
+            Some(&words),
+            0.0,
+            1.0,
+            None,
+            &AssRenderOptions {
+                karaoke: true,
+                ..AssRenderOptions::default()
+            },
+        );
+        assert!(used);
+        let dialogues: Vec<(&str, &str)> = ass
+            .lines()
+            .filter_map(|l| l.strip_prefix("Dialogue: 0,"))
+            .filter_map(|rest| {
+                let mut parts = rest.split(',');
+                Some((parts.next()?, parts.next()?))
+            })
+            .collect();
+        for pair in dialogues.windows(2) {
+            assert!(pair[0].1 <= pair[1].0, "overlapping karaoke dialogue: {:?}", pair);
+        }
     }
 }

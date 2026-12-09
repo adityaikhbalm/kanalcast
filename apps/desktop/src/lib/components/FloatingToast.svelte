@@ -65,11 +65,12 @@
     max-width: min(480px, calc(100vw - 32px));
     background: var(--bg-surface);
     box-shadow: var(--shadow-popover);
-    transition: bottom 160ms ease;
+    transition: transform 160ms ease;
+    will-change: transform;
   }
 
   .floating-toast.lifted {
-    bottom: 118px;
+    transform: translateY(-94px);
   }
 
   .toast-body {
@@ -88,7 +89,7 @@
     }
 
     .floating-toast.lifted {
-      bottom: 136px;
+      transform: translateY(-124px);
     }
   }
 </style>

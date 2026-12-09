@@ -57,7 +57,7 @@
   }: Props = $props();
 
   let syncing = $state(false);
-  let syncResult = $state<AnalyticsSyncSummary | null>(null);
+  let syncResult = $state.raw<AnalyticsSyncSummary | null>(null);
   let syncError = $state<string | null>(null);
   let selectedTimingMode = $state<'account' | 'industry'>('account');
   let userPickedTimingMode = $state(false);
@@ -96,7 +96,11 @@
 
   function readSavedAudienceTz(): string {
     if (typeof window === 'undefined') return '';
-    return window.localStorage.getItem(AUDIENCE_TZ_STORAGE_KEY)?.trim() ?? '';
+    try {
+      return window.localStorage.getItem(AUDIENCE_TZ_STORAGE_KEY)?.trim() ?? '';
+    } catch {
+      return '';
+    }
   }
 
   let audienceTzOverride = $state<string>(readSavedAudienceTz());
@@ -120,10 +124,14 @@
     const localTz = report?.timezone ?? 'Asia/Jakarta';
     audienceTzOverride = !clean || clean === localTz ? '' : clean;
     if (typeof window !== 'undefined') {
-      if (audienceTzOverride) {
-        window.localStorage.setItem(AUDIENCE_TZ_STORAGE_KEY, audienceTzOverride);
-      } else {
-        window.localStorage.removeItem(AUDIENCE_TZ_STORAGE_KEY);
+      try {
+        if (audienceTzOverride) {
+          window.localStorage.setItem(AUDIENCE_TZ_STORAGE_KEY, audienceTzOverride);
+        } else {
+          window.localStorage.removeItem(AUDIENCE_TZ_STORAGE_KEY);
+        }
+      } catch {
+        // Ignore storage quota or private-mode restrictions.
       }
     }
   }

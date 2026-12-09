@@ -1,19 +1,19 @@
 use crate::security::{
-    is_inside_data_dir, map_err, reject_unsafe_ipc_path, validate_allowed_extension,
-    validate_binary_name, validate_local_ipc_path,
+    is_inside_data_dir, map_err, register_allowed_asset_path, reject_unsafe_ipc_path,
+    validate_allowed_extension, validate_binary_name, validate_local_ipc_path,
 };
 use crate::state::{DbState, ServicesState, SystemStatus};
 use kanalcast_core::config::{
-    export_workspace_backup, import_workspace_backup, url_origin_key, validate_alert_webhook_url,
-    AppConfig, SecretKey, SecretStore,
+    atomic_write_file, export_workspace_backup, import_workspace_backup_with_db, url_origin_key,
+    validate_app_config_security, AppConfig, SecretKey, SecretStore,
 };
 use kanalcast_core::ffmpeg_setup::download_and_install_ffmpeg;
-use kanalcast_core::http::{validate_https_redirect_uri, validate_outbound_api_base_url};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
-    ContentTemplate, EncoderCapabilities, PlatformCredentialStatus, StorageBreakdown,
-    VisionStatus, WhisperStatus, WordTimestamp,
+    ContentTemplate, EncoderCapabilities, FfmpegDownloadProgress, PlatformCredentialStatus,
+    StorageBreakdown, VisionDownloadProgress, VisionStatus, WhisperStatus,
 };
+use kanalcast_core::path_safety::strip_windows_verbatim_drive_prefix;
 use kanalcast_core::storage_stats::{clear_storage_category, inspect_storage_breakdown};
 use kanalcast_core::vision::{
     delete_vision_model, download_vision_pack, inspect_vision_status, normalize_model_tier,
@@ -21,17 +21,21 @@ use kanalcast_core::vision::{
 };
 use kanalcast_core::whisper::{
     delete_offline_model, download_offline_bundle, load_words_sidecar, whisper_status,
+    WhisperDownloadProgress,
 };
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use tauri::{Emitter, Manager};
+use tauri::ipc::Channel;
 use tauri_plugin_opener::OpenerExt;
+
+const MAX_SECRET_VALUE_BYTES: usize = 16 * 1024;
+const MAX_TEMPLATE_JSON_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Serialize)]
 pub struct LocalSrtLookup {
     pub path: String,
     pub srt: String,
-    pub words: Vec<WordTimestamp>,
+    pub word_count: usize,
 }
 
 #[tauri::command]
@@ -56,9 +60,8 @@ pub async fn allow_media_preview_cmd(app: tauri::AppHandle, path: String) -> Res
     })
     .await
     .map_err(map_err)??;
-    app.asset_protocol_scope()
-        .allow_file(&canon)
-        .map_err(map_err)
+    register_allowed_asset_path(&app, canon);
+    Ok(())
 }
 
 #[tauri::command]
@@ -80,23 +83,11 @@ pub async fn save_app_config(
     services: tauri::State<'_, ServicesState>,
     config: AppConfig,
 ) -> Result<AppConfig, String> {
-    validate_binary_name(&config.ffmpeg_bin, "ffmpeg")?;
-    validate_binary_name(&config.ffprobe_bin, "ffprobe")?;
-    if !config.llm_base_url.trim().is_empty() {
-        validate_outbound_api_base_url(&config.llm_base_url, "AI Base URL").map_err(map_err)?;
-    }
-    if !config.whisper_base_url.trim().is_empty() {
-        validate_outbound_api_base_url(&config.whisper_base_url, "Whisper Base URL")
-            .map_err(map_err)?;
-    }
-    if !config.oauth_https_redirect_uri.trim().is_empty() {
-        validate_https_redirect_uri(&config.oauth_https_redirect_uri).map_err(map_err)?;
-    }
-    if !config.alert_webhook_url.trim().is_empty() {
-        validate_alert_webhook_url(&config.alert_webhook_url).map_err(map_err)?;
-    }
     let svc = services.0.clone();
     tokio::task::spawn_blocking(move || {
+        validate_binary_name(&config.ffmpeg_bin, "ffmpeg")?;
+        validate_binary_name(&config.ffprobe_bin, "ffprobe")?;
+        validate_app_config_security(&config, false).map_err(map_err)?;
         if let Ok(prev) = AppConfig::load() {
             // Migrate any stored legacy `LLM_API_KEY` into the previous provider's isolated slot
             // before switching providers so it can never be sent to a new provider/host.
@@ -139,6 +130,9 @@ pub async fn save_secret_cmd(
     key: String,
     value: String,
 ) -> Result<Vec<PlatformCredentialStatus>, String> {
+    if value.len() > MAX_SECRET_VALUE_BYTES {
+        return Err("Secret value exceeds 16 KB safety limit.".into());
+    }
     let sk = SecretKey::from_name(&key).ok_or_else(|| format!("Unknown secret key '{key}'"))?;
     tokio::task::spawn_blocking(move || {
         SecretStore::set(sk, &value).map_err(map_err)?;
@@ -200,24 +194,24 @@ pub async fn get_whisper_status_cmd() -> Result<WhisperStatus, String> {
 
 #[tauri::command]
 pub async fn download_whisper_offline_cmd(
-    app: tauri::AppHandle,
     model_id: String,
+    on_progress: Channel<WhisperDownloadProgress>,
 ) -> Result<WhisperStatus, String> {
     let cfg = tokio::task::spawn_blocking({
         let model_id = model_id.clone();
         move || {
-            let mut cfg = AppConfig::load().map_err(map_err)?;
-            cfg.whisper_mode = "offline".to_string();
-            cfg.whisper_offline_model = model_id;
-            cfg.save().map_err(map_err)?;
-            Ok::<AppConfig, String>(cfg)
+            AppConfig::update(|cfg| {
+                cfg.whisper_mode = "offline".to_string();
+                cfg.whisper_offline_model = model_id;
+            })
+            .map_err(map_err)
         }
     })
     .await
     .map_err(map_err)??;
 
     download_offline_bundle(&cfg, &model_id, |progress| {
-        let _ = app.emit("whisper-download-progress", progress);
+        let _ = on_progress.send(progress);
     })
     .await
     .map_err(map_err)
@@ -245,26 +239,26 @@ pub async fn get_vision_status_cmd() -> Result<VisionStatus, String> {
 
 #[tauri::command]
 pub async fn download_vision_pack_cmd(
-    app: tauri::AppHandle,
     subject_mode: Option<String>,
     model_tier: Option<String>,
+    on_progress: Channel<VisionDownloadProgress>,
 ) -> Result<VisionStatus, String> {
     let cfg = tokio::task::spawn_blocking(move || {
-        let mut cfg = AppConfig::load().map_err(map_err)?;
-        if let Some(m) = subject_mode {
-            cfg.vision_subject_mode = normalize_subject_mode(&m).to_string();
-        }
-        if let Some(t) = model_tier {
-            cfg.vision_model_tier = normalize_model_tier(&t).to_string();
-        }
-        cfg.save().map_err(map_err)?;
-        Ok::<AppConfig, String>(cfg)
+        AppConfig::update(|cfg| {
+            if let Some(m) = subject_mode {
+                cfg.vision_subject_mode = normalize_subject_mode(&m).to_string();
+            }
+            if let Some(t) = model_tier {
+                cfg.vision_model_tier = normalize_model_tier(&t).to_string();
+            }
+        })
+        .map_err(map_err)
     })
     .await
     .map_err(map_err)??;
 
     download_vision_pack(&cfg.vision_subject_mode, &cfg.vision_model_tier, |progress| {
-        let _ = app.emit("vision-download-progress", progress);
+        let _ = on_progress.send(progress);
     })
     .await
     .map_err(map_err)?;
@@ -329,11 +323,12 @@ pub async fn read_local_srt_if_exists_cmd(
             }
             if let Ok(srt) = std::fs::read_to_string(&canon) {
                 if srt.contains("-->") {
-                    let words = load_words_sidecar(&canon).unwrap_or_default();
+                    let word_count = load_words_sidecar(&canon).map(|w| w.len()).unwrap_or(0);
+                    let display_path = strip_windows_verbatim_drive_prefix(&canon);
                     return Ok(Some(LocalSrtLookup {
-                        path: canon.to_string_lossy().into_owned(),
+                        path: display_path.to_string_lossy().into_owned(),
                         srt,
-                        words,
+                        word_count,
                     }));
                 }
             }
@@ -374,7 +369,8 @@ pub async fn write_srt_file_cmd(output_path: String, srt_content: String) -> Res
         return Err("SRT subtitle content exceeds 5 MB limit.".into());
     }
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&output_path);
+        let trimmed = output_path.trim().to_string();
+        let p = Path::new(&trimmed);
         reject_unsafe_ipc_path(p, "subtitle output", true)?;
         if is_inside_data_dir(p) {
             return Err("Refusing to write files inside KanalCast config directory.".into());
@@ -383,8 +379,8 @@ pub async fn write_srt_file_cmd(output_path: String, srt_content: String) -> Res
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(map_err)?;
         }
-        std::fs::write(p, srt_content).map_err(map_err)?;
-        Ok(output_path)
+        atomic_write_file(p, srt_content.as_bytes(), false).map_err(map_err)?;
+        Ok(trimmed)
     })
     .await
     .map_err(map_err)?
@@ -405,6 +401,12 @@ pub async fn save_template_cmd(
     db_state: tauri::State<'_, DbState>,
     template: ContentTemplate,
 ) -> Result<ContentTemplate, String> {
+    let encoded_len = serde_json::to_vec(&template)
+        .map(|v| v.len())
+        .map_err(map_err)?;
+    if encoded_len > MAX_TEMPLATE_JSON_BYTES {
+        return Err("Content template exceeds 256 KB safety limit.".into());
+    }
     let db = db_state.0.clone();
     tokio::task::spawn_blocking(move || {
         db.upsert_template(&template).map_err(map_err)?;
@@ -427,11 +429,11 @@ pub async fn delete_template_cmd(
 
 #[tauri::command]
 pub async fn download_ffmpeg_cmd(
-    app: tauri::AppHandle,
     services: tauri::State<'_, ServicesState>,
+    on_progress: Channel<FfmpegDownloadProgress>,
 ) -> Result<SystemStatus, String> {
     download_and_install_ffmpeg(|progress| {
-        let _ = app.emit("ffmpeg-download-progress", progress);
+        let _ = on_progress.send(progress);
     })
     .await
     .map_err(map_err)?;
@@ -482,14 +484,16 @@ pub async fn export_workspace_backup_cmd(
 
 #[tauri::command]
 pub async fn import_workspace_backup_cmd(
+    db_state: tauri::State<'_, DbState>,
     input_path: String,
     passphrase: Option<String>,
 ) -> Result<Vec<String>, String> {
+    let db = db_state.0.clone();
     tokio::task::spawn_blocking(move || {
         let p = Path::new(input_path.trim());
         validate_local_ipc_path(p, "workspace backup", true)?;
         validate_allowed_extension(p, &["zip", "kcbkp"], "workspace backup")?;
-        import_workspace_backup(p, passphrase.as_deref()).map_err(map_err)
+        import_workspace_backup_with_db(&db, p, passphrase.as_deref()).map_err(map_err)
     })
     .await
     .map_err(map_err)?

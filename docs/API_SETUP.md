@@ -24,7 +24,7 @@ This guide walks through setting up official developer credentials for **YouTube
    - Authorized redirect URI: `http://127.0.0.1:8765/callback/youtube`
 5. Save `YOUTUBE_CLIENT_ID` and `YOUTUBE_CLIENT_SECRET` in KanalCast **Settings -> Accounts & OAuth**, then click **Sign in with YouTube** right inside the Settings GUI (or run `kanalcast auth youtube` in CLI). Your browser opens automatically and stores the refresh token securely.
 
-> **YouTube Compliance Audit Note:** New Google Cloud projects created after July 2020 lock API-uploaded videos to **`private`** until passing the [YouTube API Services Compliance Audit](https://support.google.com/youtube/contact/yt_api_form) (typically 2-4 weeks). Keep `youtube_audit_locked_private = true` in Settings while waiting: KanalCast still uploads your video, title, chapters, tags, thumbnail, `.srt` captions, and playlist automatically so you only click **Schedule / Public** once in YouTube Studio. Once approved, uncheck the toggle for full native `publishAt` publishing.
+> **YouTube Compliance Audit Note:** New Google Cloud projects created after July 2020 lock API-uploaded videos to **`private`** until passing the [YouTube API Services Compliance Audit](https://support.google.com/youtube/contact/yt_api_form) (typically 2-4 weeks). `youtube_audit_locked_private` defaults to `false`; if your project has not passed audit yet, enable it in Settings (and set `YOUTUBE_AUDIT_LOCKED_PRIVATE=true` in GitHub Repository Variables if using CI cron): KanalCast still uploads your video, title, chapters, tags, thumbnail, `.srt` captions, and playlist automatically so you only click **Schedule / Public** once in YouTube Studio. Once approved, disable the toggle for full native `publishAt` publishing.
 
 ---
 
@@ -37,6 +37,11 @@ This guide walks through setting up official developer credentials for **YouTube
    - Enter your registered `https://` Redirect URI and click **1. Sign in Meta (IG & FB)**.
    - After approving in the browser, copy the **full redirected URL** (including `?code=...&state=...` for CSRF verification), paste it into Step 2, and click **Complete Sign-In**.
    - KanalCast exchanges the code for a 60-day long-lived token and auto-detects your Facebook Page ID (`META_PAGE_ID`) and linked Instagram Business Account ID (`META_IG_USER_ID`) automatically.
+   - Or run via CLI:
+     ```bash
+     kanalcast auth meta --redirect-uri https://your-domain/callback.html
+     kanalcast auth meta --redirect-uri https://your-domain/callback.html --code "<FULL_REDIRECT_URL>"
+     ```
 5. In **Development Mode**, publishing works for accounts assigned as Admin/Tester on your Meta App. Submit Meta App Review if you later switch to Live Mode for external accounts.
 
 ---
@@ -51,8 +56,8 @@ Posting to Instagram via Graph API does **not** cross-post to Threads. Meta expo
 4. Add a valid **`https://` Redirect Callback URL** (Threads rejects `http://localhost`; host your own static HTTPS callback page, such as a copy of `site/callback.html` on your own domain) and add your Threads account as a **Threads Tester** in **App roles -> Roles**, then accept the invite in the Threads app (**Settings -> Account -> Website permissions -> Invitations**).
 5. Save `THREADS_APP_ID` and `THREADS_APP_SECRET` in **Settings -> Accounts & OAuth**, then complete **2-Step HTTPS Sign-In** (paste the **full redirected URL** including `state`), or run via CLI:
    ```bash
-   kanalcast auth threads --redirect-uri https://your-domain/callback
-   kanalcast auth threads --redirect-uri https://your-domain/callback --code "<FULL_REDIRECT_URL>"
+   kanalcast auth threads --redirect-uri https://your-domain/callback.html
+   kanalcast auth threads --redirect-uri https://your-domain/callback.html --code "<FULL_REDIRECT_URL>"
    ```
    KanalCast exchanges it for a 60-day long-lived `THREADS_ACCESS_TOKEN` and saves `THREADS_USER_ID` automatically.
 6. **Zero-R2 vs Video:** Text-only Threads posts (`<= 500` chars) publish directly with **no Cloudflare R2** required. Attaching video (`<= 5` min, `<= 1` GB) stages the clip temporarily in your private Cloudflare R2 bucket via a 45-minute Presigned GET URL and deletes it immediately after publishing.
@@ -66,10 +71,11 @@ Posting to Instagram via Graph API does **not** cross-post to Threads. Meta expo
 3. TikTok rejects `http://localhost` redirect URIs. Register a valid **`https://` Redirect URI** (host your own static HTTPS callback page, such as a copy of `site/callback.html` on your own domain).
 4. Save `TIKTOK_CLIENT_KEY` and `TIKTOK_CLIENT_SECRET` in **Settings -> Accounts & OAuth**, then complete **2-Step HTTPS Sign-In** (paste the **full redirected URL** including `state`), or run via CLI:
    ```bash
-   kanalcast auth tiktok --redirect-uri https://your-domain/callback
-   kanalcast auth tiktok --redirect-uri https://your-domain/callback --code "<FULL_REDIRECT_URL>"
+   kanalcast auth tiktok --redirect-uri https://your-domain/callback.html
+   kanalcast auth tiktok --redirect-uri https://your-domain/callback.html --code "<FULL_REDIRECT_URL>"
    ```
 5. **Audit note:** Keep `TIKTOK_POST_MODE=UPLOAD` until your TikTok app passes audit (videos land safely in your TikTok mobile Inbox Draft for 1-tap publish). Once audited, switch to `DIRECT_POST`.
+6. **GitHub Actions refresh-token note:** Because GitHub Actions runners are stateless and read `TIKTOK_REFRESH_TOKEN` from Repository Secrets, if TikTok rotates your refresh token during a CI run, update `TIKTOK_REFRESH_TOKEN` in GitHub Secrets with the newly issued token (KanalCast logs a redacted warning whenever rotation occurs in CI env-override mode).
 
 ---
 
@@ -111,12 +117,18 @@ gh secret set R2_ACCESS_KEY_ID
 gh secret set R2_SECRET_ACCESS_KEY
 gh secret set KANALCAST_QUEUE_KEY
 
+# Optional failure alert webhook (Discord, Slack, or Telegram Bot API with ?chat_id=<ID>):
+# gh secret set ALERT_WEBHOOK_URL
+
 # Non-secret repository variables:
 gh variable set R2_ACCOUNT_ID --body "<your-r2-account-id>"
 gh variable set R2_BUCKET --body "kanalcast-staging"
 gh variable set META_PAGE_ID --body "<your-fb-page-id>"
 gh variable set META_IG_USER_ID --body "<your-ig-user-id>"
 gh variable set THREADS_USER_ID --body "<your-threads-user-id>"
+gh variable set KANALCAST_TIMEZONE --body "Asia/Jakarta"
+gh variable set YOUTUBE_AUDIT_LOCKED_PRIVATE --body "true"   # set to "false" after YouTube audit approval
+gh variable set TIKTOK_POST_MODE --body "UPLOAD"              # set to "DIRECT_POST" after TikTok audit approval
 gh variable set ENABLE_AUTO_PUBLISH --body "true"
 gh variable set ENABLE_ANALYTICS_SYNC --body "true"
 ```
@@ -134,13 +146,13 @@ KanalCast works fully offline with its deterministic local SEO engine. In **Sett
 
 ### Text AI & SEO Assistant
 1. Choose your **AI Provider** (`Gemini`, `OpenAI`, `Anthropic`, or `OpenAI-Compatible`) and optionally click a 1-click preset (`OpenRouter`, `Groq`, `DeepSeek`, `Ollama`, or `LM Studio`).
-2. Save `LLM_API_KEY` directly inside the card (not sent to `http://localhost` / `http://127.0.0.1` endpoints).
+2. Save your provider-specific API key directly inside the card (`LLM_API_KEY_GEMINI`, `LLM_API_KEY_OPENAI`, `LLM_API_KEY_ANTHROPIC`, or `LLM_API_KEY_COMPATIBLE`, with legacy `LLM_API_KEY` fallback; never sent to `http://localhost` / `http://127.0.0.1` endpoints).
 3. Click **Load Models** to auto-fetch live model IDs from your provider's `/models` endpoint (or type any custom model ID manually), then verify with **Test AI Connection** (or `kanalcast test-ai` / `kanalcast models`).
 
 ### Whisper Audio-to-`.SRT` (Offline 1-Click or Online API)
-- **Offline Local (`whisper.cpp`, Free Forever):** Choose a multilingual model size (`large-v3-turbo-q5_0` ~547 MB recommended for Indonesian + ~99 languages, `small-q5_1` ~190 MB, or `base` ~142 MB) and click **Download Engine & Model** (or run `kanalcast whisper download --model large-v3-turbo-q5_0`). Every binary and model is verified against pinned SHA-256 checksums before installation and stored outside git in `%APPDATA%\kanalcast\whisper\`.
+- **Offline Local (`whisper.cpp`, Free Forever):** Choose a multilingual model size (`large-v3-turbo-q5_0` ~547 MB recommended for Indonesian + ~99 languages, `small-q5_1` ~190 MB, or `base` ~142 MB) and click **Download Engine & Model** (or run `kanalcast whisper download --model large-v3-turbo-q5_0`). Every binary and model is verified against pinned SHA-256 checksums before installation and stored outside git in `%APPDATA%\kanalcast\whisper\` (Windows), `~/.config/kanalcast/whisper/` (Linux), or `~/Library/Application Support/kanalcast/whisper/` (macOS).
 - **Online API (Groq / OpenAI / Custom):** Switch Whisper mode to **Online API**, click the **Groq** (`whisper-large-v3-turbo`) or **OpenAI** (`whisper-1`) preset, and save `WHISPER_API_KEY` (automatically falls back to `LLM_API_KEY` only when sharing the same endpoint).
-- **Audio-First Studio Flow:** When an MP4 has no `.TXT` script attached, clicking **Enhance with AI** automatically runs Whisper once if ready (or shows a non-intrusive choice banner to download Offline Whisper, attach a `.TXT` script, or configure Online Whisper). Attaching a `.TXT` script skips Whisper automatically.
+- **Audio-First Studio Flow:** When an MP4 has no `.TXT` script attached, clicking **Enhance with AI** automatically runs Whisper once if ready (or shows a non-intrusive choice banner to download Offline Whisper, attach a `.TXT` script, or configure Online Whisper). You can also enable `auto_whisper_on_import` in **Settings -> AI & Whisper** to transcribe newly imported MP4 projects automatically. Attaching a `.TXT` script skips Whisper automatically.
 
 ---
 

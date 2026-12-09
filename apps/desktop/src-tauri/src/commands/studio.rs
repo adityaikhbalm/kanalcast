@@ -1,22 +1,24 @@
 use crate::security::{
-    allow_asset_if_media, authorize_workspace_media, extract_workspace_media_paths_from_json,
-    is_inside_data_dir, map_err, reject_unsafe_ipc_path, validate_allowed_extension,
-    validate_local_ipc_path,
+    allow_asset_if_media_async, extract_workspace_media_paths_from_json, is_inside_data_dir,
+    map_err, reject_unsafe_ipc_path, revoke_asset_path, sanitize_workspace_json_paths,
+    validate_allowed_extension, validate_local_ipc_path,
 };
-use crate::state::{DbState, RenderCancelState, ServicesState};
-use kanalcast_core::config::AppConfig;
-use kanalcast_core::domain::{Draft, RenderRequest};
+use crate::state::{AutoQcCancelState, DbState, RenderCancelState, ServicesState};
+use kanalcast_core::config::{atomic_write_file, AppConfig};
+use kanalcast_core::validation::validate_render_preset;
 use kanalcast_core::media::{validate_for_platform_with_short, AudioEnvelope, MediaEngine};
 use kanalcast_core::models::{
-    AudioPeak, AutoQcReport, ClipPreset, ClipResult, Platform, ProjectImport,
+    AudioPeak, AutoQcReport, ClipPreset, ClipResult, Platform, ProjectImport, RenderProgressEvent,
 };
 use kanalcast_core::process_guard::BackgroundConcurrency;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::Emitter;
+use tauri::ipc::Channel;
 
 const MAX_WORKSPACE_JSON_BYTES: usize = 20 * 1024 * 1024;
+const MAX_CUSTOM_TRACK_KEYFRAMES: usize = 5_000;
+const MAX_MONTAGE_SEGMENTS: usize = 64;
 
 #[tauri::command]
 pub async fn capture_thumbnail_cmd(
@@ -26,12 +28,12 @@ pub async fn capture_thumbnail_cmd(
     timestamp_sec: f64,
 ) -> Result<String, String> {
     let in_p = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&in_p, "thumbnail input media", true)?;
     let out_p = PathBuf::from(output_path.trim());
-    validate_local_ipc_path(&out_p, "thumbnail output", true)?;
-    validate_allowed_extension(&out_p, &["jpg", "jpeg", "png", "webp"], "thumbnail")?;
 
     let saved = tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&in_p, "thumbnail input media", true)?;
+        validate_local_ipc_path(&out_p, "thumbnail output", true)?;
+        validate_allowed_extension(&out_p, &["jpg", "jpeg", "png", "webp"], "thumbnail")?;
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
         media
@@ -41,21 +43,61 @@ pub async fn capture_thumbnail_cmd(
     .await
     .map_err(map_err)??;
 
-    allow_asset_if_media(&app, &saved);
+    allow_asset_if_media_async(&app, saved.clone()).await;
     Ok(saved)
 }
 
 #[tauri::command]
 pub async fn delete_project_cmd(
-    services: tauri::State<'_, ServicesState>,
+    app: tauri::AppHandle,
+    db_state: tauri::State<'_, DbState>,
     project_id: String,
 ) -> Result<(), String> {
-    let svc = services.0.clone();
-    tokio::task::spawn_blocking(move || {
-        svc.delete_project(&project_id).map(|_| ()).map_err(map_err)
+    let db = db_state.0.clone();
+    let pid = project_id.clone();
+    let paths_to_revoke = tokio::task::spawn_blocking(move || {
+        let mut paths = Vec::new();
+        if let Ok(Some(proj)) = db.get_project(&pid) {
+            if let Some(mp) = proj.master_video_path {
+                paths.push(mp);
+            }
+            if let Some(sp) = proj.share_video_path {
+                paths.push(sp);
+            }
+        }
+        if let Ok(Some(ws_json)) = db.get_studio_workspace(&pid) {
+            paths.extend(extract_workspace_media_paths_from_json(&ws_json));
+        }
+        db.delete_project(&pid).map_err(map_err)?;
+        Ok::<Vec<String>, String>(paths)
     })
     .await
-    .map_err(map_err)?
+    .map_err(map_err)??;
+    for p in paths_to_revoke {
+        revoke_asset_path(&app, &p);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_project_cmd(
+    app: tauri::AppHandle,
+    db_state: tauri::State<'_, DbState>,
+    project_id: String,
+) -> Result<Option<ProjectImport>, String> {
+    let db = db_state.0.clone();
+    let proj_opt = tokio::task::spawn_blocking(move || db.get_project(project_id.trim()).map_err(map_err))
+        .await
+        .map_err(map_err)??;
+    if let Some(ref proj) = proj_opt {
+        if let Some(ref p) = proj.master_video_path {
+            allow_asset_if_media_async(&app, p.clone()).await;
+        }
+        if let Some(ref p) = proj.share_video_path {
+            allow_asset_if_media_async(&app, p.clone()).await;
+        }
+    }
+    Ok(proj_opt)
 }
 
 #[tauri::command]
@@ -65,40 +107,31 @@ pub async fn import_project_cmd(
     path: String,
 ) -> Result<ProjectImport, String> {
     let in_p = PathBuf::from(path.trim());
-    validate_local_ipc_path(&in_p, "project import", true)?;
     let svc = services.0.clone();
-    let project =
-        tokio::task::spawn_blocking(move || svc.import_and_save_project(&in_p).map_err(map_err))
-            .await
-            .map_err(map_err)??;
+    let project = tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&in_p, "project import", true)?;
+        svc.import_and_save_project(&in_p).map_err(map_err)
+    })
+    .await
+    .map_err(map_err)??;
 
     if let Some(ref p) = project.master_video_path {
-        allow_asset_if_media(&app, p);
+        allow_asset_if_media_async(&app, p.clone()).await;
     }
     if let Some(ref p) = project.share_video_path {
-        allow_asset_if_media(&app, p);
+        allow_asset_if_media_async(&app, p.clone()).await;
     }
     Ok(project)
 }
 
 #[tauri::command]
 pub async fn list_projects_cmd(
-    app: tauri::AppHandle,
-    services: tauri::State<'_, ServicesState>,
+    db_state: tauri::State<'_, DbState>,
 ) -> Result<Vec<ProjectImport>, String> {
-    let svc = services.0.clone();
-    let list = tokio::task::spawn_blocking(move || svc.list_projects().map_err(map_err))
+    let db = db_state.0.clone();
+    tokio::task::spawn_blocking(move || db.list_projects_summary(60).map_err(map_err))
         .await
-        .map_err(map_err)??;
-    for proj in &list {
-        if let Some(ref p) = proj.master_video_path {
-            allow_asset_if_media(&app, p);
-        }
-        if let Some(ref p) = proj.share_video_path {
-            allow_asset_if_media(&app, p);
-        }
-    }
-    Ok(list)
+        .map_err(map_err)?
 }
 
 #[derive(serde::Deserialize)]
@@ -121,15 +154,19 @@ pub async fn save_studio_workspace_cmd(
     }
     let db = db_state.0.clone();
     tokio::task::spawn_blocking(move || {
-        if !state_json.trim_start().starts_with('{') {
+        let mut val: serde_json::Value = serde_json::from_str(&state_json)
+            .map_err(|e| format!("Invalid studio workspace JSON: {e}"))?;
+        if !val.is_object() {
             return Err("Studio workspace snapshot must be a JSON object.".into());
         }
-        let env: WorkspaceSaveEnvelope = serde_json::from_str(&state_json)
-            .map_err(|e| format!("Invalid studio workspace JSON: {e}"))?;
-        if let Some(proj) = env.project {
-            let _ = db.upsert_project(&proj);
+        sanitize_workspace_json_paths(&mut val);
+        let sanitized_json = serde_json::to_string(&val).map_err(map_err)?;
+        if let Ok(env) = serde_json::from_value::<WorkspaceSaveEnvelope>(val) {
+            if let Some(proj) = env.project {
+                let _ = db.upsert_project(&proj);
+            }
         }
-        db.upsert_studio_workspace(&clean_id, &state_json)
+        db.upsert_studio_workspace(&clean_id, &sanitized_json)
             .map_err(map_err)
     })
     .await
@@ -141,9 +178,9 @@ pub async fn load_studio_workspace_cmd(
     app: tauri::AppHandle,
     db_state: tauri::State<'_, DbState>,
     project_id: Option<String>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<serde_json::Value>, String> {
     let db = db_state.0.clone();
-    let (json_opt, media_paths) = tokio::task::spawn_blocking(move || {
+    let (val_opt, media_paths) = tokio::task::spawn_blocking(move || {
         let json_opt = if let Some(ref pid) = project_id {
             db.get_studio_workspace(pid.trim()).map_err(map_err)?
         } else {
@@ -155,15 +192,19 @@ pub async fn load_studio_workspace_cmd(
             .as_deref()
             .map(extract_workspace_media_paths_from_json)
             .unwrap_or_default();
-        Ok::<(Option<String>, Vec<String>), String>((json_opt, paths))
+        let val_opt = match json_opt {
+            Some(raw) => Some(serde_json::from_str::<serde_json::Value>(&raw).map_err(map_err)?),
+            None => None,
+        };
+        Ok::<(Option<serde_json::Value>, Vec<String>), String>((val_opt, paths))
     })
     .await
     .map_err(map_err)??;
 
     for p in media_paths {
-        allow_asset_if_media(&app, &p);
+        allow_asset_if_media_async(&app, p).await;
     }
-    Ok(json_opt)
+    Ok(val_opt)
 }
 
 #[tauri::command]
@@ -172,23 +213,22 @@ pub async fn save_project_file_cmd(output_path: String, state_json: String) -> R
         return Err("Project file exceeds 20 MB limit.".into());
     }
     tokio::task::spawn_blocking(move || {
-        let p = Path::new(&output_path);
+        let trimmed_out = output_path.trim().to_string();
+        let p = Path::new(&trimmed_out);
         reject_unsafe_ipc_path(p, "project file", true)?;
         if is_inside_data_dir(p) {
             return Err("Refusing to write files inside KanalCast config directory.".into());
         }
         validate_allowed_extension(p, &["kanalcast"], "project file")?;
-        let val: serde_json::Value =
+        let mut val: serde_json::Value =
             serde_json::from_str(&state_json).map_err(|e| format!("Invalid project JSON: {e}"))?;
         if !val.is_object() {
             return Err("Project snapshot must be a JSON object.".into());
         }
+        sanitize_workspace_json_paths(&mut val);
         let pretty = serde_json::to_string_pretty(&val).map_err(map_err)?;
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(map_err)?;
-        }
-        std::fs::write(p, pretty).map_err(map_err)?;
-        Ok(output_path)
+        atomic_write_file(p, pretty.as_bytes(), false).map_err(map_err)?;
+        Ok(trimmed_out)
     })
     .await
     .map_err(map_err)?
@@ -199,10 +239,10 @@ pub async fn load_project_file_cmd(
     app: tauri::AppHandle,
     db_state: tauri::State<'_, DbState>,
     input_path: String,
-) -> Result<String, String> {
+) -> Result<serde_json::Value, String> {
     let db = db_state.0.clone();
-    let (raw, val) = tokio::task::spawn_blocking(move || {
-        let p = Path::new(&input_path);
+    let (val, media_paths) = tokio::task::spawn_blocking(move || {
+        let p = Path::new(input_path.trim());
         reject_unsafe_ipc_path(p, "project file", true)?;
         let sym = std::fs::symlink_metadata(p).map_err(map_err)?;
         if sym.file_type().is_symlink() || !sym.file_type().is_file() {
@@ -225,22 +265,39 @@ pub async fn load_project_file_cmd(
         }
         crate::security::sanitize_workspace_json_paths(&mut val);
         let sanitized_raw = serde_json::to_string(&val).map_err(map_err)?;
+        let paths = extract_workspace_media_paths_from_json(&sanitized_raw);
         if let Ok(proj) = serde_json::from_value::<ProjectImport>(val["project"].clone()) {
             db.upsert_project(&proj).map_err(map_err)?;
             db.upsert_studio_workspace(&proj.id, &sanitized_raw).map_err(map_err)?;
         }
-        Ok::<(String, serde_json::Value), String>((sanitized_raw, val))
+        Ok::<(serde_json::Value, Vec<String>), String>((val, paths))
     })
     .await
     .map_err(map_err)??;
 
-    authorize_workspace_media(&app, &val);
-    Ok(raw)
+    for p in media_paths {
+        allow_asset_if_media_async(&app, p).await;
+    }
+    Ok(val)
 }
 
 #[tauri::command]
 pub fn cancel_render_cmd(cancel_state: tauri::State<'_, RenderCancelState>) -> Result<(), String> {
-    cancel_state.0.store(true, Ordering::Relaxed);
+    if let Ok(guard) = cancel_state.0.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_auto_qc_cmd(cancel_state: tauri::State<'_, AutoQcCancelState>) -> Result<(), String> {
+    if let Ok(guard) = cancel_state.0.lock() {
+        if let Some(flag) = guard.as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
     Ok(())
 }
 
@@ -252,54 +309,81 @@ pub async fn render_vertical_clip_cmd(
     output_path: String,
     preset: ClipPreset,
     srt_path: Option<String>,
+    on_progress: Channel<RenderProgressEvent>,
 ) -> Result<ClipResult, String> {
-    let in_p = PathBuf::from(&input_path);
-    reject_unsafe_ipc_path(&in_p, "input media", true)?;
-    if is_inside_data_dir(&in_p) {
-        return Err("Refusing to read input media inside KanalCast config directory.".into());
+    if preset
+        .custom_track_keyframes
+        .as_ref()
+        .is_some_and(|k| k.len() > MAX_CUSTOM_TRACK_KEYFRAMES)
+    {
+        return Err("Custom track keyframes exceed safety limit (5000).".into());
     }
-    if let Some(ref s) = srt_path {
-        let sp = Path::new(s.trim());
-        validate_local_ipc_path(sp, "subtitle", true)?;
-        validate_allowed_extension(sp, &["srt", "vtt"], "subtitle")?;
+    if preset
+        .montage_segments
+        .as_ref()
+        .is_some_and(|s| s.len() > MAX_MONTAGE_SEGMENTS)
+    {
+        return Err("Montage segments exceed safety limit (64).".into());
     }
-    if let Some(ref bgm) = preset.bgm_path {
-        if !bgm.trim().is_empty() {
-            let bp = Path::new(bgm.trim());
-            validate_local_ipc_path(bp, "BGM audio", true)?;
-            validate_allowed_extension(
-                bp,
-                &["mp3", "wav", "m4a", "aac", "ogg", "flac"],
-                "BGM audio",
-            )?;
-        }
-    }
-    if let Some(ref wm) = preset.watermark_path {
-        if !wm.trim().is_empty() {
-            let wp = Path::new(wm.trim());
-            validate_local_ipc_path(wp, "watermark image", true)?;
-            validate_allowed_extension(wp, &["png", "jpg", "jpeg", "webp"], "watermark image")?;
-        }
-    }
-    let out_p = PathBuf::from(&output_path);
-    reject_unsafe_ipc_path(&out_p, "clip output", true)?;
-    if is_inside_data_dir(&out_p) {
-        return Err("Refusing to render clip inside KanalCast config directory.".into());
-    }
-    validate_allowed_extension(&out_p, &["mp4", "mov", "mkv"], "video output")?;
+    let in_p = PathBuf::from(input_path.trim());
+    let out_p = PathBuf::from(output_path.trim());
+    let srt_clean = srt_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
-    let validated = RenderRequest::<Draft>::from_clip_preset(in_p, preset)
-        .and_then(RenderRequest::validate)
-        .map_err(map_err)?;
+    let (validated_in, validated_preset, out_p, srt_clean) = tokio::task::spawn_blocking(move || {
+        reject_unsafe_ipc_path(&in_p, "input media", true)?;
+        if is_inside_data_dir(&in_p) {
+            return Err("Refusing to read input media inside KanalCast config directory.".into());
+        }
+        if let Some(ref s) = srt_clean {
+            let sp = Path::new(s.as_str());
+            validate_local_ipc_path(sp, "subtitle", true)?;
+            validate_allowed_extension(sp, &["srt", "vtt"], "subtitle")?;
+        }
+        if let Some(ref bgm) = preset.bgm_path {
+            if !bgm.trim().is_empty() {
+                let bp = Path::new(bgm.trim());
+                validate_local_ipc_path(bp, "BGM audio", true)?;
+                validate_allowed_extension(
+                    bp,
+                    &["mp3", "wav", "m4a", "aac", "ogg", "flac"],
+                    "BGM audio",
+                )?;
+            }
+        }
+        if let Some(ref wm) = preset.watermark_path {
+            if !wm.trim().is_empty() {
+                let wp = Path::new(wm.trim());
+                validate_local_ipc_path(wp, "watermark image", true)?;
+                validate_allowed_extension(
+                    wp,
+                    &["png", "jpg", "jpeg", "webp"],
+                    "watermark image",
+                )?;
+            }
+        }
+        reject_unsafe_ipc_path(&out_p, "clip output", true)?;
+        if is_inside_data_dir(&out_p) {
+            return Err("Refusing to render clip inside KanalCast config directory.".into());
+        }
+        validate_allowed_extension(&out_p, &["mp4", "mov", "mkv"], "video output")?;
+
+        let (validated_in, validated_preset) =
+            validate_render_preset(in_p, preset).map_err(map_err)?;
+        Ok::<_, String>((validated_in, validated_preset, out_p, srt_clean))
+    })
+    .await
+    .map_err(map_err)??;
 
     let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
-    let cancel_flag = Arc::clone(&cancel_state.0);
-    cancel_flag.store(false, Ordering::Relaxed);
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = cancel_state.0.lock() {
+        *guard = Some(Arc::clone(&cancel_flag));
+    }
 
-    let app_emit = app.clone();
+    let cancel_flag_run = Arc::clone(&cancel_flag);
     let result = tokio::task::spawn_blocking(move || {
         let cfg = AppConfig::load().map_err(map_err)?;
-        let (validated_in, mut effective_preset) = validated.into_preset_and_path();
+        let mut effective_preset = validated_preset;
         if effective_preset.vision_subject_mode.is_none() {
             effective_preset.vision_subject_mode = Some(cfg.vision_subject_mode.clone());
         }
@@ -312,21 +396,31 @@ pub async fn render_vertical_clip_cmd(
                 &validated_in,
                 &out_p,
                 &effective_preset,
-                srt_path.as_deref().map(Path::new),
+                srt_clean.as_deref().map(Path::new),
                 None,
-                Some(cancel_flag.as_ref()),
+                Some(cancel_flag_run.as_ref()),
                 |progress| {
-                    let _ = app_emit.emit("clip-render-progress", progress);
+                    let _ = on_progress.send(progress);
                 },
             )
             .map_err(map_err)
     })
     .await
-    .map_err(map_err)??;
+    .map_err(map_err)?;
 
-    allow_asset_if_media(&app, &result.output_path);
+    if let Ok(mut guard) = cancel_state.0.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+
+    let result = result?;
+    allow_asset_if_media_async(&app, result.output_path.clone()).await;
     if let Some(ref t) = result.thumbnail_path {
-        allow_asset_if_media(&app, t);
+        allow_asset_if_media_async(&app, t.clone()).await;
     }
     Ok(result)
 }
@@ -338,8 +432,8 @@ pub async fn validate_video_cmd(
     is_short: Option<bool>,
 ) -> Result<Vec<String>, String> {
     let vp = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&vp, "video", true)?;
     tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&vp, "video", true)?;
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
         let probe = media.probe(&vp).map_err(map_err)?;
@@ -355,6 +449,7 @@ pub async fn validate_video_cmd(
 
 #[tauri::command]
 pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>, String> {
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let vp = PathBuf::from(video_path.trim());
     tokio::task::spawn_blocking(move || {
         validate_local_ipc_path(&vp, "audio media", true)?;
@@ -368,23 +463,36 @@ pub async fn detect_audio_peaks_cmd(video_path: String) -> Result<Vec<AudioPeak>
 
 #[tauri::command]
 pub async fn run_video_auto_qc_cmd(
-    cancel_state: tauri::State<'_, RenderCancelState>,
+    cancel_state: tauri::State<'_, AutoQcCancelState>,
     video_path: String,
 ) -> Result<AutoQcReport, String> {
     let vp = PathBuf::from(video_path.trim());
-    validate_local_ipc_path(&vp, "auto-qc media", true)?;
     let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
-    let cancel_flag = Arc::clone(&cancel_state.0);
-    cancel_flag.store(false, Ordering::Relaxed);
-    tokio::task::spawn_blocking(move || {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = cancel_state.0.lock() {
+        *guard = Some(Arc::clone(&cancel_flag));
+    }
+    let cancel_flag_run = Arc::clone(&cancel_flag);
+    let res = tokio::task::spawn_blocking(move || {
+        validate_local_ipc_path(&vp, "auto-qc media", true)?;
         let cfg = AppConfig::load().map_err(map_err)?;
         let media = MediaEngine::from_config(&cfg);
         media
-            .run_video_auto_qc(&vp, Some(cancel_flag.as_ref()))
+            .run_video_auto_qc(&vp, Some(cancel_flag_run.as_ref()))
             .map_err(map_err)
     })
     .await
-    .map_err(map_err)?
+    .map_err(map_err)?;
+
+    if let Ok(mut guard) = cancel_state.0.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &cancel_flag))
+        {
+            *guard = None;
+        }
+    }
+    res
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -412,7 +520,7 @@ fn scan_or_load_audio_envelope_blocking(
         return Err("Audio media path is not a regular file.".into());
     }
     let key = EnvelopeCacheKey {
-        path: vp.to_path_buf(),
+        path: std::fs::canonicalize(vp).unwrap_or_else(|_| vp.to_path_buf()),
         len_bytes: meta.len(),
         modified: meta.modified().ok(),
     };
@@ -452,6 +560,7 @@ pub(crate) async fn scan_project_audio_envelope(
     else {
         return (Vec::new(), Vec::new());
     };
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let vp = PathBuf::from(&vp_str);
     let cfg_clone = cfg.clone();
     tokio::task::spawn_blocking(move || {

@@ -2434,7 +2434,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-cli"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2442,14 +2442,13 @@ dependencies = [
  "kanalcast-core",
  "serde_json",
  "tokio",
- "tracing",
  "tracing-subscriber",
  "url",
 ]
 
 [[package]]
 name = "kanalcast-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -2480,7 +2479,7 @@ dependencies = [
 
 [[package]]
 name = "kanalcast-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "chrono",
  "kanalcast-core",

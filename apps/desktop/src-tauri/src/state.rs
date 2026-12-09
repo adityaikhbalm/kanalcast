@@ -1,20 +1,26 @@
 use chrono::{DateTime, Utc};
-use kanalcast_core::application::{CoreServices, LocalCorePorts, SystemTelemetry};
+use kanalcast_core::services::{CoreServices, SystemTelemetry};
 use kanalcast_core::config::AppConfig;
 use kanalcast_core::db::Database;
 use kanalcast_core::models::{PlatformCredentialStatus, WhisperStatus};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 pub struct DbState(pub Arc<Database>);
 
-pub struct ServicesState(pub Arc<CoreServices<LocalCorePorts>>);
+pub struct ServicesState(pub Arc<CoreServices>);
 
-pub struct RenderCancelState(pub Arc<AtomicBool>);
+pub struct RenderCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
+
+pub struct AutoQcCancelState(pub Mutex<Option<Arc<AtomicBool>>>);
 
 pub struct OAuthCancelState(pub Mutex<Option<tokio::sync::oneshot::Sender<()>>>);
+
+pub struct BgQueueAbortState(pub Mutex<Option<tauri::async_runtime::JoinHandle<()>>>);
+
+pub struct BlurThrottleGenState(pub Arc<AtomicU64>);
 
 #[derive(Debug, Clone)]
 pub struct ManualOAuthPending {

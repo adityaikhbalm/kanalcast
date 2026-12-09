@@ -48,6 +48,11 @@
       .brand span { color: var(--accent); }
       a { color: var(--accent); text-decoration: none; }
       a:hover { text-decoration: underline; }
+      a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+        border-radius: 4px;
+      }
       h1 { margin: 0 0 6px; font-size: 28px; }
       .meta { color: var(--muted); font-size: 13.5px; margin: 0 0 24px; }
       h2 { margin: 28px 0 8px; font-size: 17px; }
@@ -75,9 +80,10 @@
     <div class="wrap">
       <header>
         <a class="brand" href="./index.html">Kanal<span>Cast</span></a>
-        <nav><a href="./index.html">Home</a> &middot; <a href="./terms.html">Terms</a></nav>
+        <nav aria-label="Primary"><a href="./index.html">Home</a> &middot; <a href="./terms.html">Terms</a></nav>
       </header>
 
+      <main>
       <h1>Privacy Policy</h1>
       <p class="meta">Effective date: November 29, 2026 &middot; Application: KanalCast (Desktop &amp; CLI)</p>
 
@@ -101,10 +107,22 @@
         <li><strong>TikTok API:</strong> Uploads videos (Inbox Draft or Direct Post) and reads basic video metrics for the TikTok account you authorize.</li>
       </ul>
 
+      <h2>1.5 Optional User-Configured Third-Party Services</h2>
+      <p>
+        All features below are strictly opt-in and only contact external endpoints when explicitly
+        enabled and configured by you:
+      </p>
+      <ul>
+        <li><strong>Text AI (LLM) Packaging Providers:</strong> If you enable AI SEO enhancement with your own API key (Google Gemini, OpenAI, Anthropic, or a custom OpenAI-compatible endpoint such as OpenRouter, Groq, DeepSeek, Ollama, or LM Studio), your video transcript and metadata prompts are sent directly from your machine to your chosen provider. Google user data from YouTube APIs is never sent for AI model training.</li>
+        <li><strong>Online Whisper Audio Transcription:</strong> If you switch Whisper from Local Offline mode to Online API mode (Groq, OpenAI, or a custom <code>/audio/transcriptions</code> endpoint), audio extracted from your local video is sent directly to that configured endpoint.</li>
+        <li><strong>Pinned Local Model &amp; Binary Downloads:</strong> Optional 1-click downloads fetch FFmpeg, <code>whisper.cpp</code>, and signed app updates from official GitHub Releases, plus optional GGML Whisper models and ONNX Vision packs (YuNet, YOLOX, AnimeHead v2.0) from HuggingFace, verified against pinned SHA-256 digests before installation.</li>
+        <li><strong>Publish-Failure Alert Webhooks:</strong> If you configure an optional alert webhook on an allowlisted HTTPS host (Discord, Slack, or Telegram Bot API), failed or <code>NeedsReview</code> job status summaries are posted to your webhook URL.</li>
+      </ul>
+
       <h2>2. Google API Services User Data Policy (Limited Use)</h2>
       <p>
         KanalCast's use and transfer of information received from Google APIs adheres to the
-        <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>,
+        <a href="https://developers.google.com/terms/api-services-user-data-policy" rel="noopener noreferrer">Google API Services User Data Policy</a>,
         including the Limited Use requirements. Google user data is accessed exclusively to perform
         publishing and analytics actions initiated by the user inside their local installation of
         KanalCast, and is never transferred to third parties, used for advertising, or used to train
@@ -113,27 +131,28 @@
 
       <h2>3. Storage &amp; Security</h2>
       <ul>
-        <li><strong>Local Credentials:</strong> OAuth client secrets and tokens are stored strictly in your operating system's credential manager (Windows Credential Manager) with a Windows DPAPI-encrypted fallback vault, never committed to git.</li>
-        <li><strong>Local Database:</strong> Project metadata, scheduled jobs, and synced metrics are stored in a local SQLite database on your machine.</li>
+        <li><strong>Local Credentials:</strong> On Windows, OAuth client secrets and tokens are stored in Windows Credential Manager with a Windows DPAPI-encrypted fallback vault (<code>KCDPAPI1</code>). On headless Linux/macOS CLI environments without a keyring daemon, credentials fall back to <code>secrets.local.json</code> with strict <code>0600</code> owner-only permissions inside <code>~/.config/kanalcast</code> or <code>~/Library/Application Support/kanalcast</code>. Credentials are never committed to git.</li>
+        <li><strong>Local Database &amp; Backups:</strong> Project metadata, scheduled jobs, and synced metrics are stored in a local SQLite database. Portable workspace <code>.zip</code> backups exclude all credential secrets, strip <code>alert_webhook_url</code> in unencrypted exports, and support optional AES-256-GCM passphrase encryption (<code>KCBKP2</code>, 600,000-iteration PBKDF2-HMAC-SHA256 with header AAD).</li>
         <li><strong>Optional Private Cloudflare R2 Staging:</strong> If you configure your own private Cloudflare R2 bucket for unattended GitHub Actions scheduling or Threads video uploads, temporary media files are downloaded via SigV4 or short-lived Presigned GET URLs and deleted immediately after publishing completes. AES-256-GCM encryption (<code>KCENC2</code> with object-key AAD) protects queued metadata.</li>
-        <li><strong>Client-Side OAuth Redirect Helper:</strong> Runs 100% locally in your browser with zero network requests, strict Content Security Policy, and zero server-side logging.</li>
+        <li><strong>Client-Side OAuth Redirect Helper:</strong> Runs 100% locally in your browser with zero network requests, strict Content Security Policy, anti-framing checks, and zero server-side logging.</li>
         <li><strong>Signed Application Updates:</strong> Desktop auto-updates (optional and toggleable in-app) verify Ed25519 cryptographic signatures against official GitHub Releases before installation.</li>
       </ul>
 
       <h2>4. Revoking Access &amp; Deleting Data</h2>
       <p>You can revoke permissions or delete all local data at any time:</p>
       <ul>
-        <li>Revoke Google/YouTube access via <a href="https://myaccount.google.com/permissions">Google Account Security Permissions</a>.</li>
+        <li>Revoke Google/YouTube access via <a href="https://myaccount.google.com/permissions" rel="noopener noreferrer">Google Account Security Permissions</a>.</li>
         <li>Revoke Meta / Instagram / Threads access via Facebook Business Integrations and Threads Website Permissions settings.</li>
         <li>Revoke TikTok access via TikTok Security &amp; Permissions -> Manage App Permissions.</li>
-        <li>Delete local data by removing the <code>kanalcast</code> entries in Windows Credential Manager and deleting your local <code>%APPDATA%\kanalcast</code> folder.</li>
+        <li>Delete local data by removing the <code>kanalcast</code> entries in your OS credential manager and deleting your local data folder (<code>%APPDATA%\kanalcast</code> on Windows, <code>~/.config/kanalcast</code> on Linux, or <code>~/Library/Application Support/kanalcast</code> on macOS).</li>
       </ul>
 
       <h2>5. Contact</h2>
       <p>
         Questions about this Privacy Policy or KanalCast's open-source code can be submitted via
-        <a href="https://github.com/adityaikhbalm/kanalcast/issues">GitHub Issues</a>.
+        <a href="https://github.com/adityaikhbalm/kanalcast/issues" rel="noopener noreferrer">GitHub Issues</a>.
       </p>
+      </main>
     </div>
   </body>
 </html>

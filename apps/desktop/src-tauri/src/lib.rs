@@ -5,29 +5,71 @@ mod security;
 mod state;
 mod webview_perf;
 
-use kanalcast_core::application::{CoreServices, LocalCorePorts};
+use kanalcast_core::services::CoreServices;
 use kanalcast_core::config::{db_path, AppConfig};
 use kanalcast_core::db::Database;
-use state::{DbState, ManualOAuthState, OAuthCancelState, RenderCancelState, ServicesState};
-use std::sync::atomic::AtomicBool;
+use state::{
+    AutoQcCancelState, BgQueueAbortState, BlurThrottleGenState, DbState, ManualOAuthState,
+    OAuthCancelState, RenderCancelState, ServicesState,
+};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
+
+fn cancel_all_background_work(app_handle: &tauri::AppHandle) {
+    if let Some(render_cancel) = app_handle.try_state::<RenderCancelState>() {
+        if let Ok(guard) = render_cancel.0.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Some(qc_cancel) = app_handle.try_state::<AutoQcCancelState>() {
+        if let Ok(guard) = qc_cancel.0.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Some(oauth_cancel) = app_handle.try_state::<OAuthCancelState>() {
+        if let Ok(mut guard) = oauth_cancel.0.lock() {
+            if let Some(tx) = guard.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+    if let Some(bg_abort) = app_handle.try_state::<BgQueueAbortState>() {
+        if let Ok(mut guard) = bg_abort.0.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+    kanalcast_core::vision::clear_vision_cache();
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
         .setup(|app| {
             let db = Arc::new(Database::open(&db_path()?)?);
-            let _ = kanalcast_core::scheduler::recover_stuck_publishing_jobs(&db);
-            let services = Arc::new(CoreServices::new(LocalCorePorts::new(Arc::clone(&db))));
+            let services = Arc::new(CoreServices::new(Arc::clone(&db)));
             app.manage(DbState(Arc::clone(&db)));
             app.manage(ServicesState(services));
 
-            // Lightweight background due-queue runner (every 5 minutes while app is open)
+            // Offload stuck-job recovery and periodic due-queue/history maintenance off `.setup()`.
             let db_bg = Arc::clone(&db);
-            tauri::async_runtime::spawn(async move {
+            let bg_handle = tauri::async_runtime::spawn(async move {
+                let db_rec = Arc::clone(&db_bg);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = kanalcast_core::scheduler::recover_stuck_publishing_jobs(&db_rec);
+                    let _ = db_rec.prune_old_history(2000);
+                })
+                .await;
+
                 tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(300));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     ticker.tick().await;
                     let cfg_res = tokio::task::spawn_blocking(AppConfig::load).await;
@@ -36,20 +78,64 @@ pub fn run() {
                             kanalcast_core::scheduler::run_due_queue(Some(&db_bg), &cfg, false)
                                 .await;
                     }
+                    let _ = kanalcast_core::vision::evict_idle_vision_models(
+                        std::time::Duration::from_secs(180),
+                    );
                 }
             });
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Focused(focused) = event {
-                if let Some(wv) = window.app_handle().get_webview_window(window.label()) {
-                    webview_perf::set_memory_target_low(&wv, !focused);
+            if let Some(slot) = app.try_state::<BgQueueAbortState>() {
+                if let Ok(mut guard) = slot.0.lock() {
+                    *guard = Some(bg_handle);
                 }
             }
+            Ok(())
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::Focused(focused) => {
+                let app_handle = window.app_handle().clone();
+                let label = window.label().to_string();
+                let gen_state = app_handle
+                    .try_state::<BlurThrottleGenState>()
+                    .map(|s| Arc::clone(&s.0));
+                if *focused {
+                    if let Some(gen) = gen_state {
+                        gen.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if let Some(wv) = app_handle.get_webview_window(&label) {
+                        webview_perf::set_memory_target_low(&wv, false);
+                    }
+                } else if let Some(gen) = gen_state {
+                    let my_gen = gen.fetch_add(1, Ordering::SeqCst) + 1;
+                    // Debounce blur throttling by 8s so native file pickers never thrash caches,
+                    // then evict idle ONNX models after 45s unfocused.
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        if gen.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                        if let Some(wv) = app_handle.get_webview_window(&label) {
+                            webview_perf::set_memory_target_low(&wv, true);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(37)).await;
+                        if gen.load(Ordering::SeqCst) == my_gen {
+                            let _ = kanalcast_core::vision::evict_idle_vision_models(
+                                std::time::Duration::from_secs(30),
+                            );
+                        }
+                    });
+                }
+            }
+            tauri::WindowEvent::CloseRequested { .. } => {
+                cancel_all_background_work(window.app_handle());
+            }
+            _ => {}
         })
         .manage(OAuthCancelState(Mutex::new(None)))
         .manage(ManualOAuthState(Mutex::new(None)))
-        .manage(RenderCancelState(Arc::new(AtomicBool::new(false))))
+        .manage(RenderCancelState(Mutex::new(None)))
+        .manage(AutoQcCancelState(Mutex::new(None)))
+        .manage(BgQueueAbortState(Mutex::new(None)))
+        .manage(BlurThrottleGenState(Arc::new(AtomicU64::new(0))))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
@@ -84,6 +170,7 @@ pub fn run() {
             commands::system::reveal_in_folder_cmd,
             commands::studio::capture_thumbnail_cmd,
             commands::studio::import_project_cmd,
+            commands::studio::get_project_cmd,
             commands::studio::list_projects_cmd,
             commands::studio::delete_project_cmd,
             commands::studio::save_studio_workspace_cmd,
@@ -99,6 +186,7 @@ pub fn run() {
             commands::ai::lint_title_cmd,
             commands::system::write_srt_file_cmd,
             commands::studio::cancel_render_cmd,
+            commands::studio::cancel_auto_qc_cmd,
             commands::studio::render_vertical_clip_cmd,
             commands::studio::validate_video_cmd,
             commands::studio::run_video_auto_qc_cmd,
@@ -127,8 +215,20 @@ pub fn run() {
             commands::system::import_workspace_backup_cmd,
         ]);
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("Error while running KanalCast desktop application: {err}");
-        std::process::exit(1);
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if matches!(
+                    event,
+                    tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+                ) {
+                    cancel_all_background_work(app_handle);
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("Error while building KanalCast desktop application: {err}");
+            std::process::exit(1);
+        }
     }
 }

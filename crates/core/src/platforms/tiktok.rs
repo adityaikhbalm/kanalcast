@@ -1,24 +1,47 @@
 use crate::config::{SecretKey, SecretStore};
 use crate::error::{KanalCastError, Result};
 use crate::http::{
-    api_client, error_snippet, extract_safe_json_error, upload_client, validate_https_url_hosts,
+    api_client, error_snippet, extract_safe_json_error, format_retry_after_suffix,
+    parse_retry_after_secs, read_response_json_capped, read_response_text_capped, upload_client,
+    validate_https_url_hosts,
 };
 use crate::models::{Platform, PublishOutcome, TiktokOptions, VideoMetricSnapshot};
 use chrono::{TimeZone, Utc};
 use regex::Regex;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const MAX_SINGLE_CHUNK: usize = 64 * 1024 * 1024; // 64 MiB
 const CHUNK_SIZE: usize = 10 * 1024 * 1024; // 10 MiB (must be 5..=64 MiB)
+const MAX_TIKTOK_JSON_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 const TIKTOK_SCOPES: &str = "user.info.basic,user.info.stats,video.list,video.upload,video.publish";
+
+static TIKTOK_TOKEN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Invalidates the in-memory TikTok OAuth access token cache immediately (e.g. on account switch or disconnect).
+pub fn invalidate_token_cache() {
+    TIKTOK_TOKEN_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+fn token_fingerprint(client_key: &str, refresh_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(client_key.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(refresh_token.as_bytes());
+    hasher.finalize().into()
+}
 
 fn public_post_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#""publicaly_available_post_id"\s*:\s*\[\s*"?(\d+)"#).unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r#""publicaly_available_post_id"\s*:\s*\[\s*"?(\d+)"#)
+            .expect("valid static tiktok post_id regex")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -57,9 +80,31 @@ impl TiktokClient {
         })
     }
 
+    pub async fn from_env_or_store_async() -> Result<Self> {
+        let client_key = SecretStore::get_async(SecretKey::TiktokClientKey)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: "Missing TIKTOK_CLIENT_KEY secret.".into(),
+            })?;
+        let client_secret = SecretStore::get_async(SecretKey::TiktokClientSecret)
+            .await
+            .ok_or_else(|| KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: "Missing TIKTOK_CLIENT_SECRET secret.".into(),
+            })?;
+        Ok(Self {
+            http: api_client(),
+            upload_http: upload_client(),
+            client_key,
+            client_secret,
+        })
+    }
+
     /// TikTok strictly requires an HTTPS redirect URI registered in TikTok for Developers.
     pub fn build_auth_url(&self, https_redirect_uri: &str, state: &str, challenge: &str) -> String {
-        let mut url = url::Url::parse("https://www.tiktok.com/v2/auth/authorize/").unwrap();
+        let mut url = url::Url::parse("https://www.tiktok.com/v2/auth/authorize/")
+            .expect("valid static TikTok authorize URL");
         url.query_pairs_mut()
             .append_pair("client_key", &self.client_key)
             .append_pair("scope", TIKTOK_SCOPES)
@@ -77,7 +122,7 @@ impl TiktokClient {
         https_redirect_uri: &str,
         code_verifier: &str,
     ) -> Result<TiktokTokenMeta> {
-        let resp: serde_json::Value = self
+        let http_resp = self
             .http
             .post("https://open.tiktokapis.com/v2/oauth/token/")
             .form(&[
@@ -89,9 +134,23 @@ impl TiktokClient {
                 ("code_verifier", code_verifier),
             ])
             .send()
-            .await?
-            .json()
             .await?;
+        let (status, headers, body_text, resp) =
+            read_response_json_capped(http_resp, 2 * 1024 * 1024, "tiktok").await?;
+        if !status.is_success() {
+            let detail = if resp.is_object() {
+                extract_safe_json_error(&resp)
+            } else {
+                error_snippet(&body_text, 240)
+            };
+            return Err(KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok token exchange failed ({status}){}: {detail}",
+                    format_retry_after_suffix(&headers)
+                ),
+            });
+        }
 
         let access_token = resp["access_token"]
             .as_str()
@@ -117,13 +176,40 @@ impl TiktokClient {
     }
 
     pub async fn refresh_access_token(&self) -> Result<String> {
-        let refresh = SecretStore::get(SecretKey::TiktokRefreshToken).ok_or_else(|| {
-            KanalCastError::Auth {
-                platform: "tiktok".into(),
-                message: "Missing TIKTOK_REFRESH_TOKEN. Run `kanalcast auth tiktok` first.".into(),
+        #[derive(Clone)]
+        struct CachedTiktokToken {
+            token: String,
+            fingerprint: [u8; 32],
+            epoch: u64,
+            expires_at: std::time::Instant,
+        }
+        static SINGLE_FLIGHT: std::sync::OnceLock<tokio::sync::Mutex<Option<CachedTiktokToken>>> =
+            std::sync::OnceLock::new();
+        let lock = SINGLE_FLIGHT.get_or_init(|| tokio::sync::Mutex::new(None));
+        let mut cache_guard = lock.lock().await;
+
+        let refresh = SecretStore::get_async(SecretKey::TiktokRefreshToken)
+            .await
+            .ok_or_else(|| {
+                *cache_guard = None;
+                KanalCastError::Auth {
+                    platform: "tiktok".into(),
+                    message: "Missing TIKTOK_REFRESH_TOKEN. Run `kanalcast auth tiktok` first."
+                        .into(),
+                }
+            })?;
+        let current_fp = token_fingerprint(&self.client_key, &refresh);
+        let current_epoch = TIKTOK_TOKEN_EPOCH.load(Ordering::Acquire);
+        if let Some(ref cached) = *cache_guard {
+            if cached.epoch == current_epoch
+                && cached.fingerprint == current_fp
+                && std::time::Instant::now() < cached.expires_at
+            {
+                return Ok(cached.token.clone());
             }
-        })?;
-        let resp: serde_json::Value = self
+        }
+
+        let http_resp = self
             .http
             .post("https://open.tiktokapis.com/v2/oauth/token/")
             .form(&[
@@ -133,24 +219,61 @@ impl TiktokClient {
                 ("refresh_token", refresh.as_str()),
             ])
             .send()
-            .await?
-            .json()
             .await?;
+        let (status, headers, body_text, resp) =
+            read_response_json_capped(http_resp, 2 * 1024 * 1024, "tiktok").await?;
+        if !status.is_success() {
+            return Err(KanalCastError::Auth {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok refresh failed ({status}){}: {}",
+                    format_retry_after_suffix(&headers),
+                    if resp.is_object() {
+                        extract_safe_json_error(&resp)
+                    } else {
+                        error_snippet(&body_text, 240)
+                    }
+                ),
+            });
+        }
 
-        // Persist rotated refresh_token if TikTok issues a new one.
+        // Persist rotated refresh_token under the single-flight lock so concurrent tasks never
+        // overwrite or lose a freshly rotated token.
+        let mut effective_refresh = refresh.clone();
         if let Some(rotated) = resp["refresh_token"].as_str() {
             if !rotated.is_empty() && rotated != refresh {
-                let _ = SecretStore::set(SecretKey::TiktokRefreshToken, rotated);
+                effective_refresh = rotated.to_string();
+                if SecretStore::prefer_env_overrides() {
+                    tracing::warn!(
+                        "TikTok rotated its refresh_token while running in CI/env-override mode; update the TIKTOK_REFRESH_TOKEN secret if subsequent runs fail."
+                    );
+                } else {
+                    SecretStore::set_async(SecretKey::TiktokRefreshToken, rotated.to_string())
+                        .await?;
+                }
             }
         }
 
-        resp["access_token"]
+        let access = resp["access_token"]
             .as_str()
             .map(String::from)
             .ok_or_else(|| KanalCastError::Auth {
                 platform: "tiktok".into(),
                 message: format!("TikTok refresh failed: {}", extract_safe_json_error(&resp)),
-            })
+            })?;
+        let ttl_secs = resp["expires_in"]
+            .as_u64()
+            .unwrap_or(3600)
+            .saturating_sub(120)
+            .clamp(60, 82_800);
+        let stored_epoch = TIKTOK_TOKEN_EPOCH.load(Ordering::Acquire);
+        *cache_guard = Some(CachedTiktokToken {
+            token: access.clone(),
+            fingerprint: token_fingerprint(&self.client_key, &effective_refresh),
+            epoch: stored_epoch,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(ttl_secs),
+        });
+        Ok(access)
     }
 
     async fn init_upload_session(
@@ -203,16 +326,30 @@ impl TiktokClient {
             })
         };
 
-        let init: serde_json::Value = self
+        let init_http = self
             .http
             .post(endpoint)
             .bearer_auth(access_token)
             .header("Content-Type", "application/json; charset=UTF-8")
             .json(&body)
             .send()
-            .await?
-            .json()
             .await?;
+        let (init_status, init_headers, init_raw, init) =
+            read_response_json_capped(init_http, MAX_TIKTOK_JSON_BYTES, "tiktok").await?;
+        if !init_status.is_success() {
+            let detail = if init.is_object() {
+                extract_safe_json_error(&init)
+            } else {
+                error_snippet(&init_raw, 300)
+            };
+            return Err(KanalCastError::PlatformApi {
+                platform: "tiktok".into(),
+                message: format!(
+                    "TikTok init failed ({init_status}){}: {detail}",
+                    format_retry_after_suffix(&init_headers)
+                ),
+            });
+        }
 
         let publish_id = init["data"]["publish_id"]
             .as_str()
@@ -260,15 +397,15 @@ impl TiktokClient {
                 .json(&serde_json::json!({ "publish_id": publish_id }))
                 .send()
                 .await?;
-            let http_status = st_http.status();
-            let raw = st_http.text().await?;
-            let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            let (http_status, st_headers, raw, parsed) =
+                read_response_json_capped(st_http, MAX_TIKTOK_JSON_BYTES, "tiktok").await?;
             let api_err_code = parsed["error"]["code"].as_str().unwrap_or("ok");
             if !http_status.is_success() || (!api_err_code.is_empty() && api_err_code != "ok") {
                 return Err(KanalCastError::PlatformApi {
                     platform: "tiktok".into(),
                     message: format!(
-                        "TikTok publish status check failed ({http_status}): {}",
+                        "TikTok publish status check failed ({http_status}){}: {}",
+                        format_retry_after_suffix(&st_headers),
                         error_snippet(&raw, 300)
                     ),
                 });
@@ -345,7 +482,9 @@ impl TiktokClient {
             let res = req.send().await;
             match res {
                 Ok(r) if (r.status().is_server_error() || r.status().as_u16() == 429) && attempt < 3 => {
-                    tokio::time::sleep(Duration::from_secs(u64::from(attempt) * 2)).await;
+                    let wait_secs = parse_retry_after_secs(r.headers(), 60)
+                        .unwrap_or_else(|| u64::from(attempt) * 2);
+                    tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                     continue;
                 }
                 Ok(r) => break r,
@@ -358,11 +497,14 @@ impl TiktokClient {
         };
         if !put.status().is_success() && put.status().as_u16() != 206 {
             let st = put.status();
-            let txt = put.text().await.unwrap_or_default();
+            let retry_suffix = format_retry_after_suffix(put.headers());
+            let txt = read_response_text_capped(put, 512 * 1024, "tiktok")
+                .await
+                .unwrap_or_default();
             return Err(KanalCastError::PlatformApi {
                 platform: "tiktok".into(),
                 message: format!(
-                    "TikTok chunk {chunk_idx} upload failed ({st}): {}",
+                    "TikTok chunk {chunk_idx} upload failed ({st}){retry_suffix}: {}",
                     error_snippet(&txt, 300)
                 ),
             });
@@ -437,15 +579,15 @@ impl TiktokClient {
             .json(&serde_json::json!({ "max_count": max_count.clamp(1, 20) }))
             .send()
             .await?;
-        let status = http_resp.status();
-        let text = http_resp.text().await?;
-        let resp: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let (status, headers, text, resp) =
+            read_response_json_capped(http_resp, MAX_TIKTOK_JSON_BYTES, "tiktok").await?;
         let err_code = resp["error"]["code"].as_str().unwrap_or("ok");
         if !status.is_success() || (err_code != "ok" && !err_code.is_empty()) {
             return Err(KanalCastError::PlatformApi {
                 platform: "tiktok".into(),
                 message: format!(
-                    "TikTok video list failed ({status}): {}",
+                    "TikTok video list failed ({status}){}: {}",
+                    format_retry_after_suffix(&headers),
                     error_snippet(&text, 400)
                 ),
             });

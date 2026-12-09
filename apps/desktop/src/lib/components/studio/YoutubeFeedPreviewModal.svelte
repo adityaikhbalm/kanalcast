@@ -1,5 +1,6 @@
 <script lang="ts">
   import Icon from '../Icon.svelte';
+  import ModalDialog from '../ModalDialog.svelte';
   import { formatDuration } from '../../api';
   import { i18n } from '../../i18n/index.svelte';
 
@@ -20,24 +21,33 @@
   let durText = $derived(formatDuration(durationSec || 612));
 </script>
 
-{#if open}
-  <div class="yt-modal-backdrop" role="dialog" aria-modal="true" aria-label={i18n.t.studio.ytFeedModalTitle}>
-    <div class="yt-modal-card panel">
-      <div class="yt-modal-head">
-        <div>
-          <h3 class="section-title">{i18n.t.studio.ytFeedModalTitle}</h3>
-          <p class="yt-modal-sub">{i18n.t.studio.ytFeedTruncateNote}</p>
-        </div>
-        <button type="button" class="btn btn-sm btn-ghost" onclick={onClose} aria-label="Close">
-          <Icon name="close" size={15} />
-        </button>
-      </div>
+<ModalDialog
+  {open}
+  ariaLabel={i18n.t.studio.ytFeedModalTitle}
+  maxWidth="820px"
+  {onClose}
+>
+  <div class="yt-modal-head">
+    <div>
+      <h3 class="section-title">{i18n.t.studio.ytFeedModalTitle}</h3>
+      <p class="yt-modal-sub">{i18n.t.studio.ytFeedTruncateNote}</p>
+    </div>
+    <button
+      type="button"
+      class="btn btn-sm btn-ghost"
+      onclick={onClose}
+      aria-label={i18n.t.chrome.closeBtn}
+    >
+      <Icon name="close" size={15} />
+    </button>
+  </div>
 
-      <div class="yt-controls">
-        <div class="seg-group" role="group">
+  <div class="yt-controls">
+    <div class="seg-group" role="group" aria-label={i18n.t.studio.ytFeedLayoutAria}>
           <button
             type="button"
             class="seg-btn {layoutMode === 'mobile' ? 'active' : ''}"
+            aria-pressed={layoutMode === 'mobile'}
             onclick={() => (layoutMode = 'mobile')}
           >
             {i18n.t.studio.ytFeedMobileBtn}
@@ -45,16 +55,18 @@
           <button
             type="button"
             class="seg-btn {layoutMode === 'desktop' ? 'active' : ''}"
+            aria-pressed={layoutMode === 'desktop'}
             onclick={() => (layoutMode = 'desktop')}
           >
             {i18n.t.studio.ytFeedDesktopBtn}
           </button>
         </div>
 
-        <div class="seg-group" role="group">
+        <div class="seg-group" role="group" aria-label={i18n.t.studio.ytFeedThemeAria}>
           <button
             type="button"
             class="seg-btn {feedTheme === 'dark' ? 'active' : ''}"
+            aria-pressed={feedTheme === 'dark'}
             onclick={() => (feedTheme = 'dark')}
           >
             {i18n.t.studio.ytFeedDarkBtn}
@@ -62,6 +74,7 @@
           <button
             type="button"
             class="seg-btn {feedTheme === 'light' ? 'active' : ''}"
+            aria-pressed={feedTheme === 'light'}
             onclick={() => (feedTheme = 'light')}
           >
             {i18n.t.studio.ytFeedLightBtn}
@@ -74,11 +87,11 @@
           <div class="yt-mobile-shell">
             <div class="yt-thumb-box">
               {#if thumbUrl}
-                <img src={thumbUrl} alt="Thumbnail preview" class="yt-thumb-img" />
+                <img src={thumbUrl} alt={i18n.t.studio.thumbPreviewAlt} class="yt-thumb-img" />
               {:else}
                 <div class="yt-thumb-empty">
                   <Icon name="film" size={26} />
-                  <span>16:9 Thumbnail</span>
+                  <span>{i18n.t.studio.thumb16x9Label}</span>
                 </div>
               {/if}
               <span class="yt-dur mono">{durText}</span>
@@ -98,7 +111,7 @@
             <div class="yt-desktop-card active-card">
               <div class="yt-thumb-box rounded">
                 {#if thumbUrl}
-                  <img src={thumbUrl} alt="Thumbnail preview" class="yt-thumb-img" />
+                  <img src={thumbUrl} alt={i18n.t.studio.thumbPreviewAlt} class="yt-thumb-img" />
                 {:else}
                   <div class="yt-thumb-empty">
                     <Icon name="film" size={24} />
@@ -134,31 +147,9 @@
           </div>
         {/if}
       </div>
-    </div>
-  </div>
-{/if}
+</ModalDialog>
 
 <style>
-  .yt-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 90;
-    background: rgba(6, 9, 14, 0.72);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-  }
-
-  .yt-modal-card {
-    width: min(820px, 100%);
-    max-height: 90vh;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
-  }
-
   .yt-modal-head {
     display: flex;
     align-items: flex-start;

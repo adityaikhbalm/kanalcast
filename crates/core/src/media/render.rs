@@ -224,7 +224,15 @@ impl MediaEngine {
         let mut word_level_synced = false;
 
         let raw_srt_opt = if preset.burn_subtitles {
-            subtitle_srt_path.and_then(|p| std::fs::read_to_string(p).ok())
+            subtitle_srt_path.and_then(|p| {
+                const MAX_SRT_BYTES: u64 = 16 * 1024 * 1024;
+                crate::path_safety::reject_unsafe_local_path(p, "subtitle SRT", true).ok()?;
+                let meta = std::fs::metadata(p).ok()?;
+                if !meta.is_file() || meta.len() > MAX_SRT_BYTES {
+                    return None;
+                }
+                std::fs::read_to_string(p).ok()
+            })
         } else {
             None
         };
@@ -330,7 +338,10 @@ impl MediaEngine {
                 } else {
                     clean
                 };
-                Some(kfs)
+                Some(crate::tracker::downsample_keyframes(
+                    &kfs,
+                    crate::tracker::MAX_DYNAMIC_CROP_KEYFRAMES,
+                ))
             } else if is_montage {
                 on_progress(RenderProgressEvent {
                     clip_label: clip_label.clone(),
@@ -388,7 +399,10 @@ impl MediaEngine {
                 if combined_kfs.is_empty() {
                     None
                 } else {
-                    Some(combined_kfs)
+                    Some(crate::tracker::downsample_keyframes(
+                        &combined_kfs,
+                        crate::tracker::MAX_DYNAMIC_CROP_KEYFRAMES,
+                    ))
                 }
             } else {
                 on_progress(RenderProgressEvent {

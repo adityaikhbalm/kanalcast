@@ -1,7 +1,9 @@
 <script lang="ts">
   import Icon from '../Icon.svelte';
+  import VisionPackCard from '../VisionPackCard.svelte';
   import { formatDuration } from '../../api';
   import { i18n } from '../../i18n/index.svelte';
+  import { requiredVisionModelsFor } from '../../studioWorkspace';
   import type {
     AppConfig,
     FaceTrackKeyframe,
@@ -25,14 +27,11 @@
     visionStatus: VisionStatus | null;
     visionSubjectMode: string;
     visionModelTier: string;
-    activeVisionReady: boolean;
-    activeVisionMissingMb: number;
     downloadingVision: boolean;
     visionProgress: VisionDownloadProgress | null;
-    manageVisionModels: boolean;
-    confirmDeleteVisionModel: string | null;
-    deletingVisionModel: string | null;
-    onCropChange: (mode: VerticalCropMode, offset: number) => void;
+    onCropChange: (mode: VerticalCropMode, offset: number, recordHistory?: boolean) => void;
+    onPanStart?: () => void;
+    onRangeChange: (start: number, end: number) => void;
     onScheduleRetrackPreview: () => void;
     onToggleAutoTrack: (enabled: boolean) => void;
     onResetManualFocus: () => void;
@@ -46,24 +45,21 @@
     project,
     clipCropMode,
     clipPanX,
-    clipStart = $bindable(),
-    clipEnd = $bindable(),
+    clipStart,
+    clipEnd,
     autoTrackFace,
-    trackKeyframes = $bindable(),
+    trackKeyframes,
     trackEngineUsed,
     trackingBusy,
-    manualFocusCount = $bindable(),
+    manualFocusCount,
     visionStatus,
     visionSubjectMode,
     visionModelTier,
-    activeVisionReady,
-    activeVisionMissingMb,
     downloadingVision,
     visionProgress,
-    manageVisionModels = $bindable(),
-    confirmDeleteVisionModel,
-    deletingVisionModel,
     onCropChange,
+    onPanStart,
+    onRangeChange,
     onScheduleRetrackPreview,
     onToggleAutoTrack,
     onResetManualFocus,
@@ -72,6 +68,14 @@
     onDownloadVisionPack,
     onDeleteVisionModel,
   }: Props = $props();
+
+  let activeVisionReady = $derived.by(() => {
+    const models = visionStatus?.models ?? [];
+    if (models.length === 0) return false;
+    return requiredVisionModelsFor(visionSubjectMode, visionModelTier).every(
+      (id) => models.find((m) => m.id === id)?.installed,
+    );
+  });
 </script>
 
 <div class="framing-tab-stack">
@@ -110,7 +114,9 @@
           step="0.05"
           disabled={clipCropMode !== 'crop' || autoTrackFace}
           value={clipPanX}
-          oninput={(e) => onCropChange(clipCropMode, parseFloat(e.currentTarget.value))}
+          onpointerdown={() => onPanStart?.()}
+          onkeydown={() => onPanStart?.()}
+          oninput={(e) => onCropChange(clipCropMode, parseFloat(e.currentTarget.value), false)}
         />
       </div>
     </div>
@@ -130,12 +136,14 @@
           value={clipStart}
           onchange={(e) => {
             const val = parseFloat(e.currentTarget.value);
+            const maxDur = Math.max(1, project?.probe?.duration_sec ?? 60);
             if (Number.isFinite(val) && val >= 0) {
-              clipStart = val;
-              if (clipEnd <= val + 1) clipEnd = val + 5;
-              trackKeyframes = [];
-              manualFocusCount = 0;
-              onScheduleRetrackPreview();
+              const clampedStart = Math.min(val, Math.max(0, maxDur - 1));
+              const nextEnd =
+                clipEnd <= clampedStart + 1
+                  ? Math.min(maxDur, clampedStart + 5)
+                  : Math.min(maxDur, clipEnd);
+              onRangeChange(clampedStart, nextEnd);
             }
           }}
         />
@@ -154,11 +162,9 @@
           value={clipEnd}
           onchange={(e) => {
             const val = parseFloat(e.currentTarget.value);
-            if (Number.isFinite(val) && val > clipStart + 1) {
-              clipEnd = val;
-              trackKeyframes = [];
-              manualFocusCount = 0;
-              onScheduleRetrackPreview();
+            const maxDur = Math.max(1, project?.probe?.duration_sec ?? 60);
+            if (Number.isFinite(val) && val > clipStart + 0.5) {
+              onRangeChange(clipStart, Math.min(maxDur, val));
             }
           }}
         />
@@ -219,105 +225,25 @@
       </div>
     </div>
 
-    <div class="vision-select-grid">
-      <div>
-        <label class="field-label" for="studio-vision-subject">
-          {i18n.t.studio.visionSubjectLabel}
-        </label>
-        <select
-          id="studio-vision-subject"
-          class="select"
-          value={visionSubjectMode}
-          onchange={(e) => {
-            onPersistVisionPatch({ vision_subject_mode: e.currentTarget.value });
-            onScheduleRetrackPreview();
-          }}
-        >
-          <option value="auto">{i18n.t.studio.visionSubjectAuto}</option>
-          <option value="human_animal">{i18n.t.studio.visionSubjectHumanAnimal}</option>
-          <option value="anime_character">{i18n.t.studio.visionSubjectAnime}</option>
-        </select>
-      </div>
-      <div>
-        <label class="field-label" for="studio-vision-tier">
-          {i18n.t.studio.visionTierLabel}
-        </label>
-        <select
-          id="studio-vision-tier"
-          class="select"
-          value={visionModelTier}
-          onchange={(e) => {
-            onPersistVisionPatch({ vision_model_tier: e.currentTarget.value });
-            onScheduleRetrackPreview();
-          }}
-        >
-          <option value="light">{i18n.t.studio.visionTierLight}</option>
-          <option value="medium">{i18n.t.studio.visionTierMedium}</option>
-          <option value="heavy">{i18n.t.studio.visionTierHeavy}</option>
-        </select>
-      </div>
-    </div>
-
-    {#if downloadingVision && visionProgress}
-      <div class="dl-progress-box" role="status" aria-live="polite">
-        <div class="label-row">
-          <span class="mono dl-stage">
-            {i18n.t.studio.visionDownloadingBtn} ({visionProgress.model_id})
-          </span>
-          <span class="mono dl-stage">
-            {visionProgress.percent}%
-            {#if visionProgress.total_mb > 0}
-              ({visionProgress.downloaded_mb.toFixed(1)}/{visionProgress.total_mb.toFixed(0)} MB)
-            {/if}
-          </span>
-        </div>
-        <div class="dl-track">
-          <div class="dl-fill" style={`width: ${visionProgress.percent}%;`}></div>
-        </div>
-      </div>
-    {:else}
-      <div class="vision-pack-actions">
-        {#if !activeVisionReady}
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            disabled={downloadingVision}
-            onclick={() => void onDownloadVisionPack()}
-          >
-            {i18n.t.studio.visionDownloadPackBtn} (~{Math.max(1, Math.round(activeVisionMissingMb))} MB)
-          </button>
-        {/if}
-        {#if (visionStatus?.models ?? []).some((m) => m.installed)}
-          <button
-            type="button"
-            class="btn btn-sm btn-ghost"
-            onclick={() => (manageVisionModels = !manageVisionModels)}
-          >
-            {i18n.t.studio.visionManageModelsToggle}
-          </button>
-        {/if}
-      </div>
-    {/if}
-
-    {#if manageVisionModels && (visionStatus?.models ?? []).some((m) => m.installed)}
-      <div class="installed-models">
-        {#each (visionStatus?.models ?? []).filter((m) => m.installed) as vm}
-          <div class="installed-row">
-            <span class="mono">{vm.id} (~{vm.size_mb} MB)</span>
-            <button
-              type="button"
-              class="btn btn-sm {confirmDeleteVisionModel === vm.id ? 'btn-danger' : 'btn-ghost'}"
-              disabled={deletingVisionModel === vm.id}
-              onclick={() => void onDeleteVisionModel(vm.id)}
-            >
-              {confirmDeleteVisionModel === vm.id
-                ? i18n.t.studio.visionConfirmDeleteBtn
-                : i18n.t.studio.visionDeleteModelBtn}
-            </button>
-          </div>
-        {/each}
-      </div>
-    {/if}
+    <VisionPackCard
+      subjectMode={visionSubjectMode}
+      modelTier={visionModelTier}
+      {visionStatus}
+      downloading={downloadingVision}
+      progress={visionProgress}
+      compact={true}
+      idPrefix="studio-vision"
+      onSubjectChange={(v) => {
+        onPersistVisionPatch({ vision_subject_mode: v });
+        onScheduleRetrackPreview();
+      }}
+      onTierChange={(v) => {
+        onPersistVisionPatch({ vision_model_tier: v });
+        onScheduleRetrackPreview();
+      }}
+      onDownloadPack={onDownloadVisionPack}
+      onDeleteModel={onDeleteVisionModel}
+    />
 
     <div class="auto-track-guide">{i18n.t.studio.autoTrackStepGuide}</div>
   </div>
@@ -428,40 +354,6 @@
     gap: 8px;
   }
 
-  .vision-select-grid {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-
-  .dl-stage {
-    font-size: 11.5px;
-    color: var(--text-secondary);
-  }
-
-  .vision-pack-actions {
-    display: flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .installed-models {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    padding-top: 6px;
-    border-top: 1px dashed var(--border);
-  }
-
-  .installed-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    font-size: 12px;
-  }
-
   .auto-track-guide {
     font-size: 11.5px;
     color: var(--text-secondary);
@@ -471,8 +363,7 @@
   }
 
   @media (max-width: 640px) {
-    .framing-grid,
-    .vision-select-grid {
+    .framing-grid {
       grid-template-columns: 1fr;
     }
   }

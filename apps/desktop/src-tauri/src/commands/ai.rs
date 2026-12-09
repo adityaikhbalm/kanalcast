@@ -1,19 +1,31 @@
 use super::studio::scan_project_audio_envelope;
 use crate::security::{map_err, validate_allowed_extension, validate_local_ipc_path};
-use kanalcast_core::config::{AppConfig, SecretStore};
+use kanalcast_core::config::{atomic_write_file, AppConfig, SecretStore};
 use kanalcast_core::media::MediaEngine;
 use kanalcast_core::models::{
     ChapterMarker, ClipPreset, ExcludedMontageHint, ExcludedRange, FaceTrackResult, MontagePlan,
-    ProjectImport, SeoPackage, TitleScore, TranscriptResult, WordTimestamp,
+    ProjectImport, SeoPackage, TitleScore, WordTimestamp,
 };
+use kanalcast_core::process_guard::BackgroundConcurrency;
 use kanalcast_core::seo::{
     detect_ai_highlight_montages_with_exclusions, detect_ai_viral_clips_with_exclusions,
     detect_chapters_from_srt, enhance_seo_with_llm, fetch_available_models, generate_seo_package,
-    resolve_openai_models_url, score_title, test_llm_connection, transcribe_video_to_srt,
+    resolve_openai_models_url, score_title_localized, test_llm_connection, transcribe_video_to_srt,
 };
 use kanalcast_core::tracker::TrackOptions;
 use kanalcast_core::whisper::{load_words_sidecar, save_words_sidecar, transcribe_video_detailed};
+use serde::Serialize;
 use std::path::PathBuf;
+
+const MAX_SRT_IPC_BYTES: usize = 5 * 1024 * 1024;
+const MAX_EXCLUDED_ITEMS: usize = 200;
+
+#[derive(Debug, Serialize)]
+pub struct TranscriptSummary {
+    pub srt: String,
+    pub word_count: usize,
+    pub engine: String,
+}
 
 #[tauri::command]
 pub async fn test_llm_cmd() -> Result<String, String> {
@@ -110,6 +122,7 @@ pub async fn transcribe_video_srt_cmd(video_path: String) -> Result<String, Stri
     })
     .await
     .map_err(map_err)??;
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     transcribe_video_to_srt(&vp, &cfg).await.map_err(map_err)
 }
 
@@ -117,7 +130,7 @@ pub async fn transcribe_video_srt_cmd(video_path: String) -> Result<String, Stri
 pub async fn transcribe_video_detailed_cmd(
     video_path: String,
     save_srt_path: Option<String>,
-) -> Result<TranscriptResult, String> {
+) -> Result<TranscriptSummary, String> {
     let vp = PathBuf::from(video_path.trim());
     let vp_check = vp.clone();
     let save_p_raw = save_srt_path.map(|s| PathBuf::from(s.trim()));
@@ -132,16 +145,17 @@ pub async fn transcribe_video_detailed_cmd(
     })
     .await
     .map_err(map_err)??;
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let result = transcribe_video_detailed(&vp, &cfg).await.map_err(map_err)?;
+    let word_count = result.words.len();
 
     if let Some(sp) = save_p {
         let srt_copy = result.srt.clone();
-        let words_copy = result.words.clone();
+        let words_copy = result.words;
         tokio::task::spawn_blocking(move || {
-            if let Some(parent) = sp.parent() {
-                std::fs::create_dir_all(parent).map_err(map_err)?;
-            }
-            std::fs::write(&sp, &srt_copy).map_err(map_err)?;
+            validate_local_ipc_path(&sp, "subtitle output", true)?;
+            validate_allowed_extension(&sp, &["srt", "vtt"], "subtitle")?;
+            atomic_write_file(&sp, srt_copy.as_bytes(), false).map_err(map_err)?;
             let _ = save_words_sidecar(&sp, &words_copy);
             Ok::<(), String>(())
         })
@@ -149,7 +163,11 @@ pub async fn transcribe_video_detailed_cmd(
         .map_err(map_err)??;
     }
 
-    Ok(result)
+    Ok(TranscriptSummary {
+        srt: result.srt,
+        word_count,
+        engine: result.engine,
+    })
 }
 
 #[tauri::command]
@@ -157,6 +175,9 @@ pub async fn detect_chapters_cmd(
     project: ProjectImport,
     srt_content: String,
 ) -> Result<Vec<ChapterMarker>, String> {
+    if srt_content.len() > MAX_SRT_IPC_BYTES {
+        return Err("SRT subtitle content exceeds 5 MB limit.".into());
+    }
     let cfg = tokio::task::spawn_blocking(AppConfig::load)
         .await
         .map_err(map_err)?
@@ -191,8 +212,8 @@ pub async fn enhance_seo_ai_cmd(
 }
 
 #[tauri::command]
-pub fn lint_title_cmd(title: String) -> TitleScore {
-    score_title(&title)
+pub fn lint_title_cmd(title: String, language: Option<String>) -> TitleScore {
+    score_title_localized(&title, language.as_deref().unwrap_or("id"))
 }
 
 async fn load_words_for_project_srt(
@@ -233,6 +254,15 @@ pub async fn detect_ai_viral_clips_cmd(
     srt_path: Option<String>,
     excluded_ranges: Option<Vec<ExcludedRange>>,
 ) -> Result<Vec<ClipPreset>, String> {
+    if srt_content.len() > MAX_SRT_IPC_BYTES {
+        return Err("SRT subtitle content exceeds 5 MB limit.".into());
+    }
+    if excluded_ranges
+        .as_ref()
+        .is_some_and(|v| v.len() > MAX_EXCLUDED_ITEMS)
+    {
+        return Err("Excluded ranges exceed safety limit (200).".into());
+    }
     let cfg = tokio::task::spawn_blocking(AppConfig::load)
         .await
         .map_err(map_err)?
@@ -259,6 +289,15 @@ pub async fn detect_ai_montages_cmd(
     srt_path: Option<String>,
     excluded_montages: Option<Vec<ExcludedMontageHint>>,
 ) -> Result<Vec<MontagePlan>, String> {
+    if srt_content.len() > MAX_SRT_IPC_BYTES {
+        return Err("SRT subtitle content exceeds 5 MB limit.".into());
+    }
+    if excluded_montages
+        .as_ref()
+        .is_some_and(|v| v.len() > MAX_EXCLUDED_ITEMS)
+    {
+        return Err("Excluded montages exceed safety limit (200).".into());
+    }
     let cfg = tokio::task::spawn_blocking(AppConfig::load)
         .await
         .map_err(map_err)?
@@ -286,6 +325,7 @@ pub async fn analyze_face_track_cmd(
     subject_mode: Option<String>,
     model_tier: Option<String>,
 ) -> Result<FaceTrackResult, String> {
+    let _permit = BackgroundConcurrency::global().acquire_heavy_media().await;
     let vp = PathBuf::from(video_path.trim());
     tokio::task::spawn_blocking(move || {
         validate_local_ipc_path(&vp, "video", true)?;

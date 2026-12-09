@@ -1,7 +1,11 @@
 {
   "name": "kanalcast-workspace",
   "private": true,
-  "version": "0.4.0",
+  "version": "0.4.1",
+  "engines": {
+    "node": ">=22.18.0",
+    "pnpm": ">=10"
+  },
   "scripts": {
     "dev:ui": "pnpm --filter @kanalcast/desktop dev",
     "build:ui": "pnpm --filter @kanalcast/desktop build",

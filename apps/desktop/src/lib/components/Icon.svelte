@@ -33,7 +33,9 @@
     | 'save'
     | 'info'
     | 'edit'
-    | 'plus';
+    | 'plus'
+    | 'chevron-up'
+    | 'chevron-down';
 
   interface Props {
     name: IconName;
@@ -158,6 +160,10 @@
     <path d="M11.5 5.5L14.5 8.5" />
   {:else if name === 'plus'}
     <path d="M10 3.5V16.5M3.5 10H16.5" />
+  {:else if name === 'chevron-up'}
+    <path d="M5 12.5L10 7.5L15 12.5" />
+  {:else if name === 'chevron-down'}
+    <path d="M5 7.5L10 12.5L15 7.5" />
   {/if}
 </svg>
 

@@ -453,16 +453,22 @@ pub fn build_full_filter_graph_with_montage(
     // 2. Vertical 9:16 Reframing -> `[vbase]`
     let offset = preset.crop_x_offset.clamp(-1.0, 1.0);
     if let Some(kfs) = tracked_keyframes.filter(|k| !k.is_empty()) {
-        let target_crop_w = ((src_h as f64) * 9.0 / 16.0).round().max(16.0) as u32;
-        let crop_w = target_crop_w.min(src_w);
-        let x_expr = build_dynamic_crop_x_expr(kfs, src_w, crop_w);
-        parts.push(format!(
-            "{v_in}crop={crop_w}:{src_h}:'{x_expr}':0,scale=1080:1920:flags=lanczos,setsar=1[vbase]"
-        ));
+        if u64::from(src_w) * 16 < u64::from(src_h) * 9 {
+            parts.push(format!(
+                "{v_in}scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1[vbase]"
+            ));
+        } else {
+            let target_crop_w = ((src_h as f64) * 9.0 / 16.0).round().max(16.0) as u32;
+            let crop_w = target_crop_w.min(src_w);
+            let x_expr = build_dynamic_crop_x_expr(kfs, src_w, crop_w);
+            parts.push(format!(
+                "{v_in}crop={crop_w}:{src_h}:'{x_expr}':0,scale=1080:1920:flags=lanczos,setsar=1[vbase]"
+            ));
+        }
     } else {
         match preset.crop_mode {
             VerticalCropMode::Crop => {
-                if src_w * 16 < src_h * 9 {
+                if u64::from(src_w) * 16 < u64::from(src_h) * 9 {
                     parts.push(format!(
                         "{v_in}scale=1080:1920:force_original_aspect_ratio=increase:flags=lanczos,crop=1080:1920,setsar=1[vbase]"
                     ));
@@ -483,7 +489,7 @@ pub fn build_full_filter_graph_with_montage(
             VerticalCropMode::PadBlur => {
                 parts.push(format!(
                     "{v_in}split=2[bg][fg];\
-                     [bg]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=28:2,eq=brightness=-0.18:saturation=0.85[bg2];\
+                     [bg]scale=270:480:force_original_aspect_ratio=increase,crop=270:480,boxblur=7:2,eq=brightness=-0.18:saturation=0.85,scale=1080:1920:flags=fast_bilinear[bg2];\
                      [fg]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg2];\
                      [bg2][fg2]overlay=(W-w)/2:(H-h)/2,setsar=1[vbase]"
                 ));
@@ -563,10 +569,10 @@ pub fn build_full_filter_graph_with_montage(
     if let Some((sub_path, is_ass)) = subtitle {
         let escaped = escape_ffmpeg_subtitle_path(sub_path);
         if is_ass {
-            parts.push(format!("{cur_v}ass='{escaped}'[vout]"));
+            parts.push(format!("{cur_v}ass=filename='{escaped}'[vout]"));
         } else {
             parts.push(format!(
-                "{cur_v}subtitles='{escaped}':force_style='FontName=Segoe UI,FontSize=16,Bold=1,PrimaryColour=&H00F8F5F3,OutlineColour=&H00120E0C,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginL=80,MarginR=135,MarginV=420'[vout]"
+                "{cur_v}subtitles=filename='{escaped}':force_style='FontName=Segoe UI,FontSize=16,Bold=1,PrimaryColour=&H00F8F5F3,OutlineColour=&H00120E0C,BorderStyle=1,Outline=2,Shadow=0,Alignment=2,MarginL=80,MarginR=135,MarginV=420'[vout]"
             ));
         }
     } else {
@@ -624,6 +630,7 @@ fn escape_ffmpeg_subtitle_path(path: &Path) -> String {
             ']' => out.push_str("\\]"),
             ',' => out.push_str("\\,"),
             ';' => out.push_str("\\;"),
+            '=' => out.push_str("\\="),
             _ => out.push(ch),
         }
     }

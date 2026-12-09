@@ -534,7 +534,8 @@ pub fn analyze_rgb_frames(
     h: usize,
     fps: f64,
 ) -> FaceTrackResult {
-    if frames.is_empty() || w < 8 || h < 8 {
+    let required_rgb = w.saturating_mul(h).saturating_mul(3);
+    if frames.is_empty() || w < 8 || h < 8 || required_rgb == 0 {
         return FaceTrackResult {
             keyframes: vec![FaceTrackKeyframe {
                 time_sec: 0.0,
@@ -558,7 +559,14 @@ pub fn analyze_rgb_frames(
     let half_win = win_w / 2;
 
     for (idx, frame) in frames.iter().enumerate() {
-        let prev = if idx > 0 { Some(frames[idx - 1]) } else { None };
+        if frame.len() < required_rgb {
+            continue;
+        }
+        let prev = if idx > 0 && frames[idx - 1].len() >= required_rgb {
+            Some(frames[idx - 1])
+        } else {
+            None
+        };
         let time_sec = (idx as f64) / fps.max(0.5);
         let (kf, has_face, is_cut) =
             analyze_heuristic_frame(frame, prev, w, h, time_sec, win_w, half_win);
@@ -590,6 +598,20 @@ fn analyze_heuristic_frame(
     win_w: usize,
     half_win: usize,
 ) -> (FaceTrackKeyframe, bool, bool) {
+    let required_rgb = w.saturating_mul(h).saturating_mul(3);
+    if w < 8 || h < 8 || frame.len() < required_rgb {
+        return (
+            FaceTrackKeyframe {
+                time_sec,
+                center_x_norm: 0.5,
+                confidence: 0.0,
+                scene_cut: false,
+            },
+            false,
+            false,
+        );
+    }
+    let prev = prev.filter(|p| p.len() >= required_rgb);
     // Quick strided pre-pass for scene lighting, global frame motion floor, and outer-border background colors.
         let mut pre_r = 0.0_f64;
         let mut pre_b = 0.0_f64;
@@ -660,9 +682,11 @@ fn analyze_heuristic_frame(
         // Inspect rows from 4% to 88% height (avoids letterbox bars & lower thirds).
         let y_start = (h * 4) / 100;
         let y_end = ((h * 88) / 100).max(y_start + 1);
-        let band_h = (y_end - y_start).max(1) as f64;
+        let step = if w > 320 { 2usize } else { 1usize };
+        let sampled_rows = (y_end - y_start).div_ceil(step).max(1) as f64;
+        let sampled_cols = w.saturating_sub(2).div_ceil(step).max(1) as f64;
 
-        for y in y_start..y_end {
+        for y in (y_start..y_end).step_by(step) {
             // Faces & characters typically occupy the upper-middle 8%..68% vertical band.
             let y_norm = y as f64 / h as f64;
             let face_y_weight = if (0.08..=0.68).contains(&y_norm) {
@@ -672,7 +696,7 @@ fn analyze_heuristic_frame(
             };
             let row_off = y * w * 3;
 
-            for x in 1..(w - 1) {
+            for x in (1..(w - 1)).step_by(step) {
                 let p = row_off + x * 3;
                 let r = frame[p] as f64;
                 let g = frame[p + 1] as f64;
@@ -744,12 +768,12 @@ fn analyze_heuristic_frame(
 
         // Down-weight full-height warm walls/curtains spanning >72% vertically.
         for x in 0..w {
-            if (col_skin_rows[x] as f64) > band_h * 0.72 {
+            if (col_skin_rows[x] as f64) > sampled_rows * 0.72 {
                 col_skin[x] *= 0.25;
             }
         }
 
-        let sampled_pixels = ((y_end - y_start) * (w.saturating_sub(2))).max(1) as f64;
+        let sampled_pixels = (sampled_rows * sampled_cols).max(1.0);
         let mean_diff = total_diff / sampled_pixels;
         let scene_cut = prev.is_some() && mean_diff > 28.0;
 
@@ -959,8 +983,71 @@ fn smooth_and_simplify_trajectory(raw: &[FaceTrackKeyframe]) -> Vec<FaceTrackKey
     out
 }
 
+/// Maximum number of dynamic crop keyframes permitted in a single FFmpeg expression.
+pub const MAX_DYNAMIC_CROP_KEYFRAMES: usize = 96;
+
+/// Downsamples a sorted keyframe slice to at most `max_count` entries while preserving
+/// first/last points and prioritizing scene-cut transitions.
+pub fn downsample_keyframes(
+    keyframes: &[FaceTrackKeyframe],
+    max_count: usize,
+) -> Vec<FaceTrackKeyframe> {
+    if keyframes.len() <= max_count || max_count < 2 {
+        return keyframes.to_vec();
+    }
+    let last_idx = keyframes.len() - 1;
+    let mut keep = vec![false; keyframes.len()];
+    keep[0] = true;
+    keep[last_idx] = true;
+    let mut kept_count = 2usize;
+
+    // Prioritize scene-cut boundaries first (up to half the budget).
+    let cut_budget = (max_count / 2).max(2);
+    let cut_indices: Vec<usize> = keyframes
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(last_idx.saturating_sub(1))
+        .filter(|(_, kf)| kf.scene_cut)
+        .map(|(i, _)| i)
+        .collect();
+    if !cut_indices.is_empty() {
+        let take_cuts = cut_indices.len().min(cut_budget.min(max_count.saturating_sub(kept_count)));
+        for j in 0..take_cuts {
+            let pick = cut_indices[(j * cut_indices.len()) / take_cuts];
+            if !keep[pick] {
+                keep[pick] = true;
+                kept_count += 1;
+            }
+        }
+    }
+
+    // Fill remaining budget uniformly across the timeline.
+    if kept_count < max_count {
+        let slots = max_count - 1;
+        for step in 1..slots {
+            if kept_count >= max_count {
+                break;
+            }
+            let idx = ((step * last_idx) / slots).clamp(1, last_idx - 1);
+            if !keep[idx] {
+                keep[idx] = true;
+                kept_count += 1;
+            }
+        }
+    }
+
+    keyframes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| keep[*i])
+        .map(|(_, kf)| kf.clone())
+        .collect()
+}
+
 /// Converts a normalized center-X trajectory into an FFmpeg `crop` `x` expression evaluated
-/// per frame (`t` = seconds from clip start).
+/// per frame (`t` = seconds from clip start) using a balanced binary `if()` tree (`O(log2 N)` depth)
+/// so FFmpeg's expression evaluator never hits its recursion depth limit.
 pub fn build_dynamic_crop_x_expr(
     keyframes: &[FaceTrackKeyframe],
     src_w: u32,
@@ -979,11 +1066,11 @@ pub fn build_dynamic_crop_x_expr(
         return format!("{:.0}", to_px(keyframes[0].center_x_norm));
     }
 
-    // Build nested right-folded `if(lt(t,t1), seg0, if(lt(t,t2), seg1, ... last_x))`.
-    let last_px = to_px(keyframes.last().unwrap().center_x_norm);
-    let mut expr = format!("{last_px:.0}");
+    let capped = downsample_keyframes(keyframes, MAX_DYNAMIC_CROP_KEYFRAMES);
+    let mut seg_exprs: Vec<String> = Vec::with_capacity(capped.len());
+    let mut thresholds: Vec<f64> = Vec::with_capacity(capped.len().saturating_sub(1));
 
-    for pair in keyframes.windows(2).rev() {
+    for pair in capped.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
         let x0 = to_px(a.center_x_norm);
@@ -991,7 +1078,6 @@ pub fn build_dynamic_crop_x_expr(
         let dt = (b.time_sec - a.time_sec).max(0.01);
 
         let seg = if b.scene_cut || (x1 - x0).abs() < 1.0 {
-            // Hold steady before a cut or stationary segment.
             format!("{x0:.0}")
         } else {
             let slope = (x1 - x0) / dt;
@@ -1001,10 +1087,23 @@ pub fn build_dynamic_crop_x_expr(
                 format!("{x0:.0}{slope:.2}*(t-{:.2})", a.time_sec)
             }
         };
+        seg_exprs.push(seg);
+        thresholds.push(b.time_sec);
+    }
+    let last_px = to_px(capped.last().expect("non-empty keyframes").center_x_norm);
+    seg_exprs.push(format!("{last_px:.0}"));
 
-        expr = format!("if(lt(t\\,{:.2})\\,{seg}\\,{expr})", b.time_sec);
+    fn build_balanced(segs: &[String], thresholds: &[f64], lo: usize, hi: usize) -> String {
+        if lo == hi {
+            return segs[lo].clone();
+        }
+        let mid = lo + (hi - lo) / 2;
+        let left = build_balanced(segs, thresholds, lo, mid);
+        let right = build_balanced(segs, thresholds, mid + 1, hi);
+        format!("if(lt(t\\,{:.2})\\,{left}\\,{right})", thresholds[mid])
     }
 
+    let expr = build_balanced(&seg_exprs, &thresholds, 0, seg_exprs.len() - 1);
     format!("clip({expr}\\,0\\,{max_x:.0})")
 }
 
@@ -1100,6 +1199,37 @@ mod tests {
         assert!(expr.starts_with("clip("));
         assert!(expr.contains("if(lt(t\\,4.00)"));
         assert!(expr.ends_with("\\,0\\,1312)"));
+    }
+
+    #[test]
+    fn dynamic_crop_balanced_tree_caps_keyframes_and_nesting_depth() {
+        let kfs: Vec<FaceTrackKeyframe> = (0..200)
+            .map(|i| FaceTrackKeyframe {
+                time_sec: i as f64 * 0.5,
+                center_x_norm: 0.2 + ((i % 10) as f32) * 0.06,
+                confidence: 0.9,
+                scene_cut: i % 25 == 0,
+            })
+            .collect();
+        let capped = downsample_keyframes(&kfs, MAX_DYNAMIC_CROP_KEYFRAMES);
+        assert!(capped.len() <= MAX_DYNAMIC_CROP_KEYFRAMES);
+        assert_eq!(capped.first().unwrap().time_sec, 0.0);
+        assert_eq!(capped.last().unwrap().time_sec, 99.5);
+
+        let expr = build_dynamic_crop_x_expr(&kfs, 1920, 608);
+        let mut depth = 0usize;
+        let mut max_depth = 0usize;
+        for ch in expr.chars() {
+            if ch == '(' {
+                depth += 1;
+                max_depth = max_depth.max(depth);
+            } else if ch == ')' {
+                depth = depth.saturating_sub(1);
+            }
+        }
+        assert_eq!(depth, 0);
+        // Balanced binary tree over <=96 segments keeps nesting depth <= 11 (vs 200 linear).
+        assert!(max_depth <= 12, "expected balanced tree depth <= 12, got {max_depth}");
     }
 
     #[test]

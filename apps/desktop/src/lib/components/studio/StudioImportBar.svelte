@@ -1,4 +1,5 @@
 <script lang="ts">
+  import DownloadProgressBox from '../DownloadProgressBox.svelte';
   import Icon from '../Icon.svelte';
   import { formatDuration } from '../../api';
   import { i18n } from '../../i18n/index.svelte';
@@ -72,6 +73,11 @@
     onOpenAiSettings,
     onCancelRender,
   }: Props = $props();
+  const RECENT_INITIAL_CAP = 8;
+  let showAllRecent = $state(false);
+  let visibleRecentProjects = $derived(
+    showAllRecent ? recentProjects : recentProjects.slice(0, RECENT_INITIAL_CAP),
+  );
 </script>
 
 <!-- Source Import Bar -->
@@ -194,7 +200,7 @@
     <div class="recent-bar">
       <span class="recent-label">{i18n.t.studio.recentProjectsLabel}</span>
       <div class="recent-list">
-        {#each recentProjects as rp (rp.id)}
+        {#each visibleRecentProjects as rp (rp.id)}
           <div class="recent-pill {project?.id === rp.id ? 'active' : ''}">
             <button
               type="button"
@@ -217,6 +223,17 @@
             </button>
           </div>
         {/each}
+        {#if recentProjects.length > RECENT_INITIAL_CAP}
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            onclick={() => (showAllRecent = !showAllRecent)}
+          >
+            {showAllRecent
+              ? i18n.t.chrome.showLessBtn
+              : `${i18n.t.chrome.showMoreBtn} (+${recentProjects.length - RECENT_INITIAL_CAP})`}
+          </button>
+        {/if}
       </div>
     </div>
   {/if}
@@ -260,22 +277,13 @@
     <p class="whisper-guide-body">{i18n.t.studio.whisperPromptBody}</p>
 
     {#if downloadingWhisper && whisperProgress}
-      <div class="dl-progress-box" role="status" aria-live="polite">
-        <div class="label-row">
-          <span class="mono dl-stage">
-            {i18n.t.studio.whisperDownloadingMsg} ({whisperProgress.stage})
-          </span>
-          <span class="mono dl-stage">
-            {whisperProgress.percent}%
-            {#if whisperProgress.total_mb > 0}
-              ({whisperProgress.downloaded_mb.toFixed(1)}/{whisperProgress.total_mb.toFixed(0)} MB)
-            {/if}
-          </span>
-        </div>
-        <div class="dl-track">
-          <div class="dl-fill" style={`width: ${whisperProgress.percent}%;`}></div>
-        </div>
-      </div>
+      <DownloadProgressBox
+        label={`${i18n.t.studio.whisperDownloadingMsg} (${whisperProgress.stage})`}
+        percent={whisperProgress.percent}
+        meta={whisperProgress.total_mb > 0
+          ? `${whisperProgress.downloaded_mb.toFixed(1)}/${whisperProgress.total_mb.toFixed(0)} MB`
+          : ''}
+      />
     {:else}
       <div class="whisper-guide-actions">
         <button
@@ -339,7 +347,7 @@
           </span>
         </div>
         <div class="dl-track">
-          <div class="dl-fill" style={`width: ${renderProgress.percent}%;`}></div>
+          <div class="dl-fill" style:transform="scaleX({Math.min(100, Math.max(0, renderProgress.percent)) / 100})"></div>
         </div>
       {/if}
     </div>
@@ -524,11 +532,6 @@
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
-  }
-
-  .dl-stage {
-    font-size: 11.5px;
-    color: var(--text-secondary);
   }
 
   .busy-stack {

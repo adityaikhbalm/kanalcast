@@ -1,48 +1,21 @@
-use kanalcast_core::config::data_dir;
+use kanalcast_core::http::sanitize_error_text;
+use kanalcast_core::path_safety::{
+    is_inside_data_dir as core_is_inside_data_dir, is_unc_or_device_path, reject_unsafe_local_path,
+};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub fn map_err<E: std::fmt::Display>(e: E) -> String {
-    e.to_string()
+    sanitize_error_text(&e.to_string(), 600)
 }
 
-pub fn normalize_path_for_compare(path: &Path) -> PathBuf {
-    let mut existing: Option<PathBuf> = None;
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
-    let mut cursor = path;
-    loop {
-        if cursor.exists() {
-            if let Ok(canon) = std::fs::canonicalize(cursor) {
-                existing = Some(canon);
-                break;
-            }
-        }
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        cursor = parent;
-    }
-    let mut out = existing.unwrap_or_else(|| path.to_path_buf());
-    for part in tail.into_iter().rev() {
-        out.push(part);
-    }
-    #[cfg(windows)]
-    {
-        let raw = out.to_string_lossy();
-        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-        PathBuf::from(stripped.to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        out
-    }
+pub fn is_inside_data_dir(path: &Path) -> bool {
+    core_is_inside_data_dir(path)
+}
+
+fn is_canonical_inside_data_dir(canon: &Path) -> bool {
+    core_is_inside_data_dir(canon)
 }
 
 fn normalize_canonical_for_compare(canon: &Path) -> PathBuf {
@@ -58,93 +31,8 @@ fn normalize_canonical_for_compare(canon: &Path) -> PathBuf {
     }
 }
 
-fn cached_normalized_data_dir() -> Option<&'static Path> {
-    static DATA_DIR_CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DATA_DIR_CACHE
-        .get_or_init(|| data_dir().ok().map(|d| normalize_path_for_compare(&d)))
-        .as_deref()
-}
-
-pub fn is_inside_data_dir(path: &Path) -> bool {
-    let Some(norm_dir) = cached_normalized_data_dir() else {
-        return false;
-    };
-    let norm_target = normalize_path_for_compare(path);
-    norm_target.starts_with(norm_dir)
-}
-
-fn is_canonical_inside_data_dir(canon: &Path) -> bool {
-    let Some(norm_dir) = cached_normalized_data_dir() else {
-        return false;
-    };
-    normalize_canonical_for_compare(canon).starts_with(norm_dir)
-}
-
-fn has_ntfs_ads_colon(trimmed: &str) -> bool {
-    let bytes = trimmed.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b':' {
-            // Allow only a standard Windows drive-letter prefix like `C:\...` or `C:/...`
-            let is_drive_letter = idx == 1
-                && bytes[0].is_ascii_alphabetic()
-                && matches!(bytes.get(2), Some(b'\\') | Some(b'/') | None);
-            if !is_drive_letter {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn is_unc_or_device_path(trimmed: &str, path: &Path) -> bool {
-    let normalized = trimmed.replace('/', "\\");
-    if normalized.starts_with(r"\\") {
-        return true;
-    }
-    if has_ntfs_ads_colon(trimmed) {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(prefix)) = path.components().next() {
-            if matches!(
-                prefix.kind(),
-                Prefix::UNC(_, _)
-                    | Prefix::VerbatimUNC(_, _)
-                    | Prefix::Verbatim(_)
-                    | Prefix::DeviceNS(_)
-            ) {
-                return true;
-            }
-        }
-    }
-    let _ = path;
-    false
-}
-
 pub fn reject_unsafe_ipc_path(path: &Path, label: &str, reject_symlink: bool) -> Result<(), String> {
-    let s = path.to_string_lossy();
-    let trimmed = s.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') || is_unc_or_device_path(trimmed, path) {
-        return Err(format!("Invalid or network UNC path for {label}."));
-    }
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err(format!(
-            "Parent traversal ('..') is not allowed in {label} path."
-        ));
-    }
-    if reject_symlink {
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
-                return Err(format!("Symlinks are not allowed for {label}."));
-            }
-        }
-    }
-    Ok(())
+    reject_unsafe_local_path(path, label, reject_symlink)
 }
 
 pub fn validate_allowed_extension(
@@ -193,10 +81,19 @@ pub fn validate_binary_name(bin: &str, expected_stem: &str) -> Result<(), String
             "Binary filename must be exactly '{expected_stem}' or '{expected_exe}' (got '{file_name}')."
         ));
     }
-    if (trimmed.contains('\\') || trimmed.contains('/')) && !path.is_file() {
-        return Err(format!(
-            "Configured {expected_stem} binary path does not point to an existing file."
-        ));
+    if trimmed.contains('\\') || trimmed.contains('/') {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "Symlinks are not allowed for '{expected_stem}' binary path."
+                ));
+            }
+        }
+        if !path.is_file() {
+            return Err(format!(
+                "Configured {expected_stem} binary path does not point to an existing file."
+            ));
+        }
     }
     Ok(())
 }
@@ -215,28 +112,84 @@ pub fn validate_local_ipc_path(
     Ok(())
 }
 
-pub fn allow_asset_if_media(app: &tauri::AppHandle, path_str: &str) {
+const MAX_ALLOWED_ASSET_FILES: usize = 64;
+
+fn dynamic_asset_lru() -> &'static Mutex<VecDeque<PathBuf>> {
+    static LRU: OnceLock<Mutex<VecDeque<PathBuf>>> = OnceLock::new();
+    LRU.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_ALLOWED_ASSET_FILES)))
+}
+
+/// Validates and canonicalizes a local media path off the async runtime (safe for `spawn_blocking`).
+pub fn resolve_allowed_media_path(path_str: &str) -> Option<PathBuf> {
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = Path::new(trimmed);
+    let allowed = ["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"];
+    if validate_allowed_extension(p, &allowed, "media").is_err() {
+        return None;
+    }
+    if reject_unsafe_ipc_path(p, "media asset", true).is_err() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(p).ok()?;
+    if is_canonical_inside_data_dir(&canon) {
+        return None;
+    }
+    if validate_allowed_extension(&canon, &allowed, "media").is_ok() {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
+pub fn register_allowed_asset_path(app: &tauri::AppHandle, canon: PathBuf) {
+    use tauri::Manager;
+    let scope = app.asset_protocol_scope();
+    if scope.allow_file(&canon).is_err() {
+        return;
+    }
+    if let Ok(mut guard) = dynamic_asset_lru().lock() {
+        if let Some(pos) = guard.iter().position(|p| p == &canon) {
+            guard.remove(pos);
+        }
+        guard.push_back(canon);
+        while guard.len() > MAX_ALLOWED_ASSET_FILES {
+            if let Some(evicted) = guard.pop_front() {
+                let _ = scope.forbid_file(&evicted);
+            }
+        }
+    }
+}
+
+pub async fn allow_asset_if_media_async(app: &tauri::AppHandle, path_str: String) {
+    if let Ok(Some(canon)) =
+        tokio::task::spawn_blocking(move || resolve_allowed_media_path(&path_str)).await
+    {
+        register_allowed_asset_path(app, canon);
+    }
+}
+
+pub fn revoke_asset_path(app: &tauri::AppHandle, path_str: &str) {
     use tauri::Manager;
     let trimmed = path_str.trim();
     if trimmed.is_empty() {
         return;
     }
-    let p = Path::new(trimmed);
-    let allowed = ["mp4", "mov", "mkv", "webm", "jpg", "jpeg", "png", "webp"];
-    if validate_allowed_extension(p, &allowed, "media").is_err() {
-        return;
-    }
-    if reject_unsafe_ipc_path(p, "media asset", true).is_err() {
-        return;
-    }
-    let Ok(canon) = std::fs::canonicalize(p) else {
-        return;
-    };
-    if is_canonical_inside_data_dir(&canon) {
-        return;
-    }
-    if validate_allowed_extension(&canon, &allowed, "media").is_ok() {
-        let _ = app.asset_protocol_scope().allow_file(&canon);
+    let target = std::fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+    let norm_target = normalize_canonical_for_compare(&target);
+    let scope = app.asset_protocol_scope();
+    let _ = scope.forbid_file(&target);
+    if let Ok(mut guard) = dynamic_asset_lru().lock() {
+        guard.retain(|p| {
+            if normalize_canonical_for_compare(p) == norm_target {
+                let _ = scope.forbid_file(p);
+                false
+            } else {
+                true
+            }
+        });
     }
 }
 
@@ -289,10 +242,13 @@ pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
     let clean_opt = |slot: &mut serde_json::Value| {
         if let Some(raw) = slot.as_str() {
             let trimmed = raw.trim();
-            if !trimmed.is_empty()
-                && reject_unsafe_ipc_path(Path::new(trimmed), "workspace path", false).is_err()
-            {
-                *slot = serde_json::Value::Null;
+            if !trimmed.is_empty() {
+                let p = Path::new(trimmed);
+                if reject_unsafe_ipc_path(p, "workspace path", false).is_err()
+                    || is_inside_data_dir(p)
+                {
+                    *slot = serde_json::Value::Null;
+                }
             }
         }
     };
@@ -300,6 +256,11 @@ pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
     if let Some(proj) = val.get_mut("project").and_then(|v| v.as_object_mut()) {
         for key in ["root_dir", "master_video_path", "share_video_path"] {
             if let Some(slot) = proj.get_mut(key) {
+                clean_opt(slot);
+            }
+        }
+        if let Some(probe) = proj.get_mut("probe").and_then(|v| v.as_object_mut()) {
+            if let Some(slot) = probe.get_mut("path") {
                 clean_opt(slot);
             }
         }
@@ -316,6 +277,14 @@ pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
             clean_opt(slot);
         }
     }
+    if let Some(overrides) = val
+        .get_mut("publish_media_overrides")
+        .and_then(|v| v.as_object_mut())
+    {
+        for (_, slot) in overrides.iter_mut() {
+            clean_opt(slot);
+        }
+    }
     if let Some(clips) = val.get_mut("rendered_clips").and_then(|v| v.as_array_mut()) {
         for clip in clips {
             if let Some(obj) = clip.as_object_mut() {
@@ -325,30 +294,6 @@ pub fn sanitize_workspace_json_paths(val: &mut serde_json::Value) {
                     }
                 }
             }
-        }
-    }
-}
-
-pub fn authorize_workspace_media(app: &tauri::AppHandle, val: &serde_json::Value) {
-    let try_allow = |opt_path: Option<&str>| {
-        if let Some(raw) = opt_path {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                let p = Path::new(trimmed);
-                if reject_unsafe_ipc_path(p, "workspace media", true).is_ok() && p.is_file() {
-                    allow_asset_if_media(app, trimmed);
-                }
-            }
-        }
-    };
-
-    try_allow(val["project"]["master_video_path"].as_str());
-    try_allow(val["project"]["share_video_path"].as_str());
-    try_allow(val["yt_thumb_path"].as_str());
-    if let Some(clips) = val["rendered_clips"].as_array() {
-        for clip in clips {
-            try_allow(clip["output_path"].as_str());
-            try_allow(clip["thumbnail_path"].as_str());
         }
     }
 }

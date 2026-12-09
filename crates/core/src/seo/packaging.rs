@@ -9,7 +9,7 @@ pub const YOUTUBE_TAGS_MAX_CHARS: usize = 500;
 
 fn keyword_word_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"[A-Za-zÀ-ÿ]{4,}").unwrap())
+    RE.get_or_init(|| Regex::new(r"[A-Za-zÀ-ÿ]{4,}").expect("valid static keyword word regex"))
 }
 
 pub fn suggest_clips(chapters: &[ChapterMarker], total_dur: f64) -> Vec<ClipPreset> {
@@ -199,6 +199,12 @@ fn wrap_caption_line(sentence: &str, max_width: usize) -> String {
 
 /// Evaluates YouTube title packaging quality (CTR readability, length, hook strength, anti-clickbait).
 pub fn score_title(title: &str) -> TitleScore {
+    score_title_localized(title, "id")
+}
+
+/// Language-aware YouTube title packaging scorer (`ui_language`: `"en"` or `"id"`).
+pub fn score_title_localized(title: &str, ui_language: &str) -> TitleScore {
+    let en = ui_language.eq_ignore_ascii_case("en");
     let trimmed = title.trim();
     let char_count = trimmed.chars().count();
     let mut score: i32 = 68;
@@ -209,22 +215,42 @@ pub fn score_title(title: &str) -> TitleScore {
     let mobile_truncated = char_count > 65;
     if (38..=62).contains(&char_count) {
         score += 14;
-        strengths.push("Panjang ideal (38-62 karakter), terbaca utuh di layar HP.".into());
+        strengths.push(if en {
+            "Ideal length (38-62 chars), fully readable on mobile feeds.".into()
+        } else {
+            "Panjang ideal (38-62 karakter), terbaca utuh di layar HP.".into()
+        });
     } else if char_count < 28 {
         score -= 10;
-        warnings.push("Judul terlalu pendek; tambahkan konteks spesifik agar rasa ingin tahu naik.".into());
+        warnings.push(if en {
+            "Title is too short; add specific context to build curiosity.".into()
+        } else {
+            "Judul terlalu pendek; tambahkan konteks spesifik agar rasa ingin tahu naik.".into()
+        });
     } else if char_count > 75 {
         score -= 15;
-        warnings.push("Terlalu panjang (>75 karakter); bagian akhir akan terpotong di beranda HP.".into());
+        warnings.push(if en {
+            "Too long (>75 chars); the ending will truncate on mobile home feeds.".into()
+        } else {
+            "Terlalu panjang (>75 karakter); bagian akhir akan terpotong di beranda HP.".into()
+        });
     } else if mobile_truncated {
         score -= 5;
-        warnings.push("Sedikit di atas 65 karakter; taruh kata kunci terkuat di 50 karakter pertama.".into());
+        warnings.push(if en {
+            "Slightly over 65 chars; place the strongest hook within the first 50 characters.".into()
+        } else {
+            "Sedikit di atas 65 karakter; taruh kata kunci terkuat di 50 karakter pertama.".into()
+        });
     }
 
     // 2. Concrete number / specificity
     if trimmed.chars().any(|c| c.is_ascii_digit()) {
         score += 8;
-        strengths.push("Memiliki angka konkret yang menaikkan klik di Browse/Suggested.".into());
+        strengths.push(if en {
+            "Includes a concrete number that boosts clicks in Browse/Suggested.".into()
+        } else {
+            "Memiliki angka konkret yang menaikkan klik di Browse/Suggested.".into()
+        });
     }
 
     // 3. Curiosity / explainer framing (Indonesian & English)
@@ -244,7 +270,11 @@ pub fn score_title(title: &str) -> TitleScore {
     ];
     if curiosity_markers.iter().any(|m| lower.contains(m)) || trimmed.contains('?') {
         score += 10;
-        strengths.push("Mengandung pemicu rasa ingin tahu atau pertanyaan yang jelas.".into());
+        strengths.push(if en {
+            "Contains a clear curiosity hook or question.".into()
+        } else {
+            "Mengandung pemicu rasa ingin tahu atau pertanyaan yang jelas.".into()
+        });
     }
 
     // 4. Anti-slop cliche template check
@@ -264,7 +294,11 @@ pub fn score_title(title: &str) -> TitleScore {
     ];
     if slop_phrases.iter().any(|p| lower.contains(p)) {
         score -= 12;
-        warnings.push("Hindari frasa klise AI/template generik; pakai poin konkret dari isi video.".into());
+        warnings.push(if en {
+            "Avoid generic AI/template cliches; use concrete details from the video.".into()
+        } else {
+            "Hindari frasa klise AI/template generik; pakai poin konkret dari isi video.".into()
+        });
     }
 
     // 5. Anti-ALL-CAPS spam check
@@ -276,17 +310,29 @@ pub fn score_title(title: &str) -> TitleScore {
     };
     if upper_ratio > 0.65 && alpha_chars.len() > 10 {
         score -= 12;
-        warnings.push("Terlalu banyak HURUF KAPITAL; turunkan agar terlihat kredibel dan bukan spam.".into());
+        warnings.push(if en {
+            "Too many ALL CAPS letters; tone down for credibility and readability.".into()
+        } else {
+            "Terlalu banyak HURUF KAPITAL; turunkan agar terlihat kredibel dan bukan spam.".into()
+        });
     }
 
     if trimmed.contains("!!!") || trimmed.contains("???") {
         score -= 8;
-        warnings.push("Hindari tanda seru/tanya berulang (!!!/???).".into());
+        warnings.push(if en {
+            "Avoid repeated exclamation or question marks (!!!/???).".into()
+        } else {
+            "Hindari tanda seru/tanya berulang (!!!/???).".into()
+        });
     }
 
     if char_count > 100 {
         score -= 25;
-        warnings.push("Melebihi batas resmi YouTube (maks 100 karakter).".into());
+        warnings.push(if en {
+            "Exceeds YouTube's official 100-character title limit.".into()
+        } else {
+            "Melebihi batas resmi YouTube (maks 100 karakter).".into()
+        });
     }
 
     TitleScore {

@@ -1,7 +1,8 @@
 <script lang="ts">
-import { onDestroy } from 'svelte';
+  import { onDestroy } from 'svelte';
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
+  import { releaseOnDestroy, releaseVideoEl } from '../media';
   import type { ClipResult } from '../types';
   import Icon from './Icon.svelte';
 
@@ -16,7 +17,6 @@ import { onDestroy } from 'svelte';
     autoTrackEnabled: boolean;
     sampleSubtitleLine?: string;
     hookBannerText?: string;
-    embedded?: boolean;
     isActive?: boolean;
     lazyPreload?: boolean;
     onPlay?: () => void;
@@ -35,7 +35,6 @@ import { onDestroy } from 'svelte';
     autoTrackEnabled,
     sampleSubtitleLine = '',
     hookBannerText = '',
-    embedded = false,
     isActive = true,
     lazyPreload = false,
     onPlay,
@@ -60,13 +59,13 @@ import { onDestroy } from 'svelte';
   let activeSafeBounds = $derived(SAFE_ZONE_BOUNDS[safeZonePreset]);
 
   function releaseVideoDecoder() {
-    if (!videoEl) return;
-    if (!videoEl.paused) {
-      videoEl.pause();
-    }
-    videoEl.removeAttribute('src');
-    videoEl.load();
+    releaseVideoEl(videoEl);
   }
+
+  $effect(() => {
+    void videoUrl;
+    pendingPlay = false;
+  });
 
   $effect(() => {
     if (!isActive) {
@@ -127,47 +126,12 @@ import { onDestroy } from 'svelte';
     if (raw) {
       return raw.split(/\s+/).slice(0, 4);
     }
-    return i18n.locale === 'en'
-      ? ['Main', 'hook', 'in', 'safe']
-      : ['Hook', 'utama', 'zona', 'aman'];
+    return [...i18n.t.studio.previewSampleWords];
   });
 </script>
 
-<section class={embedded ? 'vprev-embedded' : 'panel vprev-panel'}>
-  {#if !embedded}
-    <div class="vprev-head">
-      <div class="vprev-title-row">
-        <h2 class="section-title">{i18n.t.studio.verticalPreviewHeading}</h2>
-        <span class="tag {videoUrl ? 'tag-accent' : 'tag-neutral'}">
-          {videoUrl ? i18n.t.studio.previewRenderedBadge : i18n.t.studio.previewMockBadge}
-        </span>
-      </div>
-      <div class="vprev-badges">
-        <label class="studio-check overlay-toggle">
-          <input type="checkbox" bind:checked={showOverlay} />
-          <span>{i18n.t.studio.safeZoneToggle}</span>
-        </label>
-        {#if renderedClip && onUseForPublish}
-          <button type="button" class="btn btn-primary btn-sm" onclick={onUseForPublish}>
-            <Icon name="send" size={13} />
-            <span>{i18n.t.studio.useClipForPublishBtn}</span>
-          </button>
-        {/if}
-        {#if renderedClip && onOpenFolder}
-          <button
-            type="button"
-            class="btn btn-sm"
-            onclick={() => onOpenFolder(renderedClip.output_path)}
-          >
-            <Icon name="folder" size={13} />
-            <span>{i18n.t.studio.openExportFolderBtn}</span>
-          </button>
-        {/if}
-      </div>
-    </div>
-  {/if}
-
-  {#if embedded && !videoUrl}
+<section class="vprev-embedded">
+  {#if !videoUrl}
     <div class="clip-empty-box">
       <Icon name="film" size={22} />
       <strong>{i18n.t.studio.clipPreviewEmptyTitle}</strong>
@@ -175,10 +139,11 @@ import { onDestroy } from 'svelte';
     </div>
   {:else}
     <div class="vprev-layout">
-      <div class="phone-frame {embedded ? 'embedded-frame' : ''}" aria-label={i18n.t.studio.verticalPreviewHeading}>
+      <div class="phone-frame embedded-frame" aria-label={i18n.t.studio.verticalPreviewHeading}>
         {#if videoUrl}
           <video
             bind:this={videoEl}
+            use:releaseOnDestroy
             src={isActive ? videoUrl : undefined}
             preload={lazyPreload ? 'none' : 'metadata'}
             poster={thumbUrl ?? undefined}
@@ -193,7 +158,7 @@ import { onDestroy } from 'svelte';
             <track kind="captions" />
           </video>
       {:else if thumbUrl}
-        <img src={thumbUrl} alt="Vertical preview" class="phone-img" width="180" height="320" />
+        <img src={thumbUrl} alt={i18n.t.studio.verticalPreviewAlt} class="phone-img" width="180" height="320" />
       {:else}
         <div class="phone-empty">
           <Icon name="film" size={20} />
@@ -292,7 +257,7 @@ import { onDestroy } from 'svelte';
           <span class="tag tag-accent">{i18n.t.studio.wordSyncBadge}</span>
         {/if}
         {#if renderedClip && (renderedClip.silence_removed_sec ?? 0) > 0}
-          <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}s dead air</span>
+          <span class="tag tag-amber mono">-{renderedClip.silence_removed_sec?.toFixed(1)}{i18n.t.studio.deadAirRemovedSuffix}</span>
         {/if}
         {#if renderedClip?.voice_enhanced}
           <span class="tag tag-neutral">Voice DSP</span>
@@ -305,7 +270,7 @@ import { onDestroy } from 'svelte';
     </div>
   {/if}
 
-  {#if embedded && videoUrl}
+  {#if videoUrl}
     <div class="vprev-foot-controls">
       <label class="studio-check overlay-toggle">
         <input type="checkbox" bind:checked={showOverlay} />
@@ -316,6 +281,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'all' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'all'}
             onclick={() => (safeZonePreset = 'all')}
           >
             {i18n.t.studio.safeZoneAll}
@@ -323,6 +289,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'shorts' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'shorts'}
             onclick={() => (safeZonePreset = 'shorts')}
           >
             {i18n.t.studio.safeZoneShorts}
@@ -330,6 +297,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'tiktok' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'tiktok'}
             onclick={() => (safeZonePreset = 'tiktok')}
           >
             {i18n.t.studio.safeZoneTiktok}
@@ -337,6 +305,7 @@ import { onDestroy } from 'svelte';
           <button
             type="button"
             class="sz-pill {safeZonePreset === 'reels' ? 'active' : ''}"
+            aria-pressed={safeZonePreset === 'reels'}
             onclick={() => (safeZonePreset = 'reels')}
           >
             {i18n.t.studio.safeZoneReels}
@@ -364,7 +333,6 @@ import { onDestroy } from 'svelte';
 </section>
 
 <style>
-  .vprev-panel,
   .vprev-embedded {
     display: flex;
     flex-direction: column;
@@ -408,28 +376,6 @@ import { onDestroy } from 'svelte';
 
   .phone-frame.embedded-frame {
     width: 220px;
-  }
-
-  .vprev-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
-  }
-
-  .vprev-title-row {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .vprev-badges {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 8px;
   }
 
   .overlay-toggle {

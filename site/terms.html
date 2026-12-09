@@ -48,6 +48,11 @@
       .brand span { color: var(--accent); }
       a { color: var(--accent); text-decoration: none; }
       a:hover { text-decoration: underline; }
+      a:focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 2px;
+        border-radius: 4px;
+      }
       h1 { margin: 0 0 6px; font-size: 28px; }
       .meta { color: var(--muted); font-size: 13.5px; margin: 0 0 24px; }
       h2 { margin: 28px 0 8px; font-size: 17px; }
@@ -58,9 +63,10 @@
     <div class="wrap">
       <header>
         <a class="brand" href="./index.html">Kanal<span>Cast</span></a>
-        <nav><a href="./index.html">Home</a> &middot; <a href="./privacy.html">Privacy</a></nav>
+        <nav aria-label="Primary"><a href="./index.html">Home</a> &middot; <a href="./privacy.html">Privacy</a></nav>
       </header>
 
+      <main>
       <h1>Terms of Service</h1>
       <p class="meta">Effective date: November 29, 2026 &middot; License: MIT</p>
 
@@ -75,7 +81,7 @@
       <p>
         When using KanalCast to publish content or fetch analytics, you are solely responsible for
         complying with the terms of service, developer policies, rate limits, and community guidelines of
-        YouTube (<a href="https://www.youtube.com/t/terms">YouTube Terms of Service</a>), Meta (Instagram,
+        YouTube (<a href="https://www.youtube.com/t/terms" rel="noopener noreferrer">YouTube Terms of Service</a>), Meta (Instagram,
         Facebook, and Threads), TikTok, and Cloudflare.
       </p>
 
@@ -89,8 +95,9 @@
       <h2>4. Source Code &amp; Support</h2>
       <p>
         Full source code and issue tracking are available at
-        <a href="https://github.com/adityaikhbalm/kanalcast">github.com/adityaikhbalm/kanalcast</a>.
+        <a href="https://github.com/adityaikhbalm/kanalcast" rel="noopener noreferrer">github.com/adityaikhbalm/kanalcast</a>.
       </p>
+      </main>
     </div>
   </body>
 </html>

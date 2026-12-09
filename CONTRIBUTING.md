@@ -5,8 +5,9 @@ Thank you for your interest in contributing to KanalCast!
 ## Prerequisites
 
 - **Rust** (stable toolchain with `clippy`)
-- **Node.js** 22+ and **pnpm** 10+
+- **Node.js** 22.18+ (24 LTS recommended) and **pnpm** 10+
 - **FFmpeg & FFprobe** on `PATH` (optional for compiling, required for media workflows)
+- On Linux without GTK/WebKit2GTK Tauri system libraries installed, scope Rust commands to `-p kanalcast-core -p kanalcast-cli` instead of `--workspace`.
 
 ## Local Development Setup
 
@@ -19,9 +20,10 @@ pnpm check:ui
 pnpm test:ui
 pnpm build:ui
 
-# Run Rust lints and unit tests (locked)
+# Run Rust lints (workspace + lean CLI without vision-onnx) and unit tests (locked)
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo test --locked --workspace
+cargo clippy --locked -p kanalcast-cli --all-targets -- -D warnings
+cargo test --locked -p kanalcast-core -p kanalcast-cli
 
 # Launch the desktop app in development mode
 pnpm tauri:dev
@@ -36,10 +38,11 @@ pnpm tauri:dev
    - `pnpm test:ui`
    - `pnpm build:ui`
    - `cargo clippy --locked --workspace --all-targets -- -D warnings`
-   - `cargo test --locked --workspace`
+   - `cargo clippy --locked -p kanalcast-cli --all-targets -- -D warnings`
+   - `cargo test --locked -p kanalcast-core -p kanalcast-cli`
 4. Never commit `.env`, `secrets.local.json`, SQLite `.db` files, API keys, OAuth tokens, or personal URLs.
 5. If bumping the application version, keep all 5 version declarations synchronized (`Cargo.toml`, `package.json`, `apps/desktop/package.json`, `apps/desktop/src-tauri/tauri.conf.json`, and `apps/desktop/src/lib/api.ts`) and run `cargo check --workspace` to update `Cargo.lock`.
-6. Open a Pull Request against `main` and wait for all required CI and security checks (`Test Rust Core, CLI & Svelte UI`, `Secret Scan (Gitleaks)`, `Dependency Vulnerability Audit`, and `Version Sync & Privacy Guard`) to pass green.
+6. Open a Pull Request against `main` and wait for all required CI and security checks (`Test Rust Core, CLI & Svelte UI`, `Windows Compile Check (Tauri v2 & Workspace)`, `Secret Scan (Gitleaks)`, `Dependency Vulnerability Audit (RustSec & pnpm)`, and `Version Sync & Privacy Guard`) to pass green.
 
 ## Reporting Bugs & Suggesting Features
 

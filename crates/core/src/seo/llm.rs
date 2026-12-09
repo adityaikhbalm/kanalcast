@@ -106,7 +106,8 @@ pub async fn fetch_available_models(
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "gemini").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "gemini".into(),
@@ -147,7 +148,8 @@ pub async fn fetch_available_models(
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "anthropic").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "anthropic".into(),
@@ -190,7 +192,7 @@ pub async fn fetch_available_models(
             }
             let resp = req.send().await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text = crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "llm").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "llm".into(),
@@ -226,7 +228,8 @@ pub async fn fetch_available_models(
     Ok(models)
 }
 
-/// Extracts the outermost JSON object from LLM text that may include markdown fences or wrapper prose.
+/// Extracts the first balanced JSON object from LLM text that may include markdown fences
+/// or trailing explanation containing stray braces.
 pub fn extract_json_object(raw: &str) -> &str {
     let cleaned = raw
         .trim()
@@ -234,7 +237,36 @@ pub fn extract_json_object(raw: &str) -> &str {
         .trim_start_matches("```")
         .trim_end_matches("```")
         .trim();
-    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+    let Some(start) = cleaned.find('{') else {
+        return cleaned;
+    };
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (rel_idx, ch) in cleaned[start..].char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return &cleaned[start..=start + rel_idx];
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(end) = cleaned.rfind('}') {
         if start < end {
             return &cleaned[start..=end];
         }
@@ -247,13 +279,19 @@ async fn call_openai_compatible(
     endpoint: &str,
     api_key: Option<&str>,
     model: &str,
+    system: Option<&str>,
     prompt: &str,
     expect_json: bool,
 ) -> Result<String> {
     let build_req = |with_json_fmt: bool| {
+        let mut messages = Vec::new();
+        if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
+            messages.push(serde_json::json!({ "role": "system", "content": sys }));
+        }
+        messages.push(serde_json::json!({ "role": "user", "content": prompt }));
         let mut body = serde_json::json!({
             "model": model,
-            "messages": [{ "role": "user", "content": prompt }]
+            "messages": messages
         });
         if with_json_fmt {
             body["response_format"] = serde_json::json!({ "type": "json_object" });
@@ -276,7 +314,7 @@ async fn call_openai_compatible(
     };
 
     let status = resp.status();
-    let body_text = resp.text().await?;
+    let body_text = crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "llm").await?;
     if !status.is_success() {
         let hint = if status.as_u16() == 404 {
             format!(
@@ -295,15 +333,29 @@ async fn call_openai_compatible(
         });
     }
     let val: serde_json::Value = serde_json::from_str(&body_text)?;
-    Ok(val["choices"][0]["message"]["content"]
+    let text = val["choices"][0]["message"]["content"]
         .as_str()
-        .unwrap_or("{}")
-        .to_string())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| KanalCastError::PlatformApi {
+            platform: "llm".into(),
+            message: "AI provider returned an empty or filtered response.".into(),
+        })?;
+    Ok(text.to_string())
 }
 
 pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_json: bool) -> Result<String> {
+    call_configured_llm_with_system(cfg, None, prompt, expect_json).await
+}
+
+async fn call_configured_llm_with_system(
+    cfg: &AppConfig,
+    system: Option<&str>,
+    prompt: &str,
+    expect_json: bool,
+) -> Result<String> {
     let provider = cfg.llm_provider.trim().to_ascii_lowercase();
-    let api_key = SecretStore::llm_api_key_for_provider(cfg, &provider);
+    let api_key = SecretStore::llm_api_key_for_provider_async(cfg.clone(), provider.clone()).await;
     if let Some(ref k) = api_key {
         let lower = k.trim().to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
@@ -337,6 +389,7 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
                 &endpoint,
                 api_key.as_deref(),
                 &cfg.llm_model,
+                system,
                 prompt,
                 expect_json,
             )
@@ -348,19 +401,24 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
                     "LLM_API_KEY is not configured. Save your Anthropic API key in Settings first.".into(),
                 )
             })?;
+            let mut body = serde_json::json!({
+                "model": cfg.llm_model,
+                "max_tokens": if expect_json { 3000 } else { 1024 },
+                "messages": [{ "role": "user", "content": prompt }]
+            });
+            if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
+                body["system"] = serde_json::json!(sys);
+            }
             let resp = client
                 .post("https://api.anthropic.com/v1/messages")
                 .header("x-api-key", &key)
                 .header("anthropic-version", "2023-06-01")
-                .json(&serde_json::json!({
-                    "model": cfg.llm_model,
-                    "max_tokens": if expect_json { 3000 } else { 1024 },
-                    "messages": [{ "role": "user", "content": prompt }]
-                }))
+                .json(&body)
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "anthropic").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "anthropic".into(),
@@ -368,10 +426,15 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;
-            Ok(val["content"][0]["text"]
+            let reply = val["content"][0]["text"]
                 .as_str()
-                .unwrap_or("{}")
-                .to_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| KanalCastError::PlatformApi {
+                    platform: "anthropic".into(),
+                    message: "Anthropic returned an empty or filtered response.".into(),
+                })?;
+            Ok(reply.to_string())
         }
         "gemini" => {
             let key = api_key.ok_or_else(|| {
@@ -386,6 +449,9 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
             let mut body = serde_json::json!({
                 "contents": [{ "parts": [{ "text": prompt }] }]
             });
+            if let Some(sys) = system.map(str::trim).filter(|s| !s.is_empty()) {
+                body["systemInstruction"] = serde_json::json!({ "parts": [{ "text": sys }] });
+            }
             if expect_json {
                 body["generationConfig"] = serde_json::json!({ "responseMimeType": "application/json" });
             }
@@ -396,7 +462,8 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
                 .send()
                 .await?;
             let status = resp.status();
-            let text = resp.text().await?;
+            let text =
+                crate::http::read_response_text_capped(resp, 8 * 1024 * 1024, "gemini").await?;
             if !status.is_success() {
                 return Err(KanalCastError::PlatformApi {
                     platform: "gemini".into(),
@@ -404,10 +471,22 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
                 });
             }
             let val: serde_json::Value = serde_json::from_str(&text)?;
-            Ok(val["candidates"][0]["content"]["parts"][0]["text"]
+            let reply = val["candidates"][0]["content"]["parts"][0]["text"]
                 .as_str()
-                .unwrap_or("{}")
-                .to_string())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    let finish = val["candidates"][0]["finishReason"]
+                        .as_str()
+                        .unwrap_or("EMPTY");
+                    KanalCastError::PlatformApi {
+                        platform: "gemini".into(),
+                        message: format!(
+                            "Gemini returned an empty or safety-filtered response (finishReason={finish})."
+                        ),
+                    }
+                })?;
+            Ok(reply.to_string())
         }
         other => Err(KanalCastError::Config(format!(
             "Unsupported AI provider '{other}'. Expected gemini, openai, openai_compatible, or anthropic."
@@ -415,10 +494,9 @@ pub(super) async fn call_configured_llm(cfg: &AppConfig, prompt: &str, expect_js
     }
 }
 
-/// Sends a general-purpose text prompt to the user's configured LLM provider.
+/// Sends a general-purpose text prompt to the user's configured LLM provider using native system roles.
 pub async fn call_llm_text(cfg: &AppConfig, system: &str, prompt: &str) -> Result<String> {
-    let combined = format!("{system}\n\n{prompt}");
-    let reply = call_configured_llm(cfg, &combined, false).await?;
+    let reply = call_configured_llm_with_system(cfg, Some(system), prompt, false).await?;
     Ok(reply.trim().to_string())
 }
 

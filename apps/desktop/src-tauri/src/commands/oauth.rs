@@ -35,10 +35,6 @@ pub async fn oauth_login_localhost_cmd(
     provider: String,
 ) -> Result<OAuthCompleteResult, String> {
     let prov = provider.trim().to_ascii_lowercase();
-    let mut cfg = tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .map_err(map_err)?
-        .map_err(map_err)?;
 
     // Cancel any previous localhost listener and give the OS a moment to release port 8765.
     let had_prev = {
@@ -57,28 +53,35 @@ pub async fn oauth_login_localhost_cmd(
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
 
-    // Prepare client + OAuth URL BEFORE binding listener so missing secrets fail immediately.
-    let (auth_url, redirect_uri, state, pkce_ver) = match prov.as_str() {
-        "youtube" | "yt" => {
-            let yt = YoutubeClient::from_config(&cfg).map_err(map_err)?;
-            let redir = "http://127.0.0.1:8765/callback/youtube".to_string();
-            let (ver, ch, st) = generate_pkce();
-            let url = yt.build_auth_url(&redir, &st, &ch);
-            (url, redir, st, Some(ver))
-        }
-        "meta" | "instagram" | "facebook" => {
-            let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
-            let redir = "http://127.0.0.1:8765/callback/meta".to_string();
-            let (_ver, _ch, st) = generate_pkce();
-            let url = meta.build_auth_url(&redir, &st);
-            (url, redir, st, None)
-        }
-        other => {
-            return Err(format!(
-                "Provider '{other}' does not use localhost OAuth. Use the HTTPS callback flow for Threads or TikTok."
-            ));
-        }
-    };
+    // Prepare client + OAuth URL off the async worker BEFORE binding listener so missing secrets fail immediately.
+    let prov_bg = prov.clone();
+    let (auth_url, redirect_uri, state, pkce_ver) = tokio::task::spawn_blocking(move || {
+        let cfg = AppConfig::load().map_err(map_err)?;
+        let res = match prov_bg.as_str() {
+            "youtube" | "yt" => {
+                let yt = YoutubeClient::from_config(&cfg).map_err(map_err)?;
+                let redir = "http://127.0.0.1:8765/callback/youtube".to_string();
+                let (ver, ch, st) = generate_pkce();
+                let url = yt.build_auth_url(&redir, &st, &ch);
+                (url, redir, st, Some(ver))
+            }
+            "meta" | "instagram" | "facebook" => {
+                let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
+                let redir = "http://127.0.0.1:8765/callback/meta".to_string();
+                let (_ver, _ch, st) = generate_pkce();
+                let url = meta.build_auth_url(&redir, &st);
+                (url, redir, st, None)
+            }
+            other => {
+                return Err(format!(
+                    "Provider '{other}' does not use localhost OAuth. Use the HTTPS callback flow for Threads or TikTok."
+                ));
+            }
+        };
+        Ok::<(String, String, String, Option<String>), String>(res)
+    })
+    .await
+    .map_err(map_err)??;
 
     let mut listener_opt = None;
     let mut last_bind_err = String::new();
@@ -89,12 +92,12 @@ pub async fn oauth_login_localhost_cmd(
                 break;
             }
             Err(e) => {
-                last_bind_err = e.to_string();
+                last_bind_err = map_err(e);
                 tokio::time::sleep(std::time::Duration::from_millis(75)).await;
             }
         }
     }
-    let listener = listener_opt.ok_or(last_bind_err)?;
+    let listener = listener_opt.ok_or_else(|| map_err(last_bind_err))?;
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     {
@@ -105,93 +108,129 @@ pub async fn oauth_login_localhost_cmd(
         *guard = Some(tx);
     }
 
-    app.opener()
-        .open_url(&auth_url, None::<&str>)
-        .map_err(|e| format!("Failed to open browser for OAuth: {e}"))?;
+    if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
+        if let Ok(mut guard) = cancel_state.0.lock() {
+            *guard = None;
+        }
+        return Err(map_err(format!("Failed to open browser for OAuth: {e}")));
+    }
 
     let expected_cb_path = url::Url::parse(&redirect_uri)
         .ok()
         .map(|u| u.path().to_string());
-    let auth_code =
+    let auth_code_res =
         accept_oauth_code_for_path(listener, 8765, &state, expected_cb_path.as_deref(), Some(rx))
             .await
-            .map_err(map_err)?;
+            .map_err(map_err);
+    if let Ok(mut guard) = cancel_state.0.lock() {
+        *guard = None;
+    }
+    let auth_code = auth_code_res?;
 
-    let message = match prov.as_str() {
+    let (message, reloaded, credentials) = match prov.as_str() {
         "youtube" | "yt" => {
-            let yt = YoutubeClient::from_config(&cfg).map_err(map_err)?;
+            let yt = tokio::task::spawn_blocking(|| {
+                let cfg = AppConfig::load().map_err(map_err)?;
+                YoutubeClient::from_config(&cfg).map_err(map_err)
+            })
+            .await
+            .map_err(map_err)??;
             let meta = yt
                 .exchange_code_with_meta(&auth_code, &redirect_uri, pkce_ver.as_deref().unwrap_or(""))
                 .await
                 .map_err(map_err)?;
-            let msg = if let Some(sec) = meta.refresh_expires_in {
-                cfg.youtube_token_mode = "testing".into();
-                cfg.youtube_token_expires_at =
-                    Some((Utc::now() + Duration::seconds(sec as i64)).to_rfc3339());
-                "YouTube connected (Testing mode: 7-day token detected and saved).".to_string()
+            let (token_mode, expires_at, msg) = if let Some(sec) = meta.refresh_expires_in {
+                (
+                    "testing".to_string(),
+                    Some((Utc::now() + Duration::seconds(sec as i64)).to_rfc3339()),
+                    "YouTube connected (Testing mode: 7-day token detected and saved).".to_string(),
+                )
             } else {
-                cfg.youtube_token_mode = "production".into();
-                cfg.youtube_token_expires_at = None;
-                "YouTube connected (Production mode: long-lived token saved securely).".to_string()
+                (
+                    "production".to_string(),
+                    None,
+                    "YouTube connected (Production mode: long-lived token saved securely).".to_string(),
+                )
             };
             let refresh_token = meta.refresh_token;
-            let cfg_save = cfg.clone();
-            tokio::task::spawn_blocking(move || {
+            let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::YoutubeRefreshToken, &refresh_token).map_err(map_err)?;
-                cfg_save.save().map_err(map_err)
+                let reloaded = AppConfig::update(|c| {
+                    c.youtube_token_mode = token_mode;
+                    c.youtube_token_expires_at = expires_at;
+                })
+                .map_err(map_err)?;
+                let credentials = SecretStore::status_report(&reloaded);
+                Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
+                    reloaded,
+                    credentials,
+                ))
             })
             .await
             .map_err(map_err)??;
-            msg
+            (msg, reloaded, credentials)
         }
         _ => {
-            let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
+            let (meta, needs_ids) = tokio::task::spawn_blocking(|| {
+                let cfg = AppConfig::load().map_err(map_err)?;
+                let needs = cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty();
+                let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
+                Ok::<(MetaClient, bool), String>((meta, needs))
+            })
+            .await
+            .map_err(map_err)??;
             let (long_token, expires_in) = meta
                 .exchange_code_for_long_lived_with_meta(&auth_code, &redirect_uri)
                 .await
                 .map_err(map_err)?;
-            cfg.meta_token_expires_at =
+            let expires_at =
                 expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
+            let mut disc_page_id: Option<String> = None;
+            let mut disc_ig_id: Option<String> = None;
             let mut auto_note = String::new();
-            if cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty() {
+            if needs_ids {
                 let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
-                let mut found_id = false;
-                if cfg.meta_page_id.is_empty() {
-                    if let Some(id) = disc.page_id {
-                        cfg.meta_page_id = id;
-                        found_id = true;
-                    }
-                }
-                if cfg.meta_ig_user_id.is_empty() {
-                    if let Some(id) = disc.ig_user_id {
-                        cfg.meta_ig_user_id = id;
-                        found_id = true;
-                    }
-                }
+                let found_id = disc.page_id.is_some() || disc.ig_user_id.is_some();
+                disc_page_id = disc.page_id;
+                disc_ig_id = disc.ig_user_id;
                 if found_id && disc.diagnostic.is_none() {
                     auto_note = " Page & IG IDs auto-detected.".to_string();
                 } else if let Some(diag) = disc.diagnostic {
                     auto_note = format!(" {diag}");
                 }
             }
-            let cfg_save = cfg.clone();
-            tokio::task::spawn_blocking(move || {
+            let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::MetaAccessToken, &long_token).map_err(map_err)?;
-                cfg_save.save().map_err(map_err)
+                let reloaded = AppConfig::update(|c| {
+                    c.meta_token_expires_at = expires_at;
+                    if c.meta_page_id.is_empty() {
+                        if let Some(id) = disc_page_id {
+                            c.meta_page_id = id;
+                        }
+                    }
+                    if c.meta_ig_user_id.is_empty() {
+                        if let Some(id) = disc_ig_id {
+                            c.meta_ig_user_id = id;
+                        }
+                    }
+                })
+                .map_err(map_err)?;
+                let credentials = SecretStore::status_report(&reloaded);
+                Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
+                    reloaded,
+                    credentials,
+                ))
             })
             .await
             .map_err(map_err)??;
-            format!("Meta connected (60-day token saved securely).{auto_note}")
+            (
+                format!("Meta connected (60-day token saved securely).{auto_note}"),
+                reloaded,
+                credentials,
+            )
         }
     };
 
-    let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
-        let reloaded = AppConfig::load().unwrap_or(cfg);
-        let credentials = SecretStore::status_report(&reloaded);
-        (reloaded, credentials)
-    })
-    .await
-    .map_err(map_err)?;
     Ok(OAuthCompleteResult {
         provider: prov,
         message,
@@ -223,7 +262,7 @@ pub async fn oauth_start_manual_cmd(
 
     let redir_bg = redir.clone();
     let (canonical_prov, auth_url, state, verifier) = tokio::task::spawn_blocking(move || {
-        let mut cfg = AppConfig::load().map_err(map_err)?;
+        let cfg = AppConfig::load().map_err(map_err)?;
         let res = match prov.as_str() {
             "meta" | "instagram" | "facebook" => {
                 let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
@@ -254,8 +293,11 @@ pub async fn oauth_start_manual_cmd(
         };
 
         if cfg.oauth_https_redirect_uri != redir_bg {
-            cfg.oauth_https_redirect_uri = redir_bg;
-            cfg.save().map_err(map_err)?;
+            let redir_save = redir_bg.clone();
+            AppConfig::update(|c| {
+                c.oauth_https_redirect_uri = redir_save;
+            })
+            .map_err(map_err)?;
         }
         Ok(res)
     })
@@ -278,7 +320,7 @@ pub async fn oauth_start_manual_cmd(
 
     app.opener()
         .open_url(&auth_url, None::<&str>)
-        .map_err(|e| format!("Failed to open browser for OAuth: {e}"))?;
+        .map_err(|e| map_err(format!("Failed to open browser for OAuth: {e}")))?;
 
     // Keep PKCE verifier server-side only; never expose it back to the webview.
     Ok(OAuthManualStart {
@@ -311,109 +353,144 @@ pub async fn oauth_complete_manual_cmd(
         );
     }
 
-    let pending = {
-        let guard = manual_state
-            .0
-            .lock()
-            .map_err(|_| "Manual OAuth state lock poisoned".to_string())?;
-        guard.clone()
-    };
-
-    let pend = pending
-        .as_ref()
-        .filter(|p| p.provider == prov)
-        .ok_or_else(|| {
-            "No active OAuth Step 1 session found for this provider. Click Step 1 first.".to_string()
-        })?;
-    if Utc::now() > pend.expires_at {
-        if let Ok(mut guard) = manual_state.0.lock() {
-            *guard = None;
-        }
-        return Err("OAuth Step 1 session expired (>10 minutes). Click Step 1 again.".to_string());
-    }
-
     let got_state = extract_oauth_state(&code_or_url).ok_or_else(|| {
         "Missing OAuth 'state' parameter. Click 'Copy Full URL' on the callback page (including ?code=...&state=...) and paste the full URL here."
             .to_string()
     })?;
-    if pend.state.is_empty() || !constant_time_eq(&got_state, &pend.state) {
-        return Err(
-            "OAuth state mismatch (possible CSRF or stale login link). Start Step 1 again."
-                .to_string(),
-        );
-    }
+
+    let pend = {
+        let mut guard = manual_state
+            .0
+            .lock()
+            .map_err(|_| "Manual OAuth state lock poisoned".to_string())?;
+        let Some(current) = guard.as_ref().filter(|p| p.provider == prov) else {
+            return Err(
+                "No active OAuth Step 1 session found for this provider. Click Step 1 first."
+                    .to_string(),
+            );
+        };
+        if Utc::now() > current.expires_at {
+            *guard = None;
+            return Err(
+                "OAuth Step 1 session expired (>10 minutes). Click Step 1 again.".to_string(),
+            );
+        }
+        if current.state.is_empty() || !constant_time_eq(&got_state, &current.state) {
+            return Err(
+                "OAuth state mismatch (possible CSRF or stale login link). Start Step 1 again."
+                    .to_string(),
+            );
+        }
+        // Atomically consume pending OAuth state on CSRF match so concurrent replays fail closed.
+        guard
+            .take()
+            .ok_or_else(|| "OAuth Step 1 session already consumed.".to_string())?
+    };
 
     let redir = pend.redirect_uri.clone();
     let _ = redirect_uri;
     let effective_verifier = pend.verifier.clone().or(verifier);
 
-    let mut cfg = tokio::task::spawn_blocking(AppConfig::load)
-        .await
-        .map_err(map_err)?
-        .map_err(map_err)?;
-
-    let message = match prov.as_str() {
+    let (message, reloaded, credentials) = match prov.as_str() {
         "meta" => {
-            let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
+            let (meta, needs_ids) = tokio::task::spawn_blocking(|| {
+                let cfg = AppConfig::load().map_err(map_err)?;
+                let needs = cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty();
+                let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
+                Ok::<(MetaClient, bool), String>((meta, needs))
+            })
+            .await
+            .map_err(map_err)??;
             let (long_token, expires_in) = meta
                 .exchange_code_for_long_lived_with_meta(&code, &redir)
                 .await
                 .map_err(map_err)?;
-            cfg.meta_token_expires_at =
+            let expires_at =
                 expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
+            let mut disc_page_id: Option<String> = None;
+            let mut disc_ig_id: Option<String> = None;
             let mut auto_note = String::new();
-            if cfg.meta_page_id.is_empty() || cfg.meta_ig_user_id.is_empty() {
+            if needs_ids {
                 let disc = meta.discover_page_and_ig_ids_detailed(&long_token).await;
-                let mut found_id = false;
-                if cfg.meta_page_id.is_empty() {
-                    if let Some(id) = disc.page_id {
-                        cfg.meta_page_id = id;
-                        found_id = true;
-                    }
-                }
-                if cfg.meta_ig_user_id.is_empty() {
-                    if let Some(id) = disc.ig_user_id {
-                        cfg.meta_ig_user_id = id;
-                        found_id = true;
-                    }
-                }
+                let found_id = disc.page_id.is_some() || disc.ig_user_id.is_some();
+                disc_page_id = disc.page_id;
+                disc_ig_id = disc.ig_user_id;
                 if found_id && disc.diagnostic.is_none() {
                     auto_note = " Page & IG IDs auto-detected.".to_string();
                 } else if let Some(diag) = disc.diagnostic {
                     auto_note = format!(" {diag}");
                 }
             }
-            let cfg_save = cfg.clone();
-            tokio::task::spawn_blocking(move || {
+            let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::MetaAccessToken, &long_token).map_err(map_err)?;
-                cfg_save.save().map_err(map_err)
+                let reloaded = AppConfig::update(|c| {
+                    c.meta_token_expires_at = expires_at;
+                    if c.meta_page_id.is_empty() {
+                        if let Some(id) = disc_page_id {
+                            c.meta_page_id = id;
+                        }
+                    }
+                    if c.meta_ig_user_id.is_empty() {
+                        if let Some(id) = disc_ig_id {
+                            c.meta_ig_user_id = id;
+                        }
+                    }
+                })
+                .map_err(map_err)?;
+                let credentials = SecretStore::status_report(&reloaded);
+                Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
+                    reloaded,
+                    credentials,
+                ))
             })
             .await
             .map_err(map_err)??;
-            format!("Meta connected (60-day token saved securely).{auto_note}")
+            (
+                format!("Meta connected (60-day token saved securely).{auto_note}"),
+                reloaded,
+                credentials,
+            )
         }
         "threads" => {
-            let th = ThreadsClient::from_config(&cfg).map_err(map_err)?;
+            let th = tokio::task::spawn_blocking(|| {
+                let cfg = AppConfig::load().map_err(map_err)?;
+                ThreadsClient::from_config(&cfg).map_err(map_err)
+            })
+            .await
+            .map_err(map_err)??;
             let (long_token, user_id, expires_in) = th
                 .exchange_code_for_long_lived_with_meta(&code, &redir)
                 .await
                 .map_err(map_err)?;
-            if !user_id.is_empty() {
-                cfg.threads_user_id = user_id;
-            }
-            cfg.threads_token_expires_at =
+            let expires_at =
                 expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
-            let cfg_save = cfg.clone();
-            tokio::task::spawn_blocking(move || {
+            let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::ThreadsAccessToken, &long_token).map_err(map_err)?;
-                cfg_save.save().map_err(map_err)
+                let reloaded = AppConfig::update(|c| {
+                    if !user_id.is_empty() {
+                        c.threads_user_id = user_id;
+                    }
+                    c.threads_token_expires_at = expires_at;
+                })
+                .map_err(map_err)?;
+                let credentials = SecretStore::status_report(&reloaded);
+                Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
+                    reloaded,
+                    credentials,
+                ))
             })
             .await
             .map_err(map_err)??;
-            "Threads connected. 60-day token and User ID saved securely.".to_string()
+            (
+                "Threads connected. 60-day token and User ID saved securely.".to_string(),
+                reloaded,
+                credentials,
+            )
         }
         _ => {
-            let tt = TiktokClient::from_env_or_store().map_err(map_err)?;
+            let tt = tokio::task::spawn_blocking(|| TiktokClient::from_env_or_store().map_err(map_err))
+                .await
+                .map_err(map_err)??;
             let ver = effective_verifier
                 .filter(|v| !v.trim().is_empty())
                 .ok_or_else(|| "Missing PKCE verifier. Start Step 1 again first.".to_string())?;
@@ -427,35 +504,36 @@ pub async fn oauth_complete_manual_cmd(
                         .to_string(),
                 );
             }
-            if !meta.open_id.is_empty() {
-                cfg.tiktok_open_id = meta.open_id;
-            }
-            cfg.tiktok_token_expires_at = meta
+            let open_id = meta.open_id;
+            let expires_at = meta
                 .refresh_expires_in
                 .map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
             let refresh_token = meta.refresh_token;
-            let cfg_save = cfg.clone();
-            tokio::task::spawn_blocking(move || {
+            let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
                 SecretStore::set(SecretKey::TiktokRefreshToken, &refresh_token).map_err(map_err)?;
-                cfg_save.save().map_err(map_err)
+                let reloaded = AppConfig::update(|c| {
+                    if !open_id.is_empty() {
+                        c.tiktok_open_id = open_id;
+                    }
+                    c.tiktok_token_expires_at = expires_at;
+                })
+                .map_err(map_err)?;
+                let credentials = SecretStore::status_report(&reloaded);
+                Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
+                    reloaded,
+                    credentials,
+                ))
             })
             .await
             .map_err(map_err)??;
-            "TikTok connected. Refresh token and Open ID saved securely.".to_string()
+            (
+                "TikTok connected. Refresh token and Open ID saved securely.".to_string(),
+                reloaded,
+                credentials,
+            )
         }
     };
 
-    if let Ok(mut guard) = manual_state.0.lock() {
-        *guard = None;
-    }
-
-    let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
-        let reloaded = AppConfig::load().unwrap_or(cfg);
-        let credentials = SecretStore::status_report(&reloaded);
-        (reloaded, credentials)
-    })
-    .await
-    .map_err(map_err)?;
     Ok(OAuthCompleteResult {
         provider: prov,
         message,
@@ -466,35 +544,33 @@ pub async fn oauth_complete_manual_cmd(
 
 #[tauri::command]
 pub async fn discover_meta_ids_cmd() -> Result<MetaDiscoveryResponse, String> {
-    let (mut cfg, token, meta) = tokio::task::spawn_blocking(|| {
+    let (token, meta) = tokio::task::spawn_blocking(|| {
         let cfg = AppConfig::load().map_err(map_err)?;
         let token = SecretStore::get(SecretKey::MetaAccessToken)
             .ok_or_else(|| "Meta access token not found. Sign in to Meta first.".to_string())?;
         let meta = MetaClient::from_config(&cfg).map_err(map_err)?;
-        Ok::<(AppConfig, String, MetaClient), String>((cfg, token, meta))
+        Ok::<(String, MetaClient), String>((token, meta))
     })
     .await
     .map_err(map_err)??;
     let disc = meta.discover_page_and_ig_ids_detailed(&token).await;
 
-    let mut changed = false;
-    if let Some(ref pid) = disc.page_id {
-        if cfg.meta_page_id != *pid {
-            cfg.meta_page_id = pid.clone();
-            changed = true;
-        }
-    }
-    if let Some(ref iid) = disc.ig_user_id {
-        if cfg.meta_ig_user_id != *iid {
-            cfg.meta_ig_user_id = iid.clone();
-            changed = true;
-        }
-    }
+    let disc_pid = disc.page_id.clone();
+    let disc_iid = disc.ig_user_id.clone();
     let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
-        if changed {
-            cfg.save().map_err(map_err)?;
-        }
-        let reloaded = AppConfig::load().unwrap_or(cfg);
+        let reloaded = if disc_pid.is_some() || disc_iid.is_some() {
+            AppConfig::update(|c| {
+                if let Some(pid) = disc_pid {
+                    c.meta_page_id = pid;
+                }
+                if let Some(iid) = disc_iid {
+                    c.meta_ig_user_id = iid;
+                }
+            })
+            .map_err(map_err)?
+        } else {
+            AppConfig::load().map_err(map_err)?
+        };
         let credentials = SecretStore::status_report(&reloaded);
         Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
             reloaded,
@@ -517,20 +593,20 @@ pub async fn discover_meta_ids_cmd() -> Result<MetaDiscoveryResponse, String> {
 
 #[tauri::command]
 pub async fn oauth_refresh_threads_cmd() -> Result<OAuthCompleteResult, String> {
-    let (mut cfg, th) = tokio::task::spawn_blocking(|| {
+    let th = tokio::task::spawn_blocking(|| {
         let cfg = AppConfig::load().map_err(map_err)?;
-        let th = ThreadsClient::from_config(&cfg).map_err(map_err)?;
-        Ok::<(AppConfig, ThreadsClient), String>((cfg, th))
+        ThreadsClient::from_config(&cfg).map_err(map_err)
     })
     .await
     .map_err(map_err)??;
     let (refreshed, expires_in) = th.refresh_long_lived_token().await.map_err(map_err)?;
-    cfg.threads_token_expires_at =
-        expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
+    let expires_at = expires_in.map(|s| (Utc::now() + Duration::seconds(s as i64)).to_rfc3339());
     let (reloaded, credentials) = tokio::task::spawn_blocking(move || {
         SecretStore::set(SecretKey::ThreadsAccessToken, &refreshed).map_err(map_err)?;
-        cfg.save().map_err(map_err)?;
-        let reloaded = AppConfig::load().unwrap_or(cfg);
+        let reloaded = AppConfig::update(|c| {
+            c.threads_token_expires_at = expires_at;
+        })
+        .map_err(map_err)?;
         let credentials = SecretStore::status_report(&reloaded);
         Ok::<(AppConfig, Vec<kanalcast_core::models::PlatformCredentialStatus>), String>((
             reloaded,
