@@ -14,7 +14,7 @@ body:
     attributes:
       label: KanalCast Version
       description: Found in the sidebar or About & Updates panel.
-      placeholder: "e.g. v0.4.1"
+      placeholder: "e.g. v0.4.2"
     validations:
       required: true
 

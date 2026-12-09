@@ -248,9 +248,6 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_jobs_platform_status_time
                 ON scheduled_jobs (platform, status, updated_at DESC);
 
-            CREATE INDEX IF NOT EXISTS idx_jobs_idempotency
-                ON scheduled_jobs (idempotency_key);
-
             CREATE TABLE IF NOT EXISTS job_attempts (
                 id TEXT PRIMARY KEY,
                 job_id TEXT NOT NULL,
@@ -265,9 +262,6 @@ impl Database {
 
             CREATE INDEX IF NOT EXISTS idx_job_attempts_job
                 ON job_attempts (job_id, attempted_at DESC);
-
-            CREATE INDEX IF NOT EXISTS idx_job_attempts_time
-                ON job_attempts (attempted_at DESC);
 
             CREATE TABLE IF NOT EXISTS video_metrics (
                 id TEXT PRIMARY KEY,
@@ -341,6 +335,35 @@ impl Database {
                 "idempotency_key",
                 "ALTER TABLE scheduled_jobs ADD COLUMN idempotency_key TEXT",
             )?;
+            let mut backfill_rows: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT id, data_json FROM scheduled_jobs WHERE idempotency_key IS NULL",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, raw_json) = row?;
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json) {
+                        if let Some(key) = val
+                            .get("idempotency_key")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            backfill_rows.push((id, key.to_string()));
+                        }
+                    }
+                }
+            }
+            if !backfill_rows.is_empty() {
+                let mut upd =
+                    conn.prepare("UPDATE scheduled_jobs SET idempotency_key = ?1 WHERE id = ?2")?;
+                for (id, key) in backfill_rows {
+                    upd.execute(params![key, id])?;
+                }
+            }
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_jobs_idempotency ON scheduled_jobs (idempotency_key)",
                 [],
@@ -1422,5 +1445,206 @@ mod tests {
         assert!(summary[0].narration_text.is_empty());
         let full = db.get_project("proj-sum-1").unwrap().unwrap();
         assert!(!full.narration_text.is_empty());
+    }
+
+    #[test]
+    fn migrates_v040_schema_v2_without_idempotency_key_column_and_backfills_keys() {
+        let dir = std::env::temp_dir().join(format!("kc-mig-v2-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("kanalcast.db");
+
+        // Build an exact v0.4.0 (user_version = 2) database: scheduled_jobs has NO idempotency_key column.
+        let now = Utc::now();
+        let legacy_job = ScheduledJob {
+            id: "job-v2-legacy".into(),
+            project_id: Some("proj-v2".into()),
+            profile_id: "default".into(),
+            platform: Platform::Youtube,
+            status: JobStatus::ScheduledQueue,
+            scheduled_for: now,
+            local_video_path: None,
+            r2_object_key: None,
+            remote_video_url: None,
+            payload: PlatformPayload::Youtube(YoutubeOptions {
+                title: "Legacy V2 Job".into(),
+                description: String::new(),
+                tags: vec![],
+                category_id: "27".into(),
+                default_language: "id".into(),
+                privacy_status: "private".into(),
+                made_for_kids: false,
+                contains_synthetic_media: false,
+                thumbnail_path: None,
+                caption_srt_path: None,
+                playlist_id: None,
+                publish_at: None,
+                is_short: false,
+                related_video_id: None,
+                first_comment: None,
+            }),
+            remote_post_id: None,
+            release_url: None,
+            error_message: None,
+            error_category: None,
+            idempotency_key: Some("idem-v2-key-123".into()),
+            attempts: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        let job_json = serde_json::to_string(&legacy_job).unwrap();
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_dir TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    source_key TEXT,
+                    profile_id TEXT NOT NULL DEFAULT 'default'
+                );
+                CREATE TABLE scheduled_jobs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    platform TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    scheduled_for TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'default'
+                );
+                CREATE TABLE job_attempts (
+                    id TEXT PRIMARY KEY,
+                    job_id TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'default',
+                    attempt_no INTEGER NOT NULL,
+                    attempted_at TEXT NOT NULL,
+                    http_status INTEGER,
+                    error_category TEXT,
+                    message TEXT NOT NULL,
+                    outcome TEXT NOT NULL
+                );
+                CREATE TABLE video_metrics (
+                    id TEXT PRIMARY KEY,
+                    platform TEXT NOT NULL,
+                    remote_post_id TEXT NOT NULL,
+                    published_at TEXT NOT NULL,
+                    captured_at TEXT NOT NULL,
+                    data_json TEXT NOT NULL
+                );
+                CREATE TABLE platform_insights_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE content_templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'default'
+                );
+                CREATE TABLE studio_workspaces (
+                    project_id TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    profile_id TEXT NOT NULL DEFAULT 'default'
+                );
+                PRAGMA user_version = 2;
+                "#,
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO scheduled_jobs (id, project_id, platform, status, scheduled_for, data_json, created_at, updated_at, profile_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'default')",
+                params![
+                    legacy_job.id,
+                    legacy_job.project_id,
+                    "youtube",
+                    "scheduled_queue",
+                    now.to_rfc3339(),
+                    job_json,
+                    now.to_rfc3339(),
+                    now.to_rfc3339()
+                ],
+            )
+            .unwrap();
+        }
+
+        // Opening with current Database::open must migrate cleanly from v2 -> CURRENT_SCHEMA_VERSION.
+        let db = Database::open(&db_file).expect("v2 -> v4 migration must succeed");
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        assert!(dir.join("kanalcast.db.v2.bak").exists());
+
+        let found = db
+            .find_active_job_by_idempotency_key("idem-v2-key-123")
+            .unwrap()
+            .expect("legacy idempotency_key should be backfilled");
+        assert_eq!(found.id, "job-v2-legacy");
+        drop(db);
+
+        // Re-opening after migration (with existing .v2.bak file) must remain clean.
+        let reopened = Database::open(&db_file).expect("reopen after migration must succeed");
+        assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        drop(reopened);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_legacy_schema_v0_to_current_version() {
+        let dir = std::env::temp_dir().join(format!("kc-mig-v0-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_file = dir.join("kanalcast.db");
+
+        {
+            let conn = Connection::open(&db_file).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    root_dir TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE scheduled_jobs (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    platform TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    scheduled_for TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE content_templates (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE studio_workspaces (
+                    project_id TEXT PRIMARY KEY,
+                    state_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                PRAGMA user_version = 0;
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = Database::open(&db_file).expect("v0 -> v4 migration must succeed");
+        assert_eq!(db.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        drop(db);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
