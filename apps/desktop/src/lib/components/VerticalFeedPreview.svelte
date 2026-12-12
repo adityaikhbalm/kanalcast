@@ -3,20 +3,36 @@
   import { formatDuration, mediaUrlFromPath } from '../api';
   import { i18n } from '../i18n/index.svelte';
   import { releaseOnDestroy, releaseVideoEl } from '../media';
-  import type { ClipResult } from '../types';
+  import { parseSrtBlocks } from '../srt';
+  import type { ClipResult, MontageSegment } from '../types';
   import Icon from './Icon.svelte';
 
   interface Props {
     platformLabel: string;
     caption: string;
     renderedClip?: ClipResult | null;
+    sourceVideoPath?: string | null;
+    clipStart?: number;
+    clipEnd?: number;
+    montageSegments?: MontageSegment[];
+    clipCropMode?: string;
+    clipPanX?: number;
     thumbPath: string | null;
     durationSec: number;
+    burnSubtitles?: boolean;
     karaokeEnabled: boolean;
     subtitleStyle: string;
+    subtitleFont?: string;
+    subtitlePosition?: string;
+    subtitleFontSize?: number;
+    subtitleMaxWords?: number;
     autoTrackEnabled: boolean;
     sampleSubtitleLine?: string;
     hookBannerText?: string;
+    hookBannerSec?: number;
+    outroCtaText?: string;
+    srtSubtitles?: string;
+    renderDirty?: boolean;
     isActive?: boolean;
     lazyPreload?: boolean;
     onPlay?: () => void;
@@ -28,13 +44,28 @@
     platformLabel,
     caption,
     renderedClip = null,
+    sourceVideoPath = null,
+    clipStart = 0,
+    clipEnd = 0,
+    montageSegments = [],
+    clipCropMode = 'center_crop',
+    clipPanX = 0,
     thumbPath,
     durationSec,
+    burnSubtitles = true,
     karaokeEnabled,
     subtitleStyle,
+    subtitleFont = 'Segoe UI',
+    subtitlePosition = 'bottom_safe',
+    subtitleFontSize = 60,
+    subtitleMaxWords = 4,
     autoTrackEnabled,
     sampleSubtitleLine = '',
     hookBannerText = '',
+    hookBannerSec = 3.2,
+    outroCtaText = '',
+    srtSubtitles = '',
+    renderDirty = false,
     isActive = true,
     lazyPreload = false,
     onPlay,
@@ -44,8 +75,14 @@
 
   let showOverlay = $state(true);
   let safeZonePreset = $state<'all' | 'shorts' | 'tiktok' | 'reels'>('all');
+  let previewMode = $state<'live' | 'rendered'>('live');
   let videoEl: HTMLVideoElement | null = $state(null);
   let pendingPlay = false;
+  let isPlaying = $state(false);
+  let activeRangeIdx = $state(0);
+  let liveAbsSec = $state(0);
+  let lastRenderedUrl: string | null = null;
+  let lastDirty = false;
 
   const SAFE_ZONE_BOUNDS: Record<
     'all' | 'shorts' | 'tiktok' | 'reels',
@@ -62,14 +99,71 @@
     releaseVideoEl(videoEl);
   }
 
+  let renderedVideoUrl = $derived(mediaUrlFromPath(renderedClip?.output_path ?? null));
+  let sourceVideoUrl = $derived(mediaUrlFromPath(sourceVideoPath ?? null));
+  let isLiveMode = $derived(previewMode === 'live' || !renderedVideoUrl);
+  let videoUrl = $derived(previewMode === 'rendered' && renderedVideoUrl ? renderedVideoUrl : sourceVideoUrl);
+  let thumbUrl = $derived(mediaUrlFromPath(thumbPath));
+  let headline = $derived(caption.trim().split('\n')[0] || '');
+
+  let activeRanges = $derived.by(() => {
+    if (montageSegments.length >= 2) {
+      const valid = montageSegments
+        .filter((s) => Number.isFinite(s.start_sec) && Number.isFinite(s.end_sec) && s.end_sec > s.start_sec)
+        .map((s) => ({ start: Math.max(0, s.start_sec), end: s.end_sec }));
+      if (valid.length >= 2) return valid;
+    }
+    const s = Math.max(0, clipStart);
+    const e = clipEnd > s ? clipEnd : s + Math.max(1, durationSec);
+    return [{ start: s, end: e }];
+  });
+  let firstRangeStart = $derived(activeRanges[0]?.start ?? 0);
+  let liveTotalDur = $derived(
+    Math.max(
+      1,
+      activeRanges.reduce((acc, r) => acc + Math.max(0, r.end - r.start), 0),
+    ),
+  );
+  let displayDurationSec = $derived(isLiveMode ? liveTotalDur : durationSec);
+
+  $effect(() => {
+    const curUrl = renderedVideoUrl;
+    if (curUrl !== lastRenderedUrl) {
+      lastRenderedUrl = curUrl;
+      previewMode = curUrl && !renderDirty ? 'rendered' : 'live';
+    }
+  });
+
+  $effect(() => {
+    if (renderDirty && !lastDirty && sourceVideoUrl) {
+      previewMode = 'live';
+    }
+    lastDirty = renderDirty;
+  });
+
   $effect(() => {
     void videoUrl;
     pendingPlay = false;
+    isPlaying = false;
+    activeRangeIdx = 0;
+    liveAbsSec = isLiveMode ? firstRangeStart : 0;
+  });
+
+  $effect(() => {
+    const start = firstRangeStart;
+    void activeRanges;
+    if (!isLiveMode) return;
+    activeRangeIdx = 0;
+    liveAbsSec = start;
+    if (videoEl && videoEl.readyState >= 1 && videoEl.paused) {
+      videoEl.currentTime = start;
+    }
   });
 
   $effect(() => {
     if (!isActive) {
       pendingPlay = false;
+      isPlaying = false;
       releaseVideoDecoder();
     }
   });
@@ -89,6 +183,14 @@
   export function togglePlay() {
     if (!videoEl) return;
     if (videoEl.paused) {
+      if (isLiveMode) {
+        const cur = activeRanges[activeRangeIdx] ?? activeRanges[0];
+        if (cur && (videoEl.currentTime < cur.start - 0.15 || videoEl.currentTime >= cur.end - 0.05)) {
+          activeRangeIdx = 0;
+          videoEl.currentTime = firstRangeStart;
+          liveAbsSec = firstRangeStart;
+        }
+      }
       void videoEl.play().catch(() => {});
     } else {
       videoEl.pause();
@@ -106,28 +208,154 @@
       return;
     }
     pendingPlay = false;
-    videoEl.currentTime = 0;
+    activeRangeIdx = 0;
+    videoEl.currentTime = isLiveMode ? firstRangeStart : 0;
+    liveAbsSec = isLiveMode ? firstRangeStart : 0;
     void videoEl.play().catch(() => {});
   }
 
   function handleLoadedMetadata() {
+    if (isLiveMode && videoEl && !pendingPlay && firstRangeStart > 0) {
+      videoEl.currentTime = firstRangeStart;
+      liveAbsSec = firstRangeStart;
+    }
     if (pendingPlay && videoEl && isActive) {
       pendingPlay = false;
-      videoEl.currentTime = 0;
+      activeRangeIdx = 0;
+      videoEl.currentTime = isLiveMode ? firstRangeStart : 0;
+      liveAbsSec = isLiveMode ? firstRangeStart : 0;
       void videoEl.play().catch(() => {});
     }
   }
 
-  let videoUrl = $derived(mediaUrlFromPath(renderedClip?.output_path ?? null));
-  let thumbUrl = $derived(mediaUrlFromPath(thumbPath));
-  let headline = $derived(caption.trim().split('\n')[0] || '');
+  function handleVideoPlay() {
+    if (isLiveMode && videoEl) {
+      const cur = activeRanges[activeRangeIdx] ?? activeRanges[0];
+      if (cur && (videoEl.currentTime < cur.start - 0.15 || videoEl.currentTime >= cur.end - 0.05)) {
+        activeRangeIdx = 0;
+        videoEl.currentTime = firstRangeStart;
+        liveAbsSec = firstRangeStart;
+      }
+    }
+    isPlaying = true;
+    onPlay?.();
+  }
+
+  function handleTimeUpdate() {
+    if (!videoEl) return;
+    liveAbsSec = videoEl.currentTime;
+    if (!isLiveMode) return;
+    const cur = activeRanges[activeRangeIdx] ?? activeRanges[0];
+    if (!cur) return;
+    if (videoEl.currentTime >= cur.end - 0.04) {
+      if (activeRangeIdx + 1 < activeRanges.length) {
+        activeRangeIdx += 1;
+        const nextRange = activeRanges[activeRangeIdx];
+        videoEl.currentTime = nextRange.start;
+        liveAbsSec = nextRange.start;
+      } else {
+        videoEl.pause();
+        activeRangeIdx = 0;
+        videoEl.currentTime = firstRangeStart;
+        liveAbsSec = firstRangeStart;
+        isPlaying = false;
+      }
+    }
+  }
+
+  let parsedCues = $derived.by(() => (srtSubtitles.trim() ? parseSrtBlocks(srtSubtitles) : []));
+  let liveRelSec = $derived.by(() => {
+    let prior = 0;
+    for (let i = 0; i < activeRangeIdx && i < activeRanges.length; i += 1) {
+      prior += Math.max(0, activeRanges[i].end - activeRanges[i].start);
+    }
+    const cur = activeRanges[activeRangeIdx] ?? activeRanges[0];
+    if (!cur) return prior;
+    return prior + Math.max(0, Math.min(cur.end - cur.start, liveAbsSec - cur.start));
+  });
+
+  let activeLiveCue = $derived.by(() => {
+    if (parsedCues.length === 0) return null;
+    const cur = activeRanges[activeRangeIdx] ?? activeRanges[0];
+    const rangeStart = cur?.start ?? firstRangeStart;
+    const rangeEnd = cur?.end ?? rangeStart;
+    const t = isPlaying ? liveAbsSec : Math.max(liveAbsSec, rangeStart);
+    const exact = parsedCues.find((c) => t >= c.startSec && t <= c.endSec);
+    if (exact) return exact;
+    if (!isPlaying) {
+      return (
+        parsedCues.find((c) => c.endSec >= rangeStart && (rangeEnd <= rangeStart || c.startSec <= rangeEnd)) ??
+        parsedCues[0]
+      );
+    }
+    return null;
+  });
+
   let previewWords = $derived.by(() => {
+    const maxW = Math.max(1, Math.min(6, subtitleMaxWords));
+    if (activeLiveCue) {
+      const words = activeLiveCue.text.split(/\s+/).filter(Boolean);
+      if (words.length <= maxW) return words;
+      const cueSpan = Math.max(0.2, activeLiveCue.endSec - activeLiveCue.startSec);
+      const frac = Math.min(0.999, Math.max(0, (liveAbsSec - activeLiveCue.startSec) / cueSpan));
+      const chunkCount = Math.ceil(words.length / maxW);
+      const chunkIdx = Math.min(chunkCount - 1, Math.floor(frac * chunkCount));
+      return words.slice(chunkIdx * maxW, (chunkIdx + 1) * maxW);
+    }
     const raw = sampleSubtitleLine.trim();
     if (raw) {
-      return raw.split(/\s+/).slice(0, 4);
+      return raw.split(/\s+/).slice(0, maxW);
     }
-    return [...i18n.t.studio.previewSampleWords];
+    return i18n.t.studio.previewSampleWords.slice(0, maxW);
   });
+
+  let isClassicStyle = $derived(subtitleStyle === 'classic');
+  let activeWordIdx = $derived.by(() => {
+    if (!karaokeEnabled || isClassicStyle || previewWords.length === 0) return -1;
+    if (activeLiveCue && isPlaying) {
+      const span = Math.max(0.2, activeLiveCue.endSec - activeLiveCue.startSec);
+      const frac = Math.min(0.999, Math.max(0, (liveAbsSec - activeLiveCue.startSec) / span));
+      return Math.min(previewWords.length - 1, Math.floor(frac * previewWords.length));
+    }
+    return Math.min(1, previewWords.length - 1);
+  });
+
+  let showLiveHook = $derived(
+    isLiveMode && Boolean(hookBannerText.trim()) && (!isPlaying || liveRelSec <= hookBannerSec),
+  );
+  let showLiveOutro = $derived(
+    isLiveMode &&
+      Boolean(outroCtaText.trim()) &&
+      (!isPlaying || liveRelSec >= Math.max(0, liveTotalDur - 2.4)),
+  );
+  let showLiveSub = $derived(isLiveMode && burnSubtitles && previewWords.length > 0);
+  let liveVideoStyle = $derived(
+    !isLiveMode
+      ? ''
+      : clipCropMode === 'pad_blur'
+        ? 'object-fit: contain; background: radial-gradient(circle at center, #1a2130 0%, #090c12 100%);'
+        : `object-fit: cover; object-position: ${Math.round(50 + clipPanX * 35)}% 50%;`,
+  );
+  let subPosClass = $derived(
+    subtitlePosition === 'middle'
+      ? 'pos-middle'
+      : subtitlePosition === 'upper_mid'
+        ? 'pos-upper'
+        : 'pos-bottom',
+  );
+  let outroPosClass = $derived(subtitlePosition === 'middle' ? 'outro-lower' : 'outro-center');
+  let subStyleClass = $derived(
+    subtitleStyle === 'box'
+      ? 'box'
+      : subtitleStyle === 'amber'
+        ? 'amber'
+        : subtitleStyle === 'classic'
+          ? 'classic'
+          : subtitleStyle === 'karaoke'
+            ? 'teal'
+            : 'cobalt',
+  );
+  let scaledSubPx = $derived(Math.max(8, Math.min(16, Math.round(subtitleFontSize * (196 / 1080)))));
 </script>
 
 <section class="vprev-embedded">
@@ -146,14 +374,18 @@
             use:releaseOnDestroy
             src={isActive ? videoUrl : undefined}
             preload={lazyPreload ? 'none' : 'metadata'}
-            poster={thumbUrl ?? undefined}
+            poster={!isLiveMode ? (thumbUrl ?? undefined) : undefined}
             controls
             playsinline
             width="180"
             height="320"
             class="phone-video"
+            style={liveVideoStyle}
             onloadedmetadata={handleLoadedMetadata}
-            onplay={() => onPlay?.()}
+            ontimeupdate={handleTimeUpdate}
+            onplay={handleVideoPlay}
+            onpause={() => (isPlaying = false)}
+            onended={() => (isPlaying = false)}
           >
             <track kind="captions" />
           </video>
@@ -163,6 +395,33 @@
         <div class="phone-empty">
           <Icon name="film" size={20} />
           <span class="mono">9:16</span>
+        </div>
+      {/if}
+
+      {#if showLiveHook}
+        <div class="phone-hook" style={`font-family: "${subtitleFont}", sans-serif;`}>
+          {hookBannerText.trim().slice(0, 56)}
+        </div>
+      {/if}
+
+      {#if showLiveOutro}
+        <div class="phone-outro {outroPosClass}" style={`font-family: "${subtitleFont}", sans-serif;`}>
+          {outroCtaText.trim().slice(0, 56)}
+        </div>
+      {/if}
+
+      {#if showLiveSub}
+        <div
+          class="phone-sub {subPosClass} {subStyleClass}"
+          style={`font-family: "${subtitleFont}", sans-serif; font-size: ${scaledSubPx}px;`}
+        >
+          {#each previewWords as w, idx}
+            {#if idx === activeWordIdx}
+              <strong class="active-word">{w}</strong>
+            {:else}
+              <span>{w}</span>
+            {/if}
+          {/each}
         </div>
       {/if}
 
@@ -190,32 +449,8 @@
 
         <div class="phone-top mono">
           <span>{platformLabel}</span>
-          <span>{formatDuration(durationSec)}</span>
+          <span>{formatDuration(displayDurationSec)}</span>
         </div>
-
-        {#if !videoUrl && hookBannerText.trim()}
-          <div class="phone-hook">{hookBannerText.trim().slice(0, 48)}</div>
-        {/if}
-
-        {#if !videoUrl && karaokeEnabled}
-          <div
-            class="phone-sub {subtitleStyle === 'amber' || subtitleStyle === 'box'
-              ? 'amber'
-              : subtitleStyle === 'classic'
-                ? 'classic'
-                : subtitleStyle === 'karaoke'
-                  ? 'teal'
-                  : 'cobalt'}"
-          >
-            {#each previewWords as w, idx}
-              {#if idx === 1}
-                <strong class="active-word">{w}</strong>
-              {:else}
-                <span>{w}</span>
-              {/if}
-            {/each}
-          </div>
-        {/if}
 
         <div class="phone-rail" aria-hidden="true">
           <span class="rail-dot"></span>
@@ -230,20 +465,50 @@
     </div>
 
     <div class="vprev-notes">
+      {#if renderedVideoUrl && sourceVideoUrl}
+        <div class="sz-preset-row" role="group" aria-label={i18n.t.studio.verticalPreviewHeading}>
+          <button
+            type="button"
+            class="sz-pill {previewMode === 'live' ? 'active' : ''}"
+            aria-pressed={previewMode === 'live'}
+            onclick={() => (previewMode = 'live')}
+          >
+            {i18n.t.studio.previewLiveTab}
+          </button>
+          <button
+            type="button"
+            class="sz-pill {previewMode === 'rendered' ? 'active' : ''}"
+            aria-pressed={previewMode === 'rendered'}
+            onclick={() => (previewMode = 'rendered')}
+          >
+            {i18n.t.studio.previewRenderedTab}
+          </button>
+        </div>
+      {/if}
+
       <div class="note-item">
         <strong>
           {renderedClip ? `${renderedClip.width}x${renderedClip.height}` : '1080x1920'} (9:16)
         </strong>
         <span>
-          {formatDuration(durationSec)} · BT.709 · -14 LUFS
-          {#if renderedClip?.size_bytes}
+          {formatDuration(displayDurationSec)} · BT.709 · -14 LUFS
+          {#if !isLiveMode && renderedClip?.size_bytes}
             · {(renderedClip.size_bytes / 1048576).toFixed(1)} MB
           {/if}
         </span>
       </div>
 
+      {#if renderDirty}
+        <div class="vprev-dirty-banner" role="status">
+          <Icon name="alert" size={13} />
+          <span>{i18n.t.studio.renderDirtyBanner}</span>
+        </div>
+      {/if}
+
       {#if videoUrl}
-        <p class="vprev-hint">{i18n.t.studio.playRenderedHint}</p>
+        <p class="vprev-hint">
+          {isLiveMode ? i18n.t.studio.playLiveDraftHint : i18n.t.studio.playRenderedHint}
+        </p>
       {/if}
 
       <div class="telemetry-chips">
@@ -489,11 +754,11 @@
 
   .phone-hook {
     position: absolute;
-    top: 42px;
+    top: 12%;
     left: 12px;
     right: 26px;
     text-align: center;
-    font-size: 10px;
+    font-size: 9.5px;
     font-weight: 800;
     color: #f3f5f8;
     background: rgba(16, 19, 24, 0.88);
@@ -501,25 +766,75 @@
     padding: 4px 6px;
     border-radius: 6px;
     pointer-events: none;
+    z-index: 2;
+  }
+
+  .phone-outro {
+    position: absolute;
+    left: 12px;
+    right: 26px;
+    text-align: center;
+    font-size: 9.5px;
+    font-weight: 800;
+    color: #f5b841;
+    background: rgba(16, 19, 24, 0.88);
+    border: 1px solid rgba(245, 184, 65, 0.65);
+    padding: 4px 6px;
+    border-radius: 6px;
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .phone-outro.outro-center {
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .phone-outro.outro-lower {
+    bottom: 13.5%;
   }
 
   .phone-sub {
     position: absolute;
     left: 10px;
-    right: 28px;
-    bottom: 82px;
+    right: 26px;
     text-align: center;
     font-size: 11px;
-    font-weight: 700;
+    font-weight: 800;
     color: #f3f5f8;
-    background: rgba(8, 10, 14, 0.78);
-    padding: 4px 6px;
+    background: transparent;
+    text-shadow:
+      -1px -1px 0 #120e0c,
+      1px -1px 0 #120e0c,
+      -1px 1px 0 #120e0c,
+      1px 1px 0 #120e0c,
+      0 2px 4px rgba(0, 0, 0, 0.75);
+    padding: 3px 5px;
     border-radius: 5px;
     display: flex;
     justify-content: center;
     flex-wrap: wrap;
     gap: 4px;
     pointer-events: none;
+    z-index: 2;
+  }
+
+  .phone-sub.box {
+    background: rgba(16, 19, 24, 0.9);
+    text-shadow: none;
+  }
+
+  .phone-sub.pos-bottom {
+    bottom: 21.9%;
+  }
+
+  .phone-sub.pos-middle {
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .phone-sub.pos-upper {
+    bottom: 35.4%;
   }
 
   .phone-sub.cobalt .active-word {
@@ -530,8 +845,26 @@
     color: #2dd4bf;
   }
 
-  .phone-sub.amber .active-word {
+  .phone-sub.amber .active-word,
+  .phone-sub.box .active-word {
     color: #f5b841;
+  }
+
+  .phone-sub.classic .active-word {
+    color: #f3f5f8;
+  }
+
+  .vprev-dirty-banner {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    border: 1px solid rgba(217, 119, 6, 0.35);
+    color: var(--text-primary);
+    font-size: 11px;
+    line-height: 1.35;
   }
 
   .phone-rail {

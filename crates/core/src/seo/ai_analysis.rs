@@ -4,8 +4,9 @@ use super::utterances::{
     refine_segment_with_pauses, snap_sec_range_to_utterances, TranscriptUtterance,
 };
 use super::packaging::{
-    build_chapters_block, format_youtube_timestamp, is_generic_filename_label, score_title,
-    suggest_clips, trim_youtube_tags, truncate_on_word_boundary, youtube_tags_char_count,
+    build_chapters_block, format_youtube_timestamp, is_generic_filename_label,
+    score_title_localized, suggest_clips, trim_youtube_tags, truncate_on_word_boundary,
+    youtube_tags_char_count,
 };
 use crate::config::AppConfig;
 use crate::error::Result;
@@ -884,15 +885,15 @@ pub async fn detect_chapters_from_srt(
         .or_else(|| project.chapters.last().map(|c| c.end_sec))
         .unwrap_or(60.0);
     let is_en = resolve_content_is_english(cfg);
-    let sampled = build_sampled_srt_for_llm(srt_content, 12_000);
+    let sampled = build_sampled_srt_for_llm(srt_content, 18_000);
     if sampled.is_empty() || total_dur < 35.0 {
         return Ok(project.chapters.clone());
     }
 
     let lang_hint = if is_en {
-        "Write chapter titles in crisp, natural English (2-6 words each, grounded strictly in the spoken transcript, zero buzzwords, never use em dash)."
+        "Write chapter titles in crisp, natural English (3-7 words each, specific and intriguing, grounded strictly in the spoken transcript, avoid generic labels like 'Introduction' or 'Conclusion', zero buzzwords, never use em dash)."
     } else {
-        "Tulis judul bab dalam Bahasa Indonesia alami singkat (2-6 kata, berdasarkan isi pembicaraan di transkrip, tanpa buzzword klise, jangan pakai em dash)."
+        "Tulis judul bab dalam Bahasa Indonesia alami yang spesifik dan memicu rasa ingin tahu (3-7 kata per bab, berdasar isi pembicaraan di transkrip, hindari judul generik seperti 'Pembukaan' atau 'Penutup', tanpa buzzword klise, jangan pakai em dash)."
     };
     let file_note = if is_generic_filename_label(&project.name) {
         "(generic filename, ignore completely)".to_string()
@@ -901,14 +902,14 @@ pub async fn detect_chapters_from_srt(
     };
     let prompt = format!(
         "You are an expert YouTube video editor creating topic chapters directly from a spoken video transcript.\n\
-         File/project label (LOW PRIORITY reference only; derive chapters strictly from what is spoken in the transcript): {file_note}\n\
+         Episode/project topic reference (use only to understand overarching subject): {file_note}\n\
          Total duration: {:.1} seconds.\n\
          {lang_hint}\n\
          Timestamped transcript:\n{sampled}\n\n\
-         Segment the entire video into 3 to 8 concrete topic chapters covering 00:00 through the conclusion.\n\
+         Segment the entire video into 3 to 8 concrete topic chapters covering 00:00 through the conclusion, ensuring middle and late sections are accurately represented.\n\
          Rules: first chapter MUST start at start_sec: 0, timestamps must increase monotonically, and each chapter must be at least 15 seconds apart.\n\
          Return STRICT JSON ONLY:\n\
-         {{\"chapters\": [{{\"start_sec\": 0, \"title\": \"Opening Context\"}}]}}",
+         {{\"chapters\": [{{\"start_sec\": 0, \"title\": \"Specific Segment Topic\"}}]}}",
         total_dur
     );
 
@@ -957,22 +958,23 @@ pub(super) fn build_seo_enhance_prompt(
         .or_else(|| project.chapters.last().map(|c| c.end_sec))
         .unwrap_or(60.0);
     let is_en = resolve_content_is_english(cfg);
-    let sampled_srt = build_sampled_srt_for_llm(&base.srt_subtitles, 14_000);
+    let sampled_srt = build_sampled_srt_for_llm(&base.srt_subtitles, 22_000);
     let transcript_block = if !sampled_srt.is_empty() {
         format!("PRIMARY SOURCE OF TRUTH - Timestamped Spoken Transcript:\n{sampled_srt}")
     } else if !project.narration_text.trim().is_empty() {
         format!(
             "PRIMARY SOURCE OF TRUTH - Spoken Narration Transcript:\n{}",
-            project.narration_text.chars().take(8000).collect::<String>()
+            project.narration_text.chars().take(12_000).collect::<String>()
         )
     } else {
         "No transcript available yet; rely cautiously on existing chapter markers without inventing details.".into()
     };
 
+    let is_long_form = total_dur >= 180.0;
     let can_refine_chapters = !sampled_srt.is_empty() && total_dur >= 35.0;
     let chapters_instruction = if can_refine_chapters {
         format!(
-            "CHAPTERS: Derive 3 to 8 concrete YouTube chapters covering 0..{:.0}s directly from the [MM:SS] spoken transcript (never copy a raw filename). Return them in JSON `chapters`: [{{\"start_sec\": 0, \"title\": \"...\"}}] AND list those exact `MM:SS Title` lines inside `youtube_description`.",
+            "CHAPTERS: Derive 3 to 8 concrete, intriguing YouTube chapters (3-7 words each, no generic 'Pembukaan'/'Introduction'/'Penutup') covering 0..{:.0}s directly from the [MM:SS] spoken transcript (beginning, middle, and ending). Return them in JSON `chapters`: [{{\"start_sec\": 0, \"title\": \"...\"}}] AND include those exact `MM:SS Title` lines inside `youtube_description`.",
             total_dur
         )
     } else {
@@ -987,30 +989,43 @@ pub(super) fn build_seo_enhance_prompt(
         "Tulis semua judul, deskripsi, daftar bab, tag, teks Shorts, caption, dan Threads dalam Bahasa Indonesia alami seperti kreator manusia (jangan pernah pakai em dash)."
     };
 
-    let filename_ref = if is_generic_filename_label(&project.name) {
-        format!("{} (generic camera/draft filename - DO NOT copy into titles or tags)", project.name)
+    let is_generic_name = is_generic_filename_label(&project.name);
+    let topic_context_block = if is_generic_name {
+        format!(
+            "Source filename/project label (LOW PRIORITY reference only; ignore completely because it is a generic camera/draft filename): {}",
+            project.name
+        )
     } else {
-        project.name.clone()
+        format!(
+            "CORE EPISODE TOPIC / PROJECT NAME: \"{}\"\n\
+             IMPORTANT TOPIC RULE: This project name represents the creator's overarching subject/search theme. Keep its main search keywords (for example core nouns/subjects like UFO, AI, etc. when consistent with the transcript) visible in `primary_title`, `alt_titles`, the opening 150 chars of `youtube_description`, and `youtube_tags` so viewers searching that main topic can find the video. Do NOT copy raw formatting like underscores or 'MASTER', and do NOT drop the main subject for an overly obscure detail.",
+            project.name
+        )
+    };
+    let desc_spec = if is_long_form {
+        "youtube_description (string: Paragraph 1 = 2 punchy SEO hook sentences placing the core topic keywords in the first 150 chars without spoiling the ending; Paragraph 2 = 3-4 engaging sentences summarizing key facts/mysteries from the transcript + 1 open discussion question; followed by the `MM:SS` chapters list and 3-5 niche hashtags)"
+    } else {
+        "youtube_description (string: 2-3 tight summary sentences placing core search keywords upfront + chapters list if applicable + 3-4 relevant hashtags)"
     };
 
     let prompt = format!(
-        "You are an experienced human YouTube & short-form editor writing metadata strictly from the spoken video content.\n\n\
+        "You are an experienced human YouTube & short-form strategist writing high-CTR, search-discoverable metadata strictly grounded in the spoken video content.\n\n\
+         {topic_context_block}\n\n\
          {transcript_block}\n\n\
-         Source filename/project label (LOW PRIORITY reference only; ignore completely if generic or different from what speakers actually discuss): {filename_ref}\n\
          Total duration: {:.1} seconds.\n\
          {lang_rule}{style_block}\n\
-         STRICT ANTI-SLOP & GROUNDING RULES:\n\
+         STRICT ANTI-SLOP, ANTI-SPOILER & GROUNDING RULES:\n\
          - Ground EVERY title, description, chapter, tag, Shorts title/description, and caption ONLY in real topics, arguments, examples, and facts spoken in the transcript above. NEVER invent stats, claims, or topics.\n\
-         - NEVER mirror the raw filename if better specific angles exist inside the spoken audio.\n\
+         - ANTI-SPOILER TITLE RULE: Never spoil or give away the final twist/debunk/conclusion right in the title (avoid flat summaries like 'X Bukan Y'). Build an authentic curiosity gap, contrast, mystery, or stakes that makes the viewer want to click and watch.\n\
          - FORBIDDEN AI SLOP PHRASES: \"Pembahasan Lengkap\", \"Bedah Tuntas\", \"Di era digital\", \"Mari kita selami\", \"Rahasia di balik\", \"Kunci sukses\", \"Simak sampai habis\", \"Bagian mana yang paling relevan\", \"Everything You Need to Know\", \"Full Breakdown\", \"In today's fast-paced world\", \"Let's dive in\", \"Unlock\", \"Elevate\", \"Game-changer\", \"Delve\".\n\
          - Keep hooks sharp, concrete, and conversational; avoid filler fluff, excessive emojis, and em dashes.\n\n\
          {chapters_instruction}\n\n\
          Return ONLY valid JSON with keys:\n\
-         - primary_title (string, 40-62 chars, specific curiosity hook grounded in transcript)\n\
-         - alt_titles (array of 3 genuinely different title angles)\n\
+         - primary_title (string, 42-64 chars, strong curiosity hook + main topic/search keyword grounded in transcript, no ending spoiler)\n\
+         - alt_titles (array of 3 genuinely different CTR angles: e.g. curiosity question, contrast/paradox hook, and specific fact/number hook, each keeping the core topic discoverable)\n\
          - chapters (optional array of {{\"start_sec\": number, \"title\": string}} starting at 0)\n\
-         - youtube_description (string: 2-3 tight summary sentences referencing real transcript takeaways + chapters list + 3 relevant hashtags)\n\
-         - youtube_tags (array of 12-18 concrete search tags from spoken topics, total <= 480 chars)\n\
+         - {desc_spec}\n\
+         - youtube_tags (array of 15-22 high-intent search tags mixing broad core topic terms, specific entities/events from transcript, and multi-word long-tail search queries, total 380-480 chars)\n\
          - shorts_title (string <= 75 chars, punchy vertical hook distinct from primary_title)\n\
          - shorts_description (string, 1-3 direct sentences + #Shorts + 3 niche hashtags)\n\
          - instagram_caption (string <= 1400 chars, value takeaway + natural question + 4-5 hashtags)\n\
@@ -1087,7 +1102,11 @@ pub async fn enhance_seo_with_llm(
             }
         }
     }
-    out.title_variants = titles.iter().map(|t| score_title(t)).collect();
+    let title_lang = if is_en { "en" } else { "id" };
+    out.title_variants = titles
+        .iter()
+        .map(|t| score_title_localized(t, title_lang))
+        .collect();
     out.title_variants.sort_by_key(|t| std::cmp::Reverse(t.score));
 
     if let Some(d) = parsed["youtube_description"].as_str() {

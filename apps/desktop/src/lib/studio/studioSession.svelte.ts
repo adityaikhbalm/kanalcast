@@ -190,6 +190,45 @@ export class StudioSession {
   readonly activeVideoPath = $derived(this.activeMediaInfo.path);
   readonly activeSampleSubtitleLine = $derived(extractFirstSrtCue(this.seo?.srt_subtitles ?? ''));
 
+  private lastRenderedSignature = $state<string | null>(null);
+  readonly renderSettingsSignature = $derived(
+    JSON.stringify([
+      this.pro.burnSubtitles,
+      this.pro.karaokeSubtitles,
+      this.pro.subtitleStyle,
+      this.pro.subtitleFont,
+      this.pro.subtitlePosition,
+      this.pro.subtitleFontSize,
+      this.pro.subtitleMaxWords,
+      this.pro.hookBannerText,
+      this.pro.hookBannerSec,
+      this.pro.outroCtaText,
+      this.pro.removeSilence,
+      this.pro.voiceEnhance,
+      this.pro.showProgressBar,
+      this.pro.watermarkPath,
+      this.pro.watermarkOpacity,
+      this.pro.watermarkPosition,
+      this.clips.clipCropMode,
+      this.clips.clipPanX,
+      this.clips.autoTrackFace,
+      this.clips.clipBuilderMode,
+      Math.round(this.clips.clipStart * 10),
+      Math.round(this.clips.clipEnd * 10),
+      this.clips.montageTransition,
+      this.clips.montageSegments.map(
+        (s) => `${Math.round(s.start_sec * 10)}-${Math.round(s.end_sec * 10)}`,
+      ),
+    ]),
+  );
+  readonly renderSettingsDirty = $derived(
+    Boolean(
+      this.clips.renderedClip &&
+        this.lastRenderedSignature !== null &&
+        this.lastRenderedSignature !== this.renderSettingsSignature,
+    ),
+  );
+
   readonly canPublish = $derived(
     this.composer.activeTarget === 'threads'
       ? this.composer.thAttachVideo
@@ -590,6 +629,7 @@ export class StudioSession {
       this.lastSavedFingerprint = freshPayload
         ? hashStudioFingerprint(buildStudioDirtyFingerprint(freshPayload))
         : '';
+      this.lastRenderedSignature = this.clips.renderedClip ? this.renderSettingsSignature : null;
       this.saveIndicator = 'saved';
     } finally {
       this.hydratingWorkspace = false;
@@ -658,6 +698,7 @@ export class StudioSession {
         this.clips.clipEnd = Math.min(45, imported.probe.duration_sec);
       }
       this.lastSavedFingerprint = '';
+      this.lastRenderedSignature = null;
       this.saveIndicator = 'idle';
     } finally {
       this.hydratingWorkspace = false;
@@ -704,6 +745,7 @@ export class StudioSession {
       this.composer.reset();
       this.clips.reset();
       this.lastSavedFingerprint = '';
+      this.lastRenderedSignature = null;
       this.saveIndicator = 'idle';
     } finally {
       this.hydratingWorkspace = false;
@@ -2085,6 +2127,7 @@ export class StudioSession {
 
   private registerRenderedClip(res: ClipResult) {
     this.clips.registerRenderedClip(res);
+    this.lastRenderedSignature = this.renderSettingsSignature;
     if (res.thumbnail_path && !this.composer.ytThumbPath) {
       this.composer.ytThumbPath = res.thumbnail_path;
     }

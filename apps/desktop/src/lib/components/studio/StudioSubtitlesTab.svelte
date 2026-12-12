@@ -8,20 +8,40 @@
     wordCount: number;
     hasSrt: boolean;
     subtitleEditorOpen: boolean;
+    renderDirty?: boolean;
     onToggleSubtitleEditor: () => void;
   }
 
-  let { pro, wordCount, hasSrt, subtitleEditorOpen, onToggleSubtitleEditor }: Props = $props();
+  let {
+    pro,
+    wordCount,
+    hasSrt,
+    subtitleEditorOpen,
+    renderDirty = false,
+    onToggleSubtitleEditor,
+  }: Props = $props();
 </script>
 
 <div class="pro-box">
   <div class="pro-body">
     <div class="pro-stack">
+      <p class="sub-ux-note">{i18n.t.studio.subtitlesRenderNote}</p>
+
+      {#if renderDirty}
+        <div class="render-dirty-note" role="status">
+          <Icon name="alert" size={14} />
+          <span>{i18n.t.studio.renderDirtyBanner}</span>
+        </div>
+      {/if}
+
       <div class="pro-row-between">
-        <label class="studio-check">
-          <input type="checkbox" bind:checked={pro.burnSubtitles} />
-          <span>{i18n.t.studio.burnSubtitles}</span>
-        </label>
+        <div>
+          <label class="studio-check">
+            <input type="checkbox" bind:checked={pro.burnSubtitles} />
+            <span>{i18n.t.studio.burnSubtitles}</span>
+          </label>
+          <p class="sub-ux-hint">{i18n.t.studio.burnSubtitlesHint}</p>
+        </div>
         <div class="inline-badges">
           {#if wordCount > 0}
             <span class="tag tag-accent mono">{i18n.t.studio.wordSyncBadge}</span>
@@ -216,6 +236,33 @@
   .pro-divider {
     height: 1px;
     background: var(--border);
+  }
+
+  .sub-ux-note {
+    margin: 0;
+    font-size: 11.5px;
+    line-height: 1.4;
+    color: var(--text-secondary);
+  }
+
+  .sub-ux-hint {
+    margin: 3px 0 0 22px;
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--text-muted);
+  }
+
+  .render-dirty-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--amber-soft);
+    border: 1px solid rgba(217, 119, 6, 0.35);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    line-height: 1.35;
   }
 
   @media (max-width: 720px) {
