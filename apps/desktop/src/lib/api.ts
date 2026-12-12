@@ -45,7 +45,7 @@ import type {
   WhisperStatus,
 } from './types';
 
-export const APP_VERSION = '0.4.3';
+export const APP_VERSION = '0.4.4';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;

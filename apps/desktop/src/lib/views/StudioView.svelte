@@ -447,15 +447,32 @@
                 : i18n.platformName(studio.composer.activeTarget)}
               caption={studio.composer.activeVerticalCaption}
               renderedClip={studio.clips.renderedClip}
+              sourceVideoPath={studio.project?.master_video_path ?? studio.project?.share_video_path ?? null}
+              clipStart={studio.clips.clipStart}
+              clipEnd={studio.clips.clipEnd}
+              montageSegments={studio.clips.clipBuilderMode === 'montage'
+                ? studio.clips.montageSegments
+                : []}
+              clipCropMode={studio.clips.clipCropMode}
+              clipPanX={studio.clips.clipPanX}
               thumbPath={studio.clips.renderedClip?.thumbnail_path ??
                 (studio.composer.ytThumbPath.trim() || null)}
               durationSec={studio.clips.renderedClip?.duration_sec ??
                 Math.max(1, studio.clips.clipEnd - studio.clips.clipStart)}
+              burnSubtitles={studio.pro.burnSubtitles}
               karaokeEnabled={studio.pro.burnSubtitles && studio.pro.karaokeSubtitles}
               subtitleStyle={studio.pro.subtitleStyle}
+              subtitleFont={studio.pro.subtitleFont}
+              subtitlePosition={studio.pro.subtitlePosition}
+              subtitleFontSize={studio.pro.subtitleFontSize}
+              subtitleMaxWords={studio.pro.subtitleMaxWords}
               autoTrackEnabled={studio.clips.autoTrackFace}
               sampleSubtitleLine={studio.activeSampleSubtitleLine}
               hookBannerText={studio.pro.hookBannerText}
+              hookBannerSec={studio.pro.hookBannerSec}
+              outroCtaText={studio.pro.outroCtaText}
+              srtSubtitles={studio.seo?.srt_subtitles ?? ''}
+              renderDirty={studio.renderSettingsDirty}
               onOpenFolder={(p) => void studio.openRenderedFolder(p)}
               onUseForPublish={studio.clips.renderedClip
                 ? () =>
@@ -597,6 +614,7 @@
               wordCount={studio.wordCount}
               hasSrt={Boolean(studio.seo?.srt_subtitles.trim())}
               subtitleEditorOpen={studio.subtitleEditorOpen}
+              renderDirty={studio.renderSettingsDirty}
               onToggleSubtitleEditor={() =>
                 (studio.subtitleEditorOpen = !studio.subtitleEditorOpen)}
             />

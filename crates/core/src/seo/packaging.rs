@@ -211,14 +211,14 @@ pub fn score_title_localized(title: &str, ui_language: &str) -> TitleScore {
     let mut strengths = Vec::new();
     let mut warnings = Vec::new();
 
-    // 1. Optimal length for YouTube mobile + desktop (42-65 chars)
+    // 1. Optimal length for YouTube mobile + desktop (38-65 chars)
     let mobile_truncated = char_count > 65;
-    if (38..=62).contains(&char_count) {
+    if (38..=65).contains(&char_count) {
         score += 14;
         strengths.push(if en {
-            "Ideal length (38-62 chars), fully readable on mobile feeds.".into()
+            "Ideal length (38-65 chars), fully readable on mobile feeds.".into()
         } else {
-            "Panjang ideal (38-62 karakter), terbaca utuh di layar HP.".into()
+            "Panjang ideal (38-65 karakter), terbaca utuh di layar HP.".into()
         });
     } else if char_count < 28 {
         score -= 10;

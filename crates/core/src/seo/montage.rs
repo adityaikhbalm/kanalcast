@@ -120,7 +120,29 @@ pub(crate) fn resolve_llm_montages_json(
                 });
             }
         }
-        let clean_segs = sanitize_montage_segments(&raw_segs, total_dur);
+        let mut clean_segs = sanitize_montage_segments(&raw_segs, total_dur);
+        // Merge nearly-adjacent chronological segments (< 1.0s gap) so we don't create
+        // jarring micro-jump-cuts when two consecutive scenes are right next to each other.
+        let mut merged_segs: Vec<MontageSegment> = Vec::with_capacity(clean_segs.len());
+        for seg in clean_segs.drain(..) {
+            if let Some(prev) = merged_segs.last_mut() {
+                let gap = seg.start_sec - prev.end_sec;
+                let combined_dur = seg.end_sec - prev.start_sec;
+                if (-0.25..0.02).contains(&gap) && combined_dur <= 22.0 {
+                    prev.end_sec = prev.end_sec.max(seg.end_sec);
+                    if !seg.note.is_empty() && !prev.note.contains(&seg.note) {
+                        if prev.note.is_empty() {
+                            prev.note = seg.note;
+                        } else {
+                            prev.note = format!("{} -> {}", prev.note, seg.note);
+                        }
+                    }
+                    continue;
+                }
+            }
+            merged_segs.push(seg);
+        }
+        clean_segs = merged_segs;
         if clean_segs.len() < 2 {
             continue;
         }
@@ -807,7 +829,7 @@ pub async fn detect_ai_highlight_montages_with_exclusions(
         .unwrap_or(60.0)
         .max(12.0);
     let utterances = build_utterances_from_transcript(srt_content, words, total_dur);
-    let sampled_utterances = format_utterances_for_llm(&utterances, audio_peaks, 18_000);
+    let sampled_utterances = format_utterances_for_llm(&utterances, audio_peaks, 24_000);
     let is_en = resolve_content_is_english(cfg);
     if sampled_utterances.trim().is_empty() && project.chapters.len() < 2 {
         return Ok(suggest_montages_offline_with_exclusions_localized(
@@ -874,14 +896,17 @@ pub async fn detect_ai_highlight_montages_with_exclusions(
     };
     let source_block = if !sampled_utterances.trim().is_empty() {
         format!(
-            "Indexed spoken utterances (each `uN` is a complete spoken clause/sentence):\n{sampled_utterances}\n\n\
+            "Indexed spoken utterances (each `uN` is a spoken clause/sentence):\n{sampled_utterances}\n\n\
              Design 2 or 3 distinct Highlight Montage compilations.\n\
-             Each montage MUST contain 3 to 5 non-overlapping scenes forming a cohesive story (Hook -> Core Point -> Climax -> Closing).\n\
-             CRITICAL CUT RULES:\n\
+             Each montage MUST contain 3 to 5 non-overlapping scenes forming a smooth, logical story arc (Hook -> Setup/Question -> Evidence/Twist -> Climax/Payoff).\n\
+             CRITICAL CUT & FLOW RULES:\n\
              - NEVER invent raw timestamps. Select ONLY exact utterance IDs (`start_id`, `end_id`, integers like 14 or \"u14\") from the list above.\n\
-             - Ensure every scene spans complete ideas (~4 to 16 seconds each, total ~25 to 58 seconds) and NEVER span across a `... (skipped) ...` gap.\n\
+             - COMPLETE THOUGHTS ONLY: `start_id` MUST begin at the start of a complete sentence/question (never mid-clause), and `end_id` MUST finish at a complete sentence or clear punchline.\n\
+             - SEAMLESS TRANSITIONS: Pick scenes whose ending line naturally sets up or contrasts with the opening line of the next scene so the viewer never feels an abrupt, disconnected jump.\n\
+             - Keep each scene ~5 to 18 seconds (total ~28 to 58 seconds), and NEVER span across a `... (skipped) ...` gap.\n\
+             - Use `\"transition\": \"crossfade\"` when jumping across distant sections of the video for smoother audio/visual flow, or `\"cut\"` for tight rapid hooks.\n\
              Return STRICT JSON ONLY:\n\
-             {{\"montages\": [{{\"label\": \"Short montage title\", \"reason\": \"Why this arc retains viewers\", \"score\": 94, \"transition\": \"cut\", \"segments\": [{{\"start_id\": \"u1\", \"end_id\": \"u3\", \"role\": \"Hook\", \"note\": \"Strong opening hook\"}}]}}]}}"
+             {{\"montages\": [{{\"label\": \"Short montage title\", \"reason\": \"Why this arc flows smoothly and retains viewers\", \"score\": 94, \"transition\": \"crossfade\", \"segments\": [{{\"start_id\": \"u1\", \"end_id\": \"u3\", \"role\": \"Hook\", \"note\": \"Complete opening question\"}}]}}]}}"
         )
     } else {
         let chaps = project

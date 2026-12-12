@@ -372,8 +372,8 @@ pub(super) fn refine_segment_with_pauses(
         .filter(|&(ss, se)| se >= raw_start - 0.30 && se >= ss)
         .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
     let mut refined_start = match lead_sil {
-        Some((ss, se)) => (se - 0.10).max(ss + 0.02),
-        None => raw_start - 0.10,
+        Some((ss, se)) => (se - 0.14).max(ss + 0.02),
+        None => raw_start - 0.12,
     };
     refined_start = refined_start.max(0.0);
     if start_idx > 0 {
@@ -385,12 +385,12 @@ pub(super) fn refine_segment_with_pauses(
     let tail_sil = silence_spans[tail_idx..]
         .iter()
         .copied()
-        .take_while(|&(ss, _)| ss <= raw_end + 0.35)
+        .take_while(|&(ss, _)| ss <= raw_end + 0.45)
         .filter(|&(ss, se)| se >= ss)
         .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let mut refined_end = match tail_sil {
-        Some((ss, se)) => (ss + 0.14).min(se - 0.02),
-        None => raw_end + 0.15,
+        Some((ss, se)) => (ss + 0.20).min(se - 0.02),
+        None => raw_end + 0.18,
     };
     refined_end = refined_end.min(total_dur.max(raw_end));
     if end_idx + 1 < utterances.len() {
@@ -463,31 +463,49 @@ pub(super) fn complete_utterance_boundaries(
     start_idx = start_idx.min(last_idx);
     end_idx = end_idx.min(last_idx);
 
-    // Prevent ending mid-sentence when the next utterance directly continues it.
+    // Prevent ending mid-sentence when the next utterance directly continues it,
+    // including dramatic mid-clause pauses (up to ~0.85s, or ~1.1s after a comma/colon).
     let mut steps = 0usize;
-    while steps < 2
-        && end_idx < last_idx
-        && !utterances[end_idx].ends_sentence
-        && (utterances[end_idx + 1].start_sec - utterances[end_idx].end_sec) < 0.45
-    {
+    while steps < 4 && end_idx < last_idx && !utterances[end_idx].ends_sentence {
+        let gap = utterances[end_idx + 1].start_sec - utterances[end_idx].end_sec;
+        let max_gap = if ends_with_clause_punct(&utterances[end_idx].text) {
+            1.10
+        } else {
+            0.85
+        };
+        if gap >= max_gap {
+            break;
+        }
         let next_dur = utterances[end_idx + 1].end_sec - utterances[start_idx].start_sec;
-        if next_dur > 18.0 {
+        if next_dur > 20.0 {
             break;
         }
         end_idx += 1;
         steps += 1;
     }
 
-    // Avoid starting directly on a dangling connector linked tightly to the prior incomplete clause.
-    if start_idx > 0
-        && !utterances[start_idx - 1].ends_sentence
-        && (utterances[start_idx].start_sec - utterances[start_idx - 1].end_sec) < 0.35
-        && is_dangling_connector(&utterances[start_idx].text)
-    {
+    // Avoid starting mid-sentence: if the prior utterance did not end a sentence and is tightly
+    // linked (or current utterance starts with a connector), walk back up to 2 utterances to a
+    // clean sentence start, or advance forward if pulling back would exceed duration budget.
+    let mut back_steps = 0usize;
+    while back_steps < 2 && start_idx > 0 && !utterances[start_idx - 1].ends_sentence {
+        let gap = utterances[start_idx].start_sec - utterances[start_idx - 1].end_sec;
+        let tightly_linked = gap < 0.55 || (gap < 0.85 && is_dangling_connector(&utterances[start_idx].text));
+        if !tightly_linked {
+            break;
+        }
         let pulled_dur = utterances[end_idx].end_sec - utterances[start_idx - 1].start_sec;
-        if pulled_dur <= 18.0 {
+        if pulled_dur <= 20.0 {
             start_idx -= 1;
-        } else if end_idx > start_idx
+            back_steps += 1;
+        } else {
+            break;
+        }
+    }
+    if start_idx > 0 && !utterances[start_idx - 1].ends_sentence {
+        let gap = utterances[start_idx].start_sec - utterances[start_idx - 1].end_sec;
+        if (gap < 0.45 || is_dangling_connector(&utterances[start_idx].text))
+            && end_idx > start_idx
             && (utterances[end_idx].end_sec - utterances[start_idx + 1].start_sec) >= 3.0
         {
             start_idx += 1;

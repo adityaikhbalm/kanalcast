@@ -748,7 +748,107 @@ Ini jawabannya.
         assert!(prompt.contains("PRIMARY SOURCE OF TRUTH"));
         assert!(prompt.contains("LOW PRIORITY reference only"));
         assert!(prompt.contains("STRICT ANTI-SLOP"));
+        assert!(prompt.contains("ANTI-SPOILER TITLE RULE"));
         assert!(prompt.contains("shorts_title"));
         assert!(prompt.contains("shorts_description"));
         assert!(prompt.contains("turbin kompresor"));
+    }
+
+    #[test]
+    fn seo_llm_prompt_preserves_non_generic_core_topic_and_long_form_rules() {
+        let mut srt = String::new();
+        for i in 0..8usize {
+            let s = i * 45;
+            srt.push_str(&format!(
+                "{}\n{} --> {}\nAnalisis video objek GoFast berkecepatan 40 knot dan fenomena efek paralaks.\n\n",
+                i + 1,
+                format_srt_time(s as f64),
+                format_srt_time((s + 40) as f64),
+            ));
+        }
+        let proj = ProjectImport {
+            id: "test-ufo".into(),
+            name: "Misteri UFO Dan Paradoks Fermi MASTER".into(),
+            root_dir: ".".into(),
+            master_video_path: None,
+            share_video_path: None,
+            narration_text: String::new(),
+            chapters: vec![],
+            recommended_clips: vec![],
+            probe: Some(crate::models::VideoProbe {
+                path: "ufo.mp4".into(),
+                width: 1920,
+                height: 1080,
+                duration_sec: 560.0,
+                fps: 30.0,
+                video_codec: "h264".into(),
+                audio_codec: Some("aac".into()),
+                size_bytes: 1000,
+                bitrate_kbps: 2000,
+            }),
+            created_at: Utc::now(),
+        };
+        let cfg = crate::config::AppConfig::default();
+        let mut base = generate_seo_package(&proj, &cfg);
+        base.srt_subtitles = srt;
+
+        let (prompt, _, can_refine_chaps) = build_seo_enhance_prompt(&proj, &base, &cfg);
+        assert!(can_refine_chaps);
+        assert!(prompt.contains("CORE EPISODE TOPIC / PROJECT NAME"));
+        assert!(prompt.contains("Misteri UFO Dan Paradoks Fermi MASTER"));
+        assert!(prompt.contains("Paragraph 1 = 2 punchy SEO hook sentences"));
+        assert!(prompt.contains("15-22 high-intent search tags"));
+    }
+
+    #[test]
+    fn montage_boundary_completion_bridges_mid_clause_pauses_and_aligns_start() {
+        let utterances = vec![
+            TranscriptUtterance {
+                id: 1,
+                start_sec: 1.0,
+                end_sec: 3.5,
+                text: "Ketika kamera inframerah merekam objek,".into(),
+                ends_sentence: false,
+            },
+            TranscriptUtterance {
+                id: 2,
+                start_sec: 3.9,
+                end_sec: 6.2,
+                text: "kecepatan aslinya ternyata cuma 40 knot,".into(),
+                ends_sentence: false,
+            },
+            TranscriptUtterance {
+                id: 3,
+                start_sec: 7.1, // 0.9s dramatic pause after comma
+                end_sec: 9.8,
+                text: "bukan melesat supersonik seperti dugaan awal.".into(),
+                ends_sentence: true,
+            },
+            TranscriptUtterance {
+                id: 4,
+                start_sec: 14.0,
+                end_sec: 17.5,
+                text: "Lalu bagaimana efek paralaks menipu mata kita?".into(),
+                ends_sentence: true,
+            },
+        ];
+        let val = serde_json::json!({
+            "montages": [{
+                "label": "Tes Sambungan Montage",
+                "reason": "Cek sambungan kalimat",
+                "score": 92,
+                "transition": "crossfade",
+                "segments": [
+                    { "start_id": "u2", "end_id": "u2", "role": "Hook", "note": "Tengah kalimat" },
+                    { "start_id": "u4", "end_id": "u4", "role": "Klimaks", "note": "Pertanyaan" }
+                ]
+            }]
+        });
+        let resolved = resolve_llm_montages_json(&val, &utterances, &[], 25.0);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].segments.len(), 2);
+        // Segment 1 started mid-sentence on u2 -> pulled back to u1 (1.0s) and extended past 0.9s comma pause to u3 (9.8s).
+        assert!(resolved[0].segments[0].start_sec <= 1.0);
+        assert!(resolved[0].segments[0].end_sec >= 9.8);
+        assert_eq!(resolved[0].transition, "crossfade");
     }
